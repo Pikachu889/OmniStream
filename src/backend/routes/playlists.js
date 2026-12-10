@@ -1,0 +1,283 @@
+const express = require('express');
+const db = require('../config/db');
+const { BlendGraph, SmartShuffleHeap } = require('../../dsa');
+const { optionalAuth, requireAuth } = require('../middleware/auth');
+const { recordAuditLog } = require('../services/operationalSafety');
+
+const router = express.Router();
+
+async function canAccessPlaylist(playlist, userId) {
+  if (playlist.is_public) return true;
+  if (!userId) return false;
+  if (playlist.owner_id === userId) return true;
+  const collab = await db.query(
+    `SELECT permission_level FROM Playlist_Collaborators
+     WHERE playlist_id = ? AND user_id = ? LIMIT 1`,
+    [playlist.playlist_id, userId]
+  );
+  return collab.length > 0;
+}
+
+router.get('/users', async (req, res, next) => {
+  try {
+    const rows = await db.query(
+      `SELECT user_id, username, role, avatar_url
+       FROM Users
+       WHERE account_status = 'Active'
+       ORDER BY user_id ASC`
+    );
+    return res.json({ users: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/', optionalAuth, async (req, res, next) => {
+  try {
+    const userId = req.user?.user_id || 0;
+    const rows = await db.query(
+      `SELECT DISTINCT p.playlist_id, p.owner_id, u.username AS owner_username,
+              p.title, p.description, p.playlist_type, p.is_public,
+              p.track_count, p.total_duration_seconds, p.last_exported_at
+       FROM Playlists p
+       INNER JOIN Users u ON u.user_id = p.owner_id
+       LEFT JOIN Playlist_Collaborators pc ON pc.playlist_id = p.playlist_id AND pc.user_id = ?
+       WHERE p.is_public = TRUE OR p.owner_id = ? OR pc.user_id IS NOT NULL
+       ORDER BY p.playlist_id ASC`,
+      [userId, userId]
+    );
+    return res.json({ playlists: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:id', optionalAuth, async (req, res, next) => {
+  try {
+    const playlistId = Number(req.params.id);
+    if (!Number.isInteger(playlistId) || playlistId <= 0) {
+      return res.status(400).json({ error: 'Invalid playlist id' });
+    }
+
+    const playlists = await db.query(
+      `SELECT playlist_id, owner_id, title, description, playlist_type,
+              is_public, track_count, total_duration_seconds, last_exported_at
+       FROM Playlists
+       WHERE playlist_id = ?
+       LIMIT 1`,
+      [playlistId]
+    );
+    if (!playlists.length) {
+      return res.status(404).json({ error: 'Playlist not found' });
+    }
+
+    if (!(await canAccessPlaylist(playlists[0], req.user?.user_id))) {
+      await recordAuditLog({
+        userId: req.user?.user_id || null,
+        action: 'read_private_playlist',
+        resourceType: 'Playlists',
+        resourceId: playlistId,
+        outcome: 'Denied',
+      });
+      return res.status(403).json({ error: 'Forbidden: private playlist' });
+    }
+
+    const tracks = await db.query(
+      `SELECT pt.order_index, mt.master_track_id, mt.title, mt.duration_seconds,
+              g.genre_name,
+              GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists
+       FROM Playlist_Tracks pt
+       INNER JOIN Master_Tracks mt ON mt.master_track_id = pt.master_track_id
+       INNER JOIN Genres g ON g.genre_id = mt.genre_id
+       LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
+       LEFT JOIN Artists a ON a.artist_id = ta.artist_id
+       WHERE pt.playlist_id = ?
+       GROUP BY pt.order_index, mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name
+       ORDER BY pt.order_index ASC`,
+      [playlistId]
+    );
+
+    return res.json({ ...playlists[0], tracks });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:id/shuffle', optionalAuth, async (req, res, next) => {
+  try {
+    const playlistId = Number(req.params.id);
+    if (!Number.isInteger(playlistId) || playlistId <= 0) {
+      return res.status(400).json({ error: 'Invalid playlist id' });
+    }
+
+    const playlists = await db.query(
+      `SELECT playlist_id, owner_id, is_public FROM Playlists WHERE playlist_id = ? LIMIT 1`,
+      [playlistId]
+    );
+    if (playlists.length && !(await canAccessPlaylist(playlists[0], req.user?.user_id))) {
+      return res.status(403).json({ error: 'Forbidden: private playlist' });
+    }
+
+    const userId = req.query.userId ? Number(req.query.userId) : null;
+    const rows = await db.query(
+      `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.total_plays,
+              COALESCE(SUM(CASE WHEN lh.user_id = ? THEN 1 ELSE 0 END), 0) AS user_plays,
+              COALESCE(TIMESTAMPDIFF(HOUR, MAX(CASE WHEN lh.user_id = ? THEN lh.played_at ELSE NULL END), NOW()), 48) AS recency_hours
+       FROM Playlist_Tracks pt
+       INNER JOIN Master_Tracks mt ON mt.master_track_id = pt.master_track_id
+       LEFT JOIN Listening_History lh ON lh.master_track_id = mt.master_track_id
+       WHERE pt.playlist_id = ? AND mt.status = 'Active'
+       GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, mt.total_plays`,
+      [userId || 0, userId || 0, playlistId]
+    );
+
+    const heap = new SmartShuffleHeap();
+    for (const row of rows) {
+      const affinity = Math.min((Number(row.user_plays) + 1) / 5, 1);
+      const weight = SmartShuffleHeap.computeWeight({
+        skipRate: 0,
+        recencyHours: Number(row.recency_hours) || 24,
+        affinity,
+      });
+      heap.push(
+        {
+          master_track_id: row.master_track_id,
+          title: row.title,
+          duration_seconds: row.duration_seconds,
+        },
+        weight
+      );
+    }
+
+    const ordered = [];
+    while (heap.size > 0) {
+      const nextItem = heap.pop();
+      ordered.push({ ...nextItem.item, shuffle_weight: nextItem.weight });
+    }
+
+    return res.json({ playlist_id: playlistId, tracks: ordered });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/blend', requireAuth, async (req, res, next) => {
+  let connection;
+  try {
+    const { userIds, title, limit = 15 } = req.body || {};
+    if (!Array.isArray(userIds) || userIds.length !== 2) {
+      return res.status(400).json({ error: 'userIds must be an array of 2 user IDs' });
+    }
+    const userA = Number(userIds[0]);
+    const userB = Number(userIds[1]);
+    if (!Number.isInteger(userA) || !Number.isInteger(userB) || userA <= 0 || userB <= 0 || userA === userB) {
+      return res.status(400).json({ error: 'Two distinct valid userIds are required' });
+    }
+    if (req.user.user_id !== userA && req.user.user_id !== userB) {
+      return res.status(403).json({ error: 'Forbidden: authenticated user must be part of the Blend' });
+    }
+    const maxTracks = Math.min(Math.max(Number(limit) || 15, 1), 50);
+
+    const users = await db.query(
+      `SELECT user_id, username
+       FROM Users
+       WHERE user_id IN (?, ?) AND account_status = 'Active'`,
+      [userA, userB]
+    );
+    if (users.length !== 2) {
+      return res.status(404).json({ error: 'Both users must exist and be Active' });
+    }
+
+    const historyRows = await db.query(
+      `SELECT user_id, master_track_id AS trackId, 2 AS weight
+       FROM Listening_History
+       WHERE user_id IN (?, ?)
+       UNION ALL
+       SELECT user_id, master_track_id AS trackId, 3 AS weight
+       FROM User_Saved_Tracks
+       WHERE user_id IN (?, ?)`,
+      [userA, userB, userA, userB]
+    );
+
+    const trackGenreRows = await db.query(
+      `SELECT mt.master_track_id AS trackId, mt.genre_id AS genreId
+       FROM Master_Tracks mt
+       WHERE mt.status = 'Active'
+         AND EXISTS (
+           SELECT 1 FROM Platform_Sources ps
+           WHERE ps.master_track_id = mt.master_track_id AND ps.is_available = TRUE
+         )`
+    );
+
+    const activeTrackIds = new Set(trackGenreRows.map((r) => r.trackId));
+    const graph = new BlendGraph();
+    graph.build({
+      userTracks: historyRows
+        .filter((r) => activeTrackIds.has(r.trackId))
+        .map((r) => ({ userId: r.user_id, trackId: r.trackId, weight: Number(r.weight) })),
+      trackGenres: trackGenreRows,
+    });
+
+    const blended = graph.findBlend(userA, userB, maxTracks);
+    if (blended.length === 0) {
+      return res.status(422).json({ error: 'Insufficient listening data to generate a Blend' });
+    }
+
+    const userMap = new Map(users.map((u) => [u.user_id, u.username]));
+    const blendTitle =
+      typeof title === 'string' && title.trim()
+        ? title.trim().slice(0, 150)
+        : `${userMap.get(userA)} x ${userMap.get(userB)} Blend`;
+
+    connection = await db.getPool().getConnection();
+    await connection.beginTransaction();
+
+    const [plResult] = await connection.execute(
+      `INSERT INTO Playlists (owner_id, title, description, playlist_type, is_public)
+       VALUES (?, ?, ?, 'Blend', FALSE)`,
+      [userA, blendTitle, `Algorithmic Blend between ${userMap.get(userA)} and ${userMap.get(userB)}`]
+    );
+    const playlistId = plResult.insertId;
+
+    await connection.execute(
+      `INSERT INTO Playlist_Collaborators (playlist_id, user_id, permission_level)
+       VALUES (?, ?, 'Editor')`,
+      [playlistId, userB]
+    );
+
+    for (let i = 0; i < blended.length; i++) {
+      await connection.execute(
+        `INSERT INTO Playlist_Tracks (playlist_id, master_track_id, added_by_user_id, order_index)
+         VALUES (?, ?, ?, ?)`,
+        [playlistId, blended[i].trackId, userA, i + 1]
+      );
+    }
+
+    await connection.commit();
+
+    const [trackDetails] = await connection.execute(
+      `SELECT pt.order_index, mt.master_track_id, mt.title, mt.duration_seconds
+       FROM Playlist_Tracks pt
+       INNER JOIN Master_Tracks mt ON mt.master_track_id = pt.master_track_id
+       WHERE pt.playlist_id = ?
+       ORDER BY pt.order_index ASC`,
+      [playlistId]
+    );
+
+    return res.status(201).json({
+      playlist_id: playlistId,
+      title: blendTitle,
+      playlist_type: 'Blend',
+      tracks: trackDetails,
+    });
+  } catch (err) {
+    if (connection) {
+      await connection.rollback().catch(() => {});
+    }
+    next(err);
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
+module.exports = router;

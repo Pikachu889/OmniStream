@@ -1,0 +1,526 @@
+const {
+  ProviderError,
+  normalizeProviderTrack,
+  requestProviderJson,
+} = require('./baseAdapter');
+
+const PROVIDER = 'SoundCloud';
+const SOUNDCLOUD_UA =
+  'OmniStream/1.0 (+https://omnistream.local; personal music catalog aggregator)';
+let appTokenCache = { token: null, expiresAt: 0 };
+
+function getConfig() {
+  return {
+    clientId: (process.env.SOUNDCLOUD_CLIENT_ID || '').trim(),
+    clientSecret: (process.env.SOUNDCLOUD_CLIENT_SECRET || '').trim(),
+    redirectUri: (process.env.SOUNDCLOUD_REDIRECT_URI || '').trim(),
+  };
+}
+
+function isConfigured() {
+  const { clientId, clientSecret, redirectUri } = getConfig();
+  return Boolean(clientId && clientSecret && redirectUri);
+}
+
+function assertConfigured() {
+  if (!isConfigured()) {
+    throw new ProviderError(503, PROVIDER, 'NOT_CONFIGURED', 'SoundCloud OAuth is not configured');
+  }
+}
+
+function getAuthorizationUrl(state, options = {}) {
+  assertConfigured();
+  const { clientId, redirectUri } = getConfig();
+  const params = new URLSearchParams({
+    client_id: clientId,
+    response_type: 'code',
+    redirect_uri: redirectUri,
+    state,
+  });
+  if (options.codeChallenge) {
+    params.set('code_challenge_method', 'S256');
+    params.set('code_challenge', options.codeChallenge);
+  }
+  return `https://secure.soundcloud.com/authorize?${params.toString()}`;
+}
+
+async function exchangeCode(code, options = {}) {
+  assertConfigured();
+  const { clientId, clientSecret, redirectUri } = getConfig();
+  const body = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    grant_type: 'authorization_code',
+    code,
+    redirect_uri: redirectUri,
+  });
+  if (options.codeVerifier) {
+    body.set('code_verifier', options.codeVerifier);
+  }
+
+  const data = await requestProviderJson(
+    'https://secure.soundcloud.com/oauth/token',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    },
+    PROVIDER
+  );
+
+  if (!data.access_token) {
+    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'SoundCloud did not return an access_token');
+  }
+
+  return {
+    access_token: data.access_token,
+    refresh_token: data.refresh_token || null,
+    expires_in: Number(data.expires_in) || 3600,
+  };
+}
+
+async function refreshAccessToken(refreshToken) {
+  assertConfigured();
+  const { clientId, clientSecret } = getConfig();
+  const body = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    grant_type: 'refresh_token',
+    refresh_token: refreshToken,
+  });
+
+  const data = await requestProviderJson(
+    'https://secure.soundcloud.com/oauth/token',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    },
+    PROVIDER
+  );
+
+  if (!data.access_token) {
+    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'SoundCloud refresh did not return an access_token');
+  }
+
+  return {
+    access_token: data.access_token,
+    refresh_token: data.refresh_token || refreshToken,
+    expires_in: Number(data.expires_in) || 3600,
+  };
+}
+
+async function fetchUserProfile(accessToken) {
+  const data = await requestProviderJson(
+    'https://api.soundcloud.com/me',
+    {
+      headers: { Authorization: `OAuth ${accessToken}` },
+    },
+    PROVIDER
+  );
+  if (data.id == null) {
+    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'SoundCloud profile missing id');
+  }
+  return { external_user_id: String(data.id) };
+}
+
+async function revokeToken() {
+  return false;
+}
+
+async function getAppAccessToken() {
+  assertConfigured();
+  if (appTokenCache.token && Date.now() < appTokenCache.expiresAt) {
+    return appTokenCache.token;
+  }
+  const { clientId, clientSecret } = getConfig();
+  const body = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    grant_type: 'client_credentials',
+  });
+
+  const data = await requestProviderJson(
+    'https://secure.soundcloud.com/oauth/token',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    },
+    PROVIDER
+  );
+
+  if (!data.access_token) {
+    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'SoundCloud app token unavailable');
+  }
+  const ttlMs = Math.max((Number(data.expires_in) || 3600) - 60, 60) * 1000;
+  appTokenCache = { token: data.access_token, expiresAt: Date.now() + ttlMs };
+  return appTokenCache.token;
+}
+
+// Scraping fallback: works without OAuth credentials by reading SoundCloud's
+// public pages. Unofficial and fragile — markup/hydration changes can break it.
+// Disable entirely with SOUNDCLOUD_SCRAPE_ENABLED=false.
+function isScrapeEnabled() {
+  return String(process.env.SOUNDCLOUD_SCRAPE_ENABLED || 'true').toLowerCase() !== 'false';
+}
+
+function isSearchConfigured() {
+  return isConfigured() || isScrapeEnabled();
+}
+
+async function fetchProviderText(url, options = {}) {
+  const signal = options.signal || AbortSignal.timeout(8000);
+  let res;
+  try {
+    res = await fetch(url, {
+      ...options,
+      signal,
+      headers: {
+        'User-Agent': SOUNDCLOUD_UA,
+        Accept: 'text/html,application/xhtml+xml',
+        ...(options.headers || {}),
+      },
+    });
+  } catch (err) {
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+      throw new ProviderError(504, PROVIDER, 'TIMEOUT', 'SoundCloud scrape timed out');
+    }
+    throw new ProviderError(502, PROVIDER, 'NETWORK_ERROR', 'SoundCloud unreachable');
+  }
+  if (res.status === 429) {
+    const retryAfter = Number(res.headers.get('retry-after')) || 60;
+    throw new ProviderError(429, PROVIDER, 'RATE_LIMITED', `SoundCloud rate limit; retry after ${retryAfter}s`, retryAfter);
+  }
+  if (res.status === 403 || res.status === 503) {
+    throw new ProviderError(502, PROVIDER, 'SCRAPE_BLOCKED', `SoundCloud blocked scraping (HTTP ${res.status})`);
+  }
+  if (!res.ok) {
+    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', `SoundCloud scrape failed (HTTP ${res.status})`);
+  }
+  return res.text();
+}
+
+function extractHydrationPayload(html) {
+  const marker = html.indexOf('__sc_hydration');
+  if (marker === -1) return null;
+  const start = html.indexOf('[', marker);
+  const end = html.indexOf('</script>', start);
+  if (start === -1 || end === -1) return null;
+  let raw = html.slice(start, end).trim();
+  if (raw.endsWith(';')) raw = raw.slice(0, -1);
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function isSoundCloudTrackEntity(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  const kind = obj.kind || obj.hydratable;
+  if (kind && kind !== 'sound') return false;
+  return (
+    typeof obj.permalink_url === 'string' &&
+    /soundcloud\.com\//.test(obj.permalink_url) &&
+    typeof obj.title === 'string' &&
+    obj.title.length > 0 &&
+    (obj.user || obj.username) &&
+    typeof obj.duration === 'number'
+  );
+}
+
+function collectTrackEntities(node, out = []) {
+  if (Array.isArray(node)) {
+    for (const item of node) collectTrackEntities(item, out);
+    return out;
+  }
+  if (!node || typeof node !== 'object') return out;
+  if (isSoundCloudTrackEntity(node)) {
+    out.push(node.data && typeof node.data === 'object' ? node.data : node);
+    return out;
+  }
+  for (const value of Object.values(node)) {
+    if (value && typeof value === 'object') collectTrackEntities(value, out);
+  }
+  return out;
+}
+
+async function fetchOEmbed(permalink) {
+  const url = `https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(permalink)}`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': SOUNDCLOUD_UA },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', `SoundCloud oEmbed failed (HTTP ${res.status})`);
+  }
+  return res.json();
+}
+
+// Scrapes SoundCloud's public search page. Returns [] on empty results;
+// throws ProviderError on blocking/network/markup failures (never fake data).
+async function scrapeSearchTracks(query, limit, options = {}) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 5, 1), 10);
+  const searchUrl = `https://soundcloud.com/search?q=${encodeURIComponent(query)}`;
+  const html = await fetchProviderText(searchUrl, { signal: options.signal });
+
+  const hydration = extractHydrationPayload(html);
+  const entities = hydration ? collectTrackEntities(hydration) : [];
+  const seen = new Set();
+  const tracks = [];
+
+  for (const t of entities) {
+    const permalink = String(t.permalink_url || '');
+    if (!permalink || seen.has(permalink)) continue;
+    seen.add(permalink);
+    tracks.push({
+      ...normalizeProviderTrack({
+        provider: PROVIDER,
+        external_id: String(t.id ?? permalink),
+        title: t.title || 'Untitled Track',
+        artists: t.user?.username ? [t.user.username] : [],
+        duration_ms: Number(t.duration) || 0,
+        isrc: t.isrc || null,
+        artwork_url: t.artwork_url || null,
+        canonical_url: permalink,
+        embed_url: `https://w.soundcloud.com/player/?url=${encodeURIComponent(permalink)}&color=%2310b981&auto_play=false`,
+        playable: t.streamable !== false,
+      }),
+      metadata_source: 'scrape',
+    });
+    if (tracks.length >= safeLimit) return tracks;
+  }
+
+  if (tracks.length > 0) return tracks;
+
+  // Fallback: extract permalinks from raw HTML and enrich via official oEmbed
+  const permalinkRe = /https:\/\/soundcloud\.com\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+/g;
+  const permalinks = [...new Set(html.match(permalinkRe) || [])].slice(0, safeLimit);
+  for (const permalink of permalinks) {
+    try {
+      const oembed = await fetchOEmbed(permalink);
+      if (!oembed) continue;
+      tracks.push({
+        ...normalizeProviderTrack({
+          provider: PROVIDER,
+          external_id: permalink,
+          title: oembed.title || 'Untitled Track',
+          artists: oembed.author_name ? [oembed.author_name] : [],
+          duration_ms: 0,
+          artwork_url: oembed.thumbnail_url || null,
+          canonical_url: permalink,
+          embed_url: `https://w.soundcloud.com/player/?url=${encodeURIComponent(permalink)}&color=%2310b981&auto_play=false`,
+          playable: true,
+        }),
+        metadata_source: 'scrape',
+      });
+    } catch {
+      // Skip permalinks whose oEmbed lookup fails; keep remaining results
+    }
+    if (tracks.length >= safeLimit) break;
+  }
+  return tracks;
+}
+
+async function searchTracks(query, limit = 5, options = {}) {
+  if (!isConfigured()) {
+    if (!isScrapeEnabled()) {
+      throw new ProviderError(503, PROVIDER, 'NOT_CONFIGURED', 'SoundCloud credentials not configured and scraping disabled');
+    }
+    return scrapeSearchTracks(query, limit, options);
+  }
+  const token = options.accessToken || (await getAppAccessToken());
+  const safeLimit = Math.min(Math.max(Number(limit) || 5, 1), 10);
+  const params = new URLSearchParams({
+    q: query,
+    access: 'playable',
+    limit: String(safeLimit),
+  });
+
+  const data = await requestProviderJson(
+    `https://api.soundcloud.com/tracks?${params.toString()}`,
+    {
+      headers: { Authorization: `OAuth ${token}` },
+      signal: options.signal,
+    },
+    PROVIDER
+  );
+
+  const items = Array.isArray(data) ? data : data.collection || [];
+  return items.map((t) => {
+    const canonical = t.permalink_url || null;
+    return normalizeProviderTrack({
+      provider: PROVIDER,
+      external_id: String(t.id),
+      title: t.title || 'Untitled Track',
+      artists: t.user?.username ? [t.user.username] : [],
+      duration_ms: Number(t.duration) || 0,
+      isrc: t.isrc || null,
+      artwork_url: t.artwork_url || null,
+      canonical_url: canonical,
+      embed_url: canonical
+        ? `https://w.soundcloud.com/player/?url=${encodeURIComponent(canonical)}`
+        : null,
+      playable: t.access === 'playable' || t.streamable !== false,
+    });
+  });
+}
+
+function extractSoundCloudUrl(streamUri) {
+  if (typeof streamUri === 'string' && /^https:\/\/(www\.)?soundcloud\.com\/.+/.test(streamUri)) {
+    return streamUri;
+  }
+  return null;
+}
+
+async function verifySource(externalTrackId, streamUri, options = {}) {
+  const canonical_url = extractSoundCloudUrl(streamUri);
+  const checked_at = new Date().toISOString();
+  if (!canonical_url) {
+    return {
+      playable: false,
+      reason: 'Invalid SoundCloud permalink URL',
+      canonical_url: null,
+      embed_url: null,
+      checked_at,
+    };
+  }
+
+  const embed_url = `https://w.soundcloud.com/player/?url=${encodeURIComponent(canonical_url)}&color=%2310b981&auto_play=false`;
+
+  if (!isConfigured() && !options.accessToken) {
+    if (isScrapeEnabled()) {
+      // Verify via SoundCloud's official oEmbed endpoint (no auth required)
+      try {
+        const oembed = await fetchOEmbed(canonical_url);
+        return {
+          playable: Boolean(oembed),
+          reason: oembed
+            ? 'Verified embeddable via SoundCloud oEmbed (scraped metadata)'
+            : 'SoundCloud track not found via oEmbed',
+          canonical_url,
+          embed_url: oembed ? embed_url : null,
+          checked_at,
+        };
+      } catch (err) {
+        return {
+          playable: false,
+          reason: `SoundCloud verification failed: ${err.message}`,
+          canonical_url,
+          embed_url,
+          checked_at,
+        };
+      }
+    }
+    return {
+      playable: false,
+      reason: 'SoundCloud credentials not configured and scraping disabled',
+      canonical_url,
+      embed_url,
+      checked_at,
+    };
+  }
+
+  const token = options.accessToken || (await getAppAccessToken());
+  const data = await requestProviderJson(
+    `https://api.soundcloud.com/tracks/${encodeURIComponent(externalTrackId)}`,
+    {
+      headers: { Authorization: `OAuth ${token}` },
+      signal: options.signal,
+    },
+    PROVIDER
+  );
+
+  const playable = Boolean(data.id) && (data.access === 'playable' || data.streamable !== false);
+  return {
+    playable,
+    reason: playable ? 'Verified playable on SoundCloud' : 'Track not playable/embeddable on SoundCloud',
+    canonical_url: data.permalink_url || canonical_url,
+    embed_url,
+    checked_at,
+  };
+}
+
+async function listUserPlaylists(accessToken) {
+  const data = await requestProviderJson(
+    'https://api.soundcloud.com/me/playlists?limit=20',
+    { headers: { Authorization: `OAuth ${accessToken}` } },
+    PROVIDER
+  );
+  const items = Array.isArray(data) ? data : data.collection || [];
+  const playlists = items.map((p) => ({
+    id: String(p.id),
+    title: p.title || 'Untitled Playlist',
+    track_count: p.track_count ?? (p.tracks?.length || 0),
+  }));
+  return { playlists, nextCursor: null };
+}
+
+async function fetchPlaylistTracksPage(accessToken, playlistId) {
+  const data = await requestProviderJson(
+    `https://api.soundcloud.com/playlists/${encodeURIComponent(playlistId)}`,
+    { headers: { Authorization: `OAuth ${accessToken}` } },
+    PROVIDER
+  );
+  const items = (data.tracks || []).map((t) => {
+    const canonical = t.permalink_url || null;
+    return normalizeProviderTrack({
+      provider: PROVIDER,
+      external_id: String(t.id),
+      title: t.title || 'Untitled Track',
+      artists: t.user?.username ? [t.user.username] : [],
+      duration_ms: Number(t.duration) || 0,
+      isrc: t.isrc || null,
+      artwork_url: t.artwork_url || null,
+      canonical_url: canonical,
+      embed_url: canonical
+        ? `https://w.soundcloud.com/player/?url=${encodeURIComponent(canonical)}&color=%2310b981&auto_play=false`
+        : null,
+      playable: t.access === 'playable' || t.streamable !== false,
+    });
+  });
+  return { items, nextCursor: null };
+}
+
+async function exportPlaylistTracks(accessToken, title, externalTrackIds) {
+  const created = await requestProviderJson(
+    'https://api.soundcloud.com/playlists',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `OAuth ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        playlist: {
+          title,
+          sharing: 'private',
+          tracks: externalTrackIds.map((id) => ({ id: Number(id) || id })),
+        },
+      }),
+    },
+    PROVIDER
+  );
+  return { external_playlist_id: String(created.id), exported_count: externalTrackIds.length };
+}
+
+module.exports = {
+  provider: PROVIDER,
+  isConfigured,
+  isScrapeEnabled,
+  isSearchConfigured,
+  assertConfigured,
+  getAuthorizationUrl,
+  exchangeCode,
+  refreshAccessToken,
+  fetchUserProfile,
+  revokeToken,
+  searchTracks,
+  verifySource,
+  extractSoundCloudUrl,
+  listUserPlaylists,
+  fetchPlaylistTracksPage,
+  exportPlaylistTracks,
+};

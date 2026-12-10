@@ -1,0 +1,348 @@
+const express = require('express');
+const db = require('../config/db');
+const { getSearchTrie } = require('../services/dsaRegistry');
+const { requireAuth } = require('../middleware/auth');
+const {
+  getValidAccessToken,
+  previewProviderPlaylistPage,
+  importProviderPlaylistPage,
+  exportOmniStreamPlaylist,
+} = require('../services/providerSyncService');
+
+const router = express.Router();
+
+const SYNC_PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud']);
+
+router.post('/import', requireAuth, async (req, res, next) => {
+  if (process.env.ENABLE_LEGACY_SYNC !== 'true') {
+    return res.status(410).json({
+      error: 'Legacy sync import retired; use POST /api/sync/:platform/import-page',
+    });
+  }
+  let connection;
+  const { platform, tracks } = req.body || {};
+  const userId = req.user.user_id;
+
+  if (!SYNC_PLATFORMS.has(platform)) {
+    return res.status(400).json({ error: 'platform must be Spotify, YouTube, or SoundCloud' });
+  }
+  if (!Array.isArray(tracks) || tracks.length === 0 || tracks.length > 200) {
+    return res.status(400).json({ error: 'tracks must be a non-empty array (max 200)' });
+  }
+
+  try {
+    connection = await db.getPool().getConnection();
+    await connection.beginTransaction();
+
+    // Verify user has an active account (and check connected account without exposing tokens)
+    const [userRows] = await connection.execute(
+      `SELECT user_id FROM Users WHERE user_id = ? AND account_status = 'Active' LIMIT 1`,
+      [userId]
+    );
+    if (!userRows.length) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Active user not found' });
+    }
+
+    let processed = 0;
+    const errors = [];
+
+    for (let i = 0; i < tracks.length; i++) {
+      const item = tracks[i] || {};
+      const title = typeof item.title === 'string' ? item.title.trim() : '';
+      const duration = Number(item.duration_seconds);
+      const externalId = typeof item.external_track_id === 'string' ? item.external_track_id.trim() : '';
+      const streamUri = typeof item.stream_uri === 'string' ? item.stream_uri.trim() : '';
+      const genreId = Number(item.genre_id) || 1;
+
+      if (!title || !Number.isInteger(duration) || duration <= 0 || !externalId || !streamUri) {
+        errors.push(`Row ${i}: missing or invalid track fields`);
+        continue;
+      }
+
+      const [existingSource] = await connection.execute(
+        `SELECT master_track_id FROM Platform_Sources
+         WHERE platform = ? AND external_track_id = ? LIMIT 1`,
+        [platform, externalId]
+      );
+
+      let masterTrackId;
+      if (existingSource.length) {
+        masterTrackId = existingSource[0].master_track_id;
+      } else {
+        const isrc = typeof item.isrc_code === 'string' && item.isrc_code.trim()
+          ? item.isrc_code.trim()
+          : null;
+
+        const [trackResult] = await connection.execute(
+          `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status)
+           VALUES (?, ?, ?, ?, 'Active')`,
+          [genreId, title, duration, isrc]
+        );
+        masterTrackId = trackResult.insertId;
+
+        await connection.execute(
+          `INSERT INTO Platform_Sources
+             (master_track_id, platform, external_track_id, stream_uri, is_available)
+           VALUES (?, ?, ?, ?, TRUE)`,
+          [masterTrackId, platform, externalId, streamUri]
+        );
+      }
+
+      await connection.execute(
+        `INSERT IGNORE INTO User_Saved_Tracks (user_id, master_track_id) VALUES (?, ?)`,
+        [userId, masterTrackId]
+      );
+      processed += 1;
+    }
+
+    const status = errors.length === 0
+      ? 'Success'
+      : processed > 0
+        ? 'Partial_Failure'
+        : 'Rolled_Back';
+
+    if (status === 'Rolled_Back') {
+      await connection.rollback();
+      // Log rolled back attempt in a separate autocommit query
+      await db.query(
+        `INSERT INTO Sync_Logs (user_id, platform, sync_direction, tracks_processed, status, error_message)
+         VALUES (?, ?, 'Import', 0, 'Rolled_Back', ?)`,
+        [userId, platform, errors.slice(0, 5).join('; ')]
+      );
+      return res.status(422).json({
+        tracks_processed: 0,
+        status: 'Rolled_Back',
+        error_message: errors.slice(0, 5).join('; '),
+      });
+    }
+
+    const errorMessage = errors.length ? errors.slice(0, 5).join('; ') : null;
+    await connection.execute(
+      `INSERT INTO Sync_Logs (user_id, platform, sync_direction, tracks_processed, status, error_message)
+       VALUES (?, ?, 'Import', ?, ?, ?)`,
+      [userId, platform, processed, status, errorMessage]
+    );
+
+    await connection.execute(
+      `UPDATE Connected_Accounts SET last_synced_at = NOW()
+       WHERE user_id = ? AND platform_name = ?`,
+      [userId, platform]
+    );
+
+    await connection.commit();
+    // Refresh search Trie in background on next search
+    getSearchTrie(true).catch(() => {});
+
+    return res.status(200).json({
+      tracks_processed: processed,
+      status,
+      error_message: errorMessage,
+    });
+  } catch (err) {
+    if (connection) {
+      await connection.rollback().catch(() => {});
+      await db.query(
+        `INSERT INTO Sync_Logs (user_id, platform, sync_direction, tracks_processed, status, error_message)
+         VALUES (?, ?, 'Import', 0, 'Rolled_Back', ?)`,
+        [userId, platform, 'Transaction rolled back due to database error']
+      ).catch(() => {});
+    }
+    next(err);
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
+router.post('/export', requireAuth, async (req, res, next) => {
+  if (process.env.ENABLE_LEGACY_SYNC !== 'true') {
+    return res.status(410).json({
+      error: 'Legacy sync export retired; use POST /api/sync/:platform/export-playlist',
+    });
+  }
+  let connection;
+  const { playlist_id, platform } = req.body || {};
+  const userId = req.user.user_id;
+
+  if (!Number.isInteger(Number(playlist_id)) || Number(playlist_id) <= 0) {
+    return res.status(400).json({ error: 'Valid playlist_id is required' });
+  }
+  if (!SYNC_PLATFORMS.has(platform)) {
+    return res.status(400).json({ error: 'platform must be Spotify, YouTube, or SoundCloud' });
+  }
+
+  const playlistId = Number(playlist_id);
+
+  try {
+    connection = await db.getPool().getConnection();
+    await connection.beginTransaction();
+
+    const [connRows] = await connection.execute(
+      `SELECT connection_id FROM Connected_Accounts
+       WHERE user_id = ? AND platform_name = ? LIMIT 1`,
+      [userId, platform]
+    );
+    if (!connRows.length) {
+      await connection.rollback();
+      await db.query(
+        `INSERT INTO Sync_Logs (user_id, platform, sync_direction, tracks_processed, status, error_message)
+         VALUES (?, ?, 'Export', 0, 'Rolled_Back', ?)`,
+        [userId, platform, `No connected ${platform} account found`]
+      );
+      return res.status(404).json({
+        tracks_processed: 0,
+        status: 'Rolled_Back',
+        error_message: `No connected ${platform} account found`,
+      });
+    }
+
+    const [tracks] = await connection.execute(
+      `SELECT pt.master_track_id, ps.external_track_id
+       FROM Playlist_Tracks pt
+       LEFT JOIN Platform_Sources ps
+         ON ps.master_track_id = pt.master_track_id
+        AND ps.platform = ?
+        AND ps.is_available = TRUE
+       WHERE pt.playlist_id = ?`,
+      [platform, playlistId]
+    );
+
+    const exportable = tracks.filter((t) => t.external_track_id !== null).length;
+    const status = exportable === tracks.length
+      ? 'Success'
+      : exportable > 0
+        ? 'Partial_Failure'
+        : 'Rolled_Back';
+
+    const errorMessage =
+      exportable < tracks.length
+        ? `${tracks.length - exportable} track(s) lack an available ${platform} mapping`
+        : null;
+
+    if (status === 'Rolled_Back') {
+      await connection.rollback();
+      await db.query(
+        `INSERT INTO Sync_Logs (user_id, platform, sync_direction, tracks_processed, status, error_message)
+         VALUES (?, ?, 'Export', 0, 'Rolled_Back', ?)`,
+        [userId, platform, errorMessage || 'No exportable tracks']
+      );
+      return res.status(422).json({
+        tracks_processed: 0,
+        status: 'Rolled_Back',
+        error_message: errorMessage || 'No exportable tracks',
+      });
+    }
+
+    await connection.execute(
+      `UPDATE Playlists SET last_exported_at = NOW() WHERE playlist_id = ?`,
+      [playlistId]
+    );
+
+    await connection.execute(
+      `INSERT INTO Sync_Logs (user_id, platform, sync_direction, tracks_processed, status, error_message)
+       VALUES (?, ?, 'Export', ?, ?, ?)`,
+      [userId, platform, exportable, status, errorMessage]
+    );
+
+    await connection.commit();
+
+    return res.json({
+      tracks_processed: exportable,
+      status,
+      error_message: errorMessage,
+    });
+  } catch (err) {
+    if (connection) {
+      await connection.rollback().catch(() => {});
+    }
+    next(err);
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
+router.get('/:platform/playlists', requireAuth, async (req, res, next) => {
+  try {
+    const { platform } = req.params;
+    if (!SYNC_PLATFORMS.has(platform)) {
+      return res.status(400).json({ error: 'Unsupported platform' });
+    }
+    const cursor = req.query.cursor ? String(req.query.cursor) : undefined;
+    const { adapter, accessToken } = await getValidAccessToken(req.user.user_id, platform);
+    const data = await adapter.listUserPlaylists(accessToken, cursor);
+    return res.json({ platform, ...data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:platform/preview', requireAuth, async (req, res, next) => {
+  try {
+    const { platform } = req.params;
+    const { playlist_id, cursor } = req.body || {};
+    if (!SYNC_PLATFORMS.has(platform)) {
+      return res.status(400).json({ error: 'Unsupported platform' });
+    }
+    if (!playlist_id) {
+      return res.status(400).json({ error: 'playlist_id is required' });
+    }
+    const result = await previewProviderPlaylistPage(
+      req.user.user_id,
+      platform,
+      String(playlist_id),
+      cursor ? String(cursor) : undefined
+    );
+    return res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:platform/import-page', requireAuth, async (req, res, next) => {
+  try {
+    const { platform } = req.params;
+    const { playlist_id, title, cursor, idempotency_key } = req.body || {};
+    const idemKey = req.headers['idempotency-key'] || idempotency_key;
+    if (!SYNC_PLATFORMS.has(platform)) {
+      return res.status(400).json({ error: 'Unsupported platform' });
+    }
+    if (!playlist_id) {
+      return res.status(400).json({ error: 'playlist_id is required' });
+    }
+    const result = await importProviderPlaylistPage(
+      req.user.user_id,
+      platform,
+      String(playlist_id),
+      title ? String(title) : undefined,
+      cursor ? String(cursor) : undefined,
+      idemKey ? String(idemKey) : null
+    );
+    return res.status(result.rate_limited ? 429 : 200).json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:platform/export-playlist', requireAuth, async (req, res, next) => {
+  try {
+    const { platform } = req.params;
+    const { playlist_id, approved } = req.body || {};
+    if (!SYNC_PLATFORMS.has(platform)) {
+      return res.status(400).json({ error: 'Unsupported platform' });
+    }
+    if (!Number.isInteger(Number(playlist_id)) || Number(playlist_id) <= 0) {
+      return res.status(400).json({ error: 'Valid playlist_id is required' });
+    }
+    const result = await exportOmniStreamPlaylist(
+      req.user.user_id,
+      platform,
+      Number(playlist_id),
+      Boolean(approved)
+    );
+    return res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+module.exports = router;

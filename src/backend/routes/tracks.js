@@ -1,0 +1,237 @@
+const express = require('express');
+const db = require('../config/db');
+const { requireAuth } = require('../middleware/auth');
+const { recordAuditLog } = require('../services/operationalSafety');
+const {
+  streamCache,
+  getStreamCacheKey,
+  invalidateTrackStreamCache,
+} = require('../services/dsaRegistry');
+const {
+  MIN_FALLBACK_CONFIDENCE,
+  buildPlaybackMetadata,
+  verifyPlatformSourceRow,
+} = require('../services/playbackResolver');
+
+const router = express.Router();
+
+async function canModifyTrackSources(user, trackId) {
+  if (!user) return false;
+  if (user.role === 'Admin') return true;
+  const rows = await db.query(
+    `SELECT 1 FROM Local_Uploads WHERE master_track_id = ? AND owner_id = ?
+     UNION ALL
+     SELECT 1 FROM Source_Provenance WHERE master_track_id = ? AND imported_by_user_id = ?
+     LIMIT 1`,
+    [trackId, user.user_id, trackId, user.user_id]
+  );
+  return rows.length > 0;
+}
+
+const VALID_PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload']);
+
+router.get('/', async (req, res, next) => {
+  try {
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
+    const rows = await db.query(
+      `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.total_plays, mt.is_demo,
+              g.genre_name, al.title AS album_title, al.cover_art_url,
+              GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
+              SUM(CASE WHEN ps.is_available = TRUE THEN 1 ELSE 0 END) AS available_sources
+       FROM Master_Tracks mt
+       INNER JOIN Genres g ON g.genre_id = mt.genre_id
+       LEFT JOIN Albums al ON al.album_id = mt.album_id
+       LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
+       LEFT JOIN Artists a ON a.artist_id = ta.artist_id
+       LEFT JOIN Platform_Sources ps ON ps.master_track_id = mt.master_track_id
+       WHERE mt.status = 'Active'
+       GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, mt.total_plays, mt.is_demo,
+                g.genre_name, al.title, al.cover_art_url
+       ORDER BY mt.master_track_id ASC
+       LIMIT ?`,
+      [limit]
+    );
+    return res.json({ tracks: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:id/stream', async (req, res, next) => {
+  try {
+    const trackId = Number(req.params.id);
+    if (!Number.isInteger(trackId) || trackId <= 0) {
+      return res.status(400).json({ error: 'Invalid track id' });
+    }
+
+    const preferredPlatform = req.query.platform ? String(req.query.platform) : '';
+    if (preferredPlatform && !VALID_PLATFORMS.has(preferredPlatform)) {
+      return res.status(400).json({ error: 'Invalid platform parameter' });
+    }
+
+    const cacheKey = getStreamCacheKey(trackId, preferredPlatform);
+    const cached = streamCache.get(cacheKey);
+    if (cached) {
+      return res.json({ ...cached, cached: true });
+    }
+
+    const [resultSets] = await db.getPool().query('CALL sp_resolve_track_stream(?, ?)', [
+      trackId,
+      preferredPlatform || null,
+    ]);
+    const rows = Array.isArray(resultSets) && Array.isArray(resultSets[0])
+      ? resultSets[0]
+      : resultSets;
+
+    const resolved = rows && rows[0];
+    if (!resolved) {
+      return res.status(404).json({ error: 'No available stream source for this track' });
+    }
+
+    const fallbackTriggered = Boolean(resolved.fallback_triggered);
+    let matchConfidence = 100.0;
+
+    if (fallbackTriggered && resolved.requested_source_id) {
+      const fbRows = await db.query(
+        `SELECT match_confidence
+         FROM Track_Fallbacks
+         WHERE primary_source_id = ? AND backup_source_id = ?
+         LIMIT 1`,
+        [resolved.requested_source_id, resolved.source_id]
+      );
+      if (fbRows.length > 0) {
+        matchConfidence = Number(fbRows[0].match_confidence);
+        if (matchConfidence < MIN_FALLBACK_CONFIDENCE) {
+          return res.status(409).json({
+            error: `Fallback source confidence (${matchConfidence}%) is below required threshold (${MIN_FALLBACK_CONFIDENCE}%)`,
+          });
+        }
+      }
+    }
+
+    const playbackMeta = buildPlaybackMetadata(resolved);
+
+    const payload = {
+      source_id: resolved.source_id,
+      master_track_id: resolved.master_track_id,
+      platform: resolved.platform,
+      external_track_id: resolved.external_track_id,
+      stream_uri: resolved.stream_uri,
+      ...playbackMeta,
+      fallback_triggered: fallbackTriggered,
+      match_confidence: matchConfidence,
+      requested_source_id: resolved.requested_source_id || null,
+      cached: false,
+    };
+
+    streamCache.put(cacheKey, payload);
+    return res.json(payload);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/verify', requireAuth, async (req, res, next) => {
+  try {
+    const trackId = Number(req.params.id);
+    if (!Number.isInteger(trackId) || trackId <= 0) {
+      return res.status(400).json({ error: 'Invalid track id' });
+    }
+    if (!(await canModifyTrackSources(req.user, trackId))) {
+      await recordAuditLog({
+        userId: req.user.user_id,
+        action: 'verify_track_sources',
+        resourceType: 'Master_Tracks',
+        resourceId: trackId,
+        outcome: 'Denied',
+      });
+      return res.status(403).json({ error: 'Forbidden: you do not own this track' });
+    }
+
+    const sources = await db.query(
+      `SELECT source_id, master_track_id, platform, external_track_id, stream_uri, is_available, last_verified_at
+       FROM Platform_Sources
+       WHERE master_track_id = ?
+       ORDER BY source_id ASC`,
+      [trackId]
+    );
+
+    if (!sources.length) {
+      return res.status(404).json({ error: 'No platform sources found for track' });
+    }
+
+    const results = [];
+    for (const src of sources) {
+      let report;
+      try {
+        report = await verifyPlatformSourceRow(src);
+      } catch (err) {
+        report = {
+          source_id: src.source_id,
+          platform: src.platform,
+          playable: false,
+          reason: err.message || 'Verification failed',
+          canonical_url: null,
+          embed_url: null,
+          checked_at: new Date().toISOString(),
+        };
+      }
+
+      await db.query(
+        `UPDATE Platform_Sources
+         SET is_available = ?, last_verified_at = NOW()
+         WHERE source_id = ? AND master_track_id = ?`,
+        [report.playable, src.source_id, trackId]
+      );
+      results.push(report);
+    }
+
+    invalidateTrackStreamCache(trackId);
+    return res.json({ master_track_id: trackId, sources: results });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/:id/sources/:sourceId/availability', requireAuth, async (req, res, next) => {
+  try {
+    const trackId = Number(req.params.id);
+    const sourceId = Number(req.params.sourceId);
+    const { is_available } = req.body || {};
+
+    if (!Number.isInteger(trackId) || trackId <= 0 || !Number.isInteger(sourceId) || sourceId <= 0) {
+      return res.status(400).json({ error: 'Invalid track or source id' });
+    }
+    if (!(await canModifyTrackSources(req.user, trackId))) {
+      await recordAuditLog({
+        userId: req.user.user_id,
+        action: 'update_source_availability',
+        resourceType: 'Platform_Sources',
+        resourceId: sourceId,
+        outcome: 'Denied',
+      });
+      return res.status(403).json({ error: 'Forbidden: you do not own this source' });
+    }
+    if (typeof is_available !== 'boolean') {
+      return res.status(400).json({ error: 'is_available must be a boolean' });
+    }
+
+    const result = await db.query(
+      `UPDATE Platform_Sources
+       SET is_available = ?, last_verified_at = NOW()
+       WHERE source_id = ? AND master_track_id = ?`,
+      [is_available, sourceId, trackId]
+    );
+
+    if (!result.affectedRows) {
+      return res.status(404).json({ error: 'Platform source not found for track' });
+    }
+
+    invalidateTrackStreamCache(trackId);
+    return res.json({ master_track_id: trackId, source_id: sourceId, is_available });
+  } catch (err) {
+    next(err);
+  }
+});
+
+module.exports = router;

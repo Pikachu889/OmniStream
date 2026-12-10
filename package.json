@@ -1,0 +1,21 @@
+{
+  "name": "omnistream",
+  "version": "1.0.0",
+  "private": true,
+  "description": "OmniStream Unified Cross-Platform Audio Aggregator",
+  "scripts": {
+    "start": "node src/backend/server.js",
+    "db:reseed": "node scripts/reseed-db.js",
+    "db:migrate": "node scripts/migrate-db.js",
+    "verify:live": "node scripts/verify-providers-live.js",
+    "test:dsa": "node --test tests/dsa/dsa.test.js",
+    "test:api": "node --test tests/backend/api.test.js tests/backend/phase5_providers.test.js tests/backend/phase6_catalog_search.test.js tests/backend/phase7_playback_verify.test.js tests/backend/phase8_oauth_sync.test.js tests/backend/phase9_matching_provenance.test.js tests/backend/phase10_local_uploads.test.js tests/backend/phase11_safety_auth.test.js tests/backend/phase12_production.test.js tests/backend/phase13_deployment.test.js",
+    "test": "node --test tests/dsa/dsa.test.js tests/backend/api.test.js tests/backend/phase5_providers.test.js tests/backend/phase6_catalog_search.test.js tests/backend/phase7_playback_verify.test.js tests/backend/phase8_oauth_sync.test.js tests/backend/phase9_matching_provenance.test.js tests/backend/phase10_local_uploads.test.js tests/backend/phase11_safety_auth.test.js tests/backend/phase12_production.test.js tests/backend/phase13_deployment.test.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1",
+    "mysql2": "^3.22.0"
+  }
+}

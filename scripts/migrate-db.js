@@ -1,0 +1,50 @@
+require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
+const mysql = require('mysql2/promise');
+const { buildConnectionOptions } = require('../src/backend/config/db');
+
+const MIGRATIONS = [
+  'db/04_provenance_and_matching.sql',
+  'db/05_curated_cc_seed.sql',
+  'db/06_local_uploads.sql',
+  'db/07_jobs_idempotency_audit.sql',
+];
+
+async function main() {
+  const conn = await mysql.createConnection({
+    ...buildConnectionOptions(),
+    multipleStatements: true,
+  });
+
+  try {
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS Schema_Migrations (
+        migration_name VARCHAR(255) PRIMARY KEY,
+        applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
+
+    const [appliedRows] = await conn.query('SELECT migration_name FROM Schema_Migrations');
+    const applied = new Set(appliedRows.map((r) => r.migration_name));
+
+    for (const relPath of MIGRATIONS) {
+      if (applied.has(relPath)) {
+        console.log(`Skipping already-applied migration: ${relPath}`);
+        continue;
+      }
+      const sql = fs.readFileSync(path.resolve(__dirname, '..', relPath), 'utf8');
+      console.log(`Applying migration: ${relPath}...`);
+      await conn.query(sql);
+      await conn.query('INSERT INTO Schema_Migrations (migration_name) VALUES (?)', [relPath]);
+    }
+    console.log('Migrations up to date.');
+  } finally {
+    await conn.end();
+  }
+}
+
+main().catch((err) => {
+  console.error('Migration failed:', err.message);
+  process.exit(1);
+});

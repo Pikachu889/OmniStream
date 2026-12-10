@@ -1,0 +1,175 @@
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+
+export function resolveApiUrl(path) {
+  return path.startsWith('http') ? path : `${API_BASE}${path}`;
+}
+
+async function request(url, options = {}) {
+  const targetUrl = resolveApiUrl(url);
+  const res = await fetch(targetUrl, {
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    ...options,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || data.error_message || `Request failed (${res.status})`);
+    err.status = res.status;
+    err.payload = data;
+    throw err;
+  }
+  return data;
+}
+
+export function loginUser(credentials) {
+  return request('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(credentials),
+  });
+}
+
+export function registerUser(payload) {
+  return request('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchTracks(limit = 50) {
+  return request(`/api/tracks?limit=${limit}`);
+}
+
+export function fetchTrackStream(trackId, platform = '') {
+  const qs = platform ? `?platform=${encodeURIComponent(platform)}` : '';
+  return request(`/api/tracks/${trackId}/stream${qs}`);
+}
+
+export function searchTracks(query, signal) {
+  return request(`/api/search?q=${encodeURIComponent(query)}&limit=8`, { signal });
+}
+
+export function searchCatalog(query, signal) {
+  return request(`/api/catalog/search?q=${encodeURIComponent(query)}&limit=5`, { signal });
+}
+
+export function fetchUsers() {
+  return request('/api/playlists/users');
+}
+
+export function fetchPlaylists(token) {
+  return request('/api/playlists', {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function fetchPlaylistDetail(playlistId, token) {
+  return request(`/api/playlists/${playlistId}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function fetchSmartShuffle(playlistId, userId, token) {
+  const qs = userId ? `?userId=${userId}` : '';
+  return request(`/api/playlists/${playlistId}/shuffle${qs}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function createBlendPlaylist(userIds, title = '', token) {
+  return request('/api/playlists/blend', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ userIds, title: title || undefined, limit: 15 }),
+  });
+}
+
+export function syncImport(payload) {
+  return request('/api/sync/import', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function syncExport(payload) {
+  return request('/api/sync/export', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchProviderStatus() {
+  return request('/api/auth/providers/status');
+}
+
+export function fetchMyConnections(token) {
+  return request('/api/auth/connections/me', {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function startProviderOAuth(platform, action, token) {
+  return request(`/api/auth/${encodeURIComponent(platform)}?action=${encodeURIComponent(action)}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function fetchProviderPlaylists(platform, token, cursor = '') {
+  const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+  return request(`/api/sync/${encodeURIComponent(platform)}/playlists${qs}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function previewProviderPlaylist(platform, playlistId, token, cursor = '') {
+  return request(`/api/sync/${encodeURIComponent(platform)}/preview`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ playlist_id: playlistId, cursor: cursor || undefined }),
+  });
+}
+
+export function importProviderPlaylistPage(platform, playlistId, title, token, cursor = '') {
+  return request(`/api/sync/${encodeURIComponent(platform)}/import-page`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({
+      playlist_id: playlistId,
+      title: title || undefined,
+      cursor: cursor || undefined,
+    }),
+  });
+}
+
+export function exportProviderPlaylist(platform, playlistId, approved, token) {
+  return request(`/api/sync/${encodeURIComponent(platform)}/export-playlist`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ playlist_id: Number(playlistId), approved }),
+  });
+}
+
+export async function uploadAudioFile(file, { title, durationSeconds }, token) {
+  const res = await fetch(resolveApiUrl('/api/uploads'), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': file.type || 'audio/mpeg',
+      'X-Track-Title': title || file.name,
+      'X-Original-Filename': file.name,
+      'X-Duration-Seconds': String(durationSeconds || 1),
+      'X-Rights-Confirmed': 'true',
+    },
+    body: file,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Upload failed (${res.status})`);
+  }
+  return data;
+}
+
+export function createStreamTicket(uploadId, token) {
+  return request(`/api/uploads/${encodeURIComponent(uploadId)}/stream-ticket`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}

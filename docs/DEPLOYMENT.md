@@ -1,0 +1,109 @@
+# OmniStream Production Deployment Guide (Pre-Vercel Checklist)
+
+## 1. Split Architecture
+- **Frontend (`client/`):** Deploy as a static Vite SPA on **Vercel** (`client/vercel.json`). Set `VITE_API_BASE_URL=https://api.yourdomain.com` at build time so every API call — including raw audio uploads — targets the deployed backend.
+- **Backend (`src/backend/`):** Deploy as a persistent Node.js container (`Dockerfile`) on Railway, Render, Fly.io, or Cloud Run. Do **not** run local file uploads on ephemeral serverless functions (`VERCEL=1` with `STORAGE_BACKEND=local` is explicitly blocked at runtime).
+- **Database:** Managed MySQL 8.0+ (e.g., AWS RDS, Aiven, Railway MySQL, TiDB Cloud).
+- **Media Storage:** S3-compatible object storage (`STORAGE_BACKEND=s3`) for `Local_Uploads` — AWS S3 or any S3-compatible service (Cloudflare R2, Backblaze B2, MinIO, etc.).
+
+---
+
+## 2. Managed MySQL Setup & TLS
+
+1. Create a managed MySQL 8.0+ instance and a **least-privilege** application user — grant only what the schema needs, e.g.:
+   ```sql
+   CREATE USER 'omnistream_app'@'%' IDENTIFIED BY '<strong-password>';
+   GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES
+     ON omnistream.* TO 'omnistream_app'@'%';
+   -- Avoid GRANT ALL / SUPERUSER; the app never needs FILE, SHUTDOWN, or GRANT OPTION.
+   ```
+2. Point the backend at the provider endpoint:
+   ```
+   DB_HOST=your-db-host.example.com
+   DB_PORT=3306            # use the provider's TLS port if different
+   DB_USER=omnistream_app
+   DB_PASSWORD=<from-your-secret-manager>
+   DB_NAME=omnistream
+   DB_SSL=true
+   ```
+3. **TLS verification (required for managed endpoints):**
+   - `DB_SSL=true` enables TLS with full certificate verification (`rejectUnauthorized: true`).
+   - For providers that present a private CA (AWS RDS, Aiven, some managed hosts), download the provider's CA bundle and set `DB_SSL_CA=/etc/ssl/certs/<provider>-ca.pem` in the container (mount it via your platform's secret/volume mechanism). The app reads the file at connection time.
+   - `DB_SSL_REJECT_UNAUTHORIZED=false` disables verification — **development/self-signed only, never production**.
+4. The same config builder (`buildConnectionOptions` in `src/backend/config/db.js`) is shared by the API pool, `npm run db:migrate`, and `npm run db:reseed`, so TLS settings apply everywhere.
+5. Diagnostics: `GET /api/health` reports `db: connected` + `db_ssl` and fails with `503` when the DB is unreachable; startup logs print host/port/database/MySQL version/TLS mode — never credentials. Verify connectivity after deploy:
+   ```bash
+   curl https://api.yourdomain.com/api/health
+   ```
+
+## 3. S3-Compatible Media Storage
+
+1. Create a private bucket (block all public access) dedicated to uploads.
+2. Create an IAM user / API token scoped to **that bucket only** with least privilege:
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:ListBucket"],
+         "Resource": [
+           "arn:aws:s3:::YOUR_BUCKET",
+           "arn:aws:s3:::YOUR_BUCKET/*"
+         ]
+       }
+     ]
+   }
+   ```
+   `ListBucket` is required for orphan cleanup (`cleanupOrphanFiles`); object-level actions cover upload/stat/range-stream/delete. No `s3:*` wildcards, no other buckets.
+3. Configure the backend:
+   ```
+   STORAGE_BACKEND=s3
+   S3_BUCKET=your-bucket
+   S3_REGION=us-east-1            # or 'auto' for Cloudflare R2
+   S3_ENDPOINT=                  # leave empty for AWS S3 (virtual-hosted style);
+                                 # set e.g. https://<account>.r2.cloudflarestorage.com for R2/MinIO/B2
+   S3_ACCESS_KEY_ID=<from-secret-manager>
+   S3_SECRET_ACCESS_KEY=<from-secret-manager>
+   ```
+   Requests are SigV4-signed server-side; credentials never reach the browser. Audio stays private — playback uses `POST /api/uploads/:id/stream-ticket` (60s, upload-scoped) or an `Authorization` header; session tokens are never accepted in URLs.
+4. Orphan cleanup runs via `cleanupOrphanFiles(knownKeys)` — on S3 it lists bucket objects (`ListObjectsV2`) and deletes keys not referenced by `Local_Uploads`.
+
+## 4. Environment Secrets & CORS
+1. Rotate `AUTH_SECRET` and `TOKEN_ENCRYPTION_KEY` (32+ random bytes each). Never reuse development secrets or commit `.env`.
+2. Set `ALLOWED_ORIGINS` to your exact HTTPS frontend domain(s), e.g. `https://omnistream.vercel.app`.
+3. Configure `RATE_LIMIT_MAX=120` (per-IP requests/minute) and monitor `/api/health` (DB connectivity) + `/api/health/live` (container liveness).
+
+---
+
+## 5. OAuth Redirect URIs & Provider Review
+Update each provider developer console with your deployed **backend** callback URL:
+- **Spotify:** `https://api.yourdomain.com/api/auth/Spotify/callback` (Personal tier is limited to 5 allowlisted users; Extended Quota requires Spotify app review). Playlist reads/writes use the current `/v1/playlists/{id}/items` endpoints.
+- **YouTube:** `https://api.yourdomain.com/api/auth/YouTube/callback` (default `search.list` quota is 100 units/day; request a quota increase for production search volume).
+- **SoundCloud:** `https://api.yourdomain.com/api/auth/SoundCloud/callback` (requires registered app credentials). **Without credentials**, SoundCloud catalog search falls back to scraping public pages — unofficial, can break on markup changes, results are tagged `metadata_source: "scrape"`. Set `SOUNDCLOUD_SCRAPE_ENABLED=false` to disable. Scraped playback is verified via SoundCloud's official oEmbed endpoint.
+
+---
+
+## 6. Database Migrations, Backups & Rollback Plan
+- **Initial schema:** Run `db/01_schema.sql` and `db/02_triggers_procedures.sql` on the managed MySQL instance (via `mysql` client or `npm run db:reseed` for a full demo reset — do **not** reseed production).
+- **Forward migrations:** Run `npm run db:migrate` (`scripts/migrate-db.js`), which tracks applied files in `Schema_Migrations` and uses the same TLS config as the API.
+- **Automated Backups:** Enable daily snapshots/PITR in your managed MySQL provider and take a pre-deploy dump:
+  ```bash
+  mysqldump -h "$DB_HOST" -u "$DB_USER" -p --single-transaction --routines --triggers "$DB_NAME" > backup_pre_deploy.sql
+  ```
+- **Restore procedure:**
+  ```bash
+  mysql -h "$DB_HOST" -u "$DB_USER" -p "$DB_NAME" < backup_pre_deploy.sql
+  ```
+  For point-in-time recovery, use your provider's snapshot/PITR console instead of manual dumps.
+- **Rollback Plan:**
+  1. Revert the backend container image to the previous release tag.
+  2. Roll back the Vercel frontend deployment to the previous production alias.
+  3. Restore `backup_pre_deploy.sql` (or provider PITR) if a schema change caused incompatibility.
+
+---
+
+## 7. Privacy & Data Retention Disclosures
+- **OAuth Tokens:** Encrypted at rest using AES-256-GCM (`tokenCrypto.js`) and never returned in API responses; deleted immediately on `DELETE /api/auth/:platform`.
+- **Live Provider Metadata:** Cached ephemerally in memory (60s TTL) and not persisted unless a user explicitly imports or saves a track (`Source_Provenance` records origin and attribution). SoundCloud results obtained by scraping are marked `metadata_source: "scrape"`.
+- **User Uploads:** Objects live in a private S3 bucket; audio is served only to the authenticated owner via short-lived stream tickets (`GET /api/uploads/:id/stream`) and deleted from DB and storage on `DELETE /api/uploads/:id`.
