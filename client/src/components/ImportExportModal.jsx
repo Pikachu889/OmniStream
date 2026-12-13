@@ -8,6 +8,32 @@ import {
   previewProviderPlaylist,
   startProviderOAuth,
 } from '../api';
+import Dialog from './ui/Dialog';
+import ProviderMark from './ui/ProviderMark';
+import { CheckIcon, CloseIcon, ExternalIcon, RefreshIcon, SyncIcon } from './ui/Icons';
+import { formatCount } from '../lib/format';
+
+const PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud'];
+
+const OUTCOME_LABELS = {
+  matched_existing: 'Already in library',
+  matched_fuzzy: 'Matched',
+  imported_new: 'Added',
+  queued_for_review: 'Needs review',
+  Success: 'Imported',
+};
+
+function outcomeLabel(outcome) {
+  return OUTCOME_LABELS[outcome] || String(outcome || 'Updated').replace(/_/g, ' ');
+}
+
+function resultLabel(status) {
+  const key = String(status || '').toLowerCase();
+  if (key === 'success') return { text: 'Finished', tone: 'badge-ok' };
+  if (key === 'partial_failure') return { text: 'Finished with some tracks skipped', tone: 'badge-demo' };
+  if (key === 'rolled_back') return { text: 'No changes were made', tone: 'badge-demo' };
+  return { text: status || 'Update', tone: 'badge-muted' };
+}
 
 export default function ImportExportModal({
   open,
@@ -15,11 +41,13 @@ export default function ImportExportModal({
   playlists,
   authToken,
   onSynced,
+  onRequestSignIn,
 }) {
   const [mode, setMode] = useState('import');
   const [platform, setPlatform] = useState('Spotify');
   const [providerStatus, setProviderStatus] = useState({});
   const [connections, setConnections] = useState([]);
+  const [metaLoading, setMetaLoading] = useState(false);
 
   const [providerPlaylists, setProviderPlaylists] = useState([]);
   const [selectedProviderPlaylist, setSelectedProviderPlaylist] = useState('');
@@ -31,35 +59,88 @@ export default function ImportExportModal({
   const [exportApproved, setExportApproved] = useState(false);
 
   const [loading, setLoading] = useState(false);
+  const [connecting, setConnecting] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (!open) return;
-    fetchProviderStatus()
-      .then((d) => setProviderStatus(d.providers || {}))
+    if (!open) return undefined;
+    let cancelled = false;
+    setMetaLoading(true);
+
+    const statusPromise = fetchProviderStatus()
+      .then((data) => {
+        if (!cancelled) setProviderStatus(data.providers || {});
+      })
       .catch(() => {});
-    if (authToken) {
-      fetchMyConnections(authToken)
-        .then((d) => setConnections(d.connections || []))
-        .catch(() => {});
-    }
+
+    const connectionPromise = authToken
+      ? fetchMyConnections(authToken)
+          .then((data) => {
+            if (!cancelled) setConnections(data.connections || []);
+          })
+          .catch(() => {})
+      : Promise.resolve();
+
+    Promise.allSettled([statusPromise, connectionPromise]).finally(() => {
+      if (!cancelled) setMetaLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, [open, authToken]);
 
-  if (!open) return null;
+  useEffect(() => {
+    if (playlists.length === 0) {
+      setExportPlaylistId('');
+      return;
+    }
+    setExportPlaylistId((previous) => {
+      const stillExists = playlists.some(
+        (playlist) => String(playlist.playlist_id) === String(previous)
+      );
+      return stillExists ? previous : playlists[0].playlist_id;
+    });
+  }, [playlists]);
 
-  const isConfigured = providerStatus[platform]?.configured;
-  const isConnected = connections.some((c) => c.platform_name === platform);
+  const isConfigured = Boolean(providerStatus[platform]?.configured);
+  const isConnected = connections.some((connection) => connection.platform_name === platform);
+  const providerChecked = Boolean(providerStatus[platform]);
 
   async function handleConnectProvider() {
     setError('');
+    setConnecting(true);
     try {
       const data = await startProviderOAuth(platform, mode, authToken);
-      if (data.authorization_url) {
-        window.open(data.authorization_url, '_blank', 'noopener,noreferrer');
+      if (!data.authorization_url) {
+        throw new Error('The provider did not return a sign-in link. Try again.');
+      }
+      const popup = window.open(data.authorization_url, '_blank');
+      if (popup) {
+        try {
+          popup.opener = null;
+        } catch {
+          // Cross-origin window handles may not be writable.
+        }
+      } else {
+        setError('Your browser blocked the provider sign-in window. Allow pop-ups and try again.');
       }
     } catch (err) {
-      setError(err.message || 'Unable to start OAuth flow');
+      setError(err.message || 'The provider sign-in could not be started.');
+    } finally {
+      setConnecting(false);
+    }
+  }
+
+  async function handleRefreshConnection() {
+    if (!authToken) return;
+    setError('');
+    try {
+      const data = await fetchMyConnections(authToken);
+      setConnections(data.connections || []);
+    } catch (err) {
+      setError(err.message || 'Connections could not be refreshed.');
     }
   }
 
@@ -67,13 +148,14 @@ export default function ImportExportModal({
     setLoading(true);
     setError('');
     setPreview(null);
+    setResult(null);
     try {
       const data = await fetchProviderPlaylists(platform, authToken);
       const list = data.playlists || [];
       setProviderPlaylists(list);
-      if (list.length > 0) setSelectedProviderPlaylist(list[0].id);
+      setSelectedProviderPlaylist(list[0]?.id || '');
     } catch (err) {
-      setError(err.message || 'Failed to load provider playlists');
+      setError(err.message || 'Provider playlists could not be loaded.');
     } finally {
       setLoading(false);
     }
@@ -92,7 +174,7 @@ export default function ImportExportModal({
       );
       setPreview(data);
     } catch (err) {
-      setError(err.message || 'Preview failed');
+      setError(err.message || 'The preview could not be loaded.');
     } finally {
       setLoading(false);
     }
@@ -103,7 +185,9 @@ export default function ImportExportModal({
     setLoading(true);
     setError('');
     try {
-      const chosen = providerPlaylists.find((p) => p.id === selectedProviderPlaylist);
+      const chosen = providerPlaylists.find(
+        (playlist) => String(playlist.id) === String(selectedProviderPlaylist)
+      );
       const res = await importProviderPlaylistPage(
         platform,
         selectedProviderPlaylist,
@@ -112,7 +196,7 @@ export default function ImportExportModal({
         importCursor
       );
       setResult(res);
-      setImportedItems((prev) => [...prev, ...(res.items || [])]);
+      setImportedItems((previous) => [...previous, ...(res.items || [])]);
       setImportCursor(res.next_cursor || res.resume_cursor || '');
       onSynced?.();
     } catch (err) {
@@ -120,14 +204,14 @@ export default function ImportExportModal({
         setImportCursor(err.payload.resume_cursor);
         setResult(err.payload);
       }
-      setError(err.message || 'Import failed');
+      setError(err.message || 'The import did not finish.');
     } finally {
       setLoading(false);
     }
   }
 
-  async function handleExport(e) {
-    e.preventDefault();
+  async function handleExport(event) {
+    event.preventDefault();
     if (!exportPlaylistId) return;
     setLoading(true);
     setError('');
@@ -142,249 +226,372 @@ export default function ImportExportModal({
       setResult(res);
       onSynced?.();
     } catch (err) {
-      setError(err.message || 'Export failed');
+      setError(err.message || 'The export did not finish.');
     } finally {
       setLoading(false);
     }
   }
 
+  function changeMode(nextMode) {
+    setMode(nextMode);
+    setResult(null);
+    setError('');
+  }
+
+  function changePlatform(nextPlatform) {
+    setPlatform(nextPlatform);
+    setProviderPlaylists([]);
+    setSelectedProviderPlaylist('');
+    setPreview(null);
+    setImportCursor('');
+    setResult(null);
+    setError('');
+  }
+
+  const statusInfo = result ? resultLabel(result.status) : null;
+
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="sync-modal-title"
-      className="fixed inset-0 z-40 flex items-center justify-center overflow-y-auto bg-black/75 p-4"
-    >
-      <div className="w-full max-w-xl rounded-lg border border-border-subtle bg-charcoal p-5 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-border-subtle/60 pb-3">
-          <h2 id="sync-modal-title" className="text-base font-semibold text-primary">
-            Provider OAuth & Library Sync
+    <Dialog open={open} onClose={onClose} labelledBy="sync-modal-title" wide>
+      <div className="dialog-head">
+        <div>
+          <p className="dialog-kicker">Playlists in transit</p>
+          <h2 id="sync-modal-title" className="dialog-title">
+            Import and export
           </h2>
-          <button
-            type="button"
-            onClick={onClose}
-            className="btn-ghost px-2 py-1 text-xs"
-          >
-            Close
-          </button>
         </div>
+        <button type="button" onClick={onClose} className="icon-btn" aria-label="Close sync dialog">
+          <CloseIcon width={15} height={15} />
+        </button>
+      </div>
 
-        <div className="mt-4 flex gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setMode('import');
-              setResult(null);
-              setError('');
-            }}
-            className={`flex-1 rounded-md py-1.5 text-xs font-semibold focus-ring ${
-              mode === 'import' ? 'bg-emerald-600 text-white' : 'btn-secondary'
-            }`}
-          >
-            Resumable Import
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('export');
-              setResult(null);
-              setError('');
-            }}
-            className={`flex-1 rounded-md py-1.5 text-xs font-semibold focus-ring ${
-              mode === 'export' ? 'bg-emerald-600 text-white' : 'btn-secondary'
-            }`}
-          >
-            Approved Export
-          </button>
-        </div>
+      <div className="dialog-grid">
+        <aside className="dialog-aside">
+          <span className="state-icon">
+            <SyncIcon />
+          </span>
+          <h3 className="dialog-aside-title mt-3">Carry playlists across.</h3>
+          <p className="dialog-aside-text">
+            Bring playlists from a connected service into this room, or send an
+            OmniStream playlist back out. Imports can pause and resume; exports
+            only touch your account after you approve them.
+          </p>
+          <ul className="dialog-list">
+            <li>
+              <CheckIcon />
+              Imports resume where they left off
+            </li>
+            <li>
+              <CheckIcon />
+              Unmatched tracks are reported, never invented
+            </li>
+            <li>
+              <CheckIcon />
+              Provider credentials stay with the provider
+            </li>
+          </ul>
+        </aside>
 
-        <div className="mt-4 space-y-3">
-          <div className="flex items-end gap-2">
-            <div className="flex-1">
-              <label htmlFor="sync-platform" className="block text-xs font-medium text-slate-300">
-                Provider
-              </label>
-              <select
-                id="sync-platform"
-                value={platform}
-                onChange={(e) => {
-                  setPlatform(e.target.value);
-                  setProviderPlaylists([]);
-                  setPreview(null);
-                  setImportCursor('');
-                }}
-                className="input-base mt-1"
-              >
-                <option value="Spotify">Spotify</option>
-                <option value="YouTube">YouTube</option>
-                <option value="SoundCloud">SoundCloud</option>
-              </select>
+        <div className="dialog-body">
+          {!authToken && (
+            <div className="alert alert-warn mb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>Sign in to connect a provider and sync playlists.</span>
+                <button type="button" onClick={onRequestSignIn} className="btn btn-secondary btn-sm">
+                  Sign in
+                </button>
+              </div>
             </div>
+          )}
+
+          <div className="segmented" role="group" aria-label="Sync direction">
             <button
               type="button"
-              onClick={handleConnectProvider}
-              disabled={!authToken || !isConfigured}
-              className="btn-secondary px-3 py-2 text-emerald-300 disabled:opacity-40"
+              onClick={() => changeMode('import')}
+              className="segment"
+              aria-pressed={mode === 'import'}
             >
-              {isConnected ? 'Reconnect Provider' : 'Connect Provider'}
+              Import
+            </button>
+            <button
+              type="button"
+              onClick={() => changeMode('export')}
+              className="segment"
+              aria-pressed={mode === 'export'}
+            >
+              Export
             </button>
           </div>
 
-          {!authToken && (
-            <p className="text-xs text-amber-300">
-              Sign in with a valid session token to connect providers and run server-side sync.
+          <div className="form-row mt-4">
+            <label htmlFor="sync-platform" className="field-label">
+              Provider
+            </label>
+            <select
+              id="sync-platform"
+              value={platform}
+              onChange={(event) => changePlatform(event.target.value)}
+              className="field"
+            >
+              {PLATFORMS.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="result-panel mt-3">
+            <div className="result-panel-title">
+              <ProviderMark platform={platform} />
+              {metaLoading ? (
+                <span className="text-muted">Checking provider…</span>
+              ) : isConnected ? (
+                <span className="badge badge-ok">Connected</span>
+              ) : providerChecked && !isConfigured ? (
+                <span className="badge badge-demo">Not configured</span>
+              ) : (
+                <span className="badge badge-muted">Not connected</span>
+              )}
+            </div>
+            <p className="field-hint">
+              {metaLoading
+                ? 'Checking this provider’s availability.'
+                : !providerChecked
+                  ? 'Provider availability could not be checked.'
+                  : !isConfigured
+                    ? 'This provider is not configured on the server. Another provider may still work.'
+                    : isConnected
+                      ? `Your ${platform} account is connected for imports and approved exports.`
+                      : `Connect your ${platform} account to browse and sync playlists.`}
             </p>
-          )}
-          {!isConfigured && (
-            <p className="text-xs text-slate-400">
-              {platform} OAuth credentials are not configured on the server (`503 NOT_CONFIGURED`).
-            </p>
-          )}
+            <div className="flex flex-wrap gap-2 mt-2">
+              <button
+                type="button"
+                onClick={handleConnectProvider}
+                disabled={!authToken || !isConfigured || connecting || metaLoading}
+                className="btn btn-secondary btn-sm"
+              >
+                {connecting && <span className="spinner" aria-hidden="true" />}
+                {isConnected ? 'Reconnect' : 'Connect provider'}
+              </button>
+              {isConnected && (
+                <button
+                  type="button"
+                  onClick={handleRefreshConnection}
+                  className="btn btn-ghost btn-sm"
+                >
+                  <RefreshIcon width={13} height={13} />
+                  Refresh status
+                </button>
+              )}
+            </div>
+          </div>
 
           {mode === 'import' ? (
-            <div className="space-y-3">
-              <div className="flex gap-2">
+            <div className="form-stack mt-4">
+              <div className="flex flex-wrap items-end gap-2">
                 <button
                   type="button"
                   onClick={handleLoadPlaylists}
-                  disabled={loading || !authToken}
-                  className="btn-secondary disabled:opacity-50"
+                  disabled={loading || !authToken || (providerChecked && !isConfigured)}
+                  className="btn btn-secondary"
                 >
-                  Load {platform} Playlists
+                  {loading && <span className="spinner" aria-hidden="true" />}
+                  Load {platform} playlists
                 </button>
                 {providerPlaylists.length > 0 && (
-                  <select
-                    aria-label="Provider playlist"
-                    value={selectedProviderPlaylist}
-                    onChange={(e) => {
-                      setSelectedProviderPlaylist(e.target.value);
-                      setImportCursor('');
-                      setPreview(null);
-                    }}
-                    className="input-base flex-1 px-2.5 py-1.5 text-xs"
-                  >
-                    {providerPlaylists.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.title} ({p.track_count} tracks)
-                      </option>
-                    ))}
-                  </select>
+                  <div className="form-row min-w-0 flex-1">
+                    <label htmlFor="provider-playlist" className="field-label">
+                      Playlist to import
+                    </label>
+                    <select
+                      id="provider-playlist"
+                      value={selectedProviderPlaylist}
+                      onChange={(event) => {
+                        setSelectedProviderPlaylist(event.target.value);
+                        setImportCursor('');
+                        setPreview(null);
+                        setResult(null);
+                      }}
+                      className="field"
+                    >
+                      {providerPlaylists.map((playlist) => (
+                        <option key={playlist.id} value={playlist.id}>
+                          {playlist.title}
+                          {typeof playlist.track_count === 'number'
+                            ? ` (${formatCount(playlist.track_count)} tracks)`
+                            : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 )}
               </div>
 
+              {providerPlaylists.length === 0 && !loading && (
+                <p className="field-hint">
+                  Load this provider&apos;s playlists to choose one to bring over.
+                </p>
+              )}
+
               {selectedProviderPlaylist && (
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
                     onClick={handlePreview}
                     disabled={loading}
-                    className="btn-secondary disabled:opacity-50"
+                    className="btn btn-secondary"
                   >
-                    Preview Page
+                    Preview first page
                   </button>
                   <button
                     type="button"
                     onClick={handleImportPage}
                     disabled={loading}
-                    className="btn-primary px-4 disabled:opacity-50"
+                    className="btn btn-primary"
                   >
-                    {importCursor ? 'Resume / Next Page' : 'Import Page'}
+                    {loading && <span className="spinner" aria-hidden="true" />}
+                    {importCursor ? 'Continue import' : 'Import page'}
                   </button>
                 </div>
               )}
 
               {preview && (
-                <div className="rounded-md border border-slate-700 bg-slate-950 p-3 text-xs">
-                  <div className="font-semibold text-slate-200">
-                    Preview: {preview.matched_count} matched · {preview.unmatched_count} new
-                  </div>
-                  <ul className="mt-2 max-h-28 space-y-1 overflow-y-auto text-slate-400">
-                    {(preview.items || []).map((it) => (
-                      <li key={it.external_id} className="flex justify-between">
-                        <span className="truncate">{it.title}</span>
-                        <span className={it.matched ? 'text-emerald-400' : 'text-amber-300'}>
-                          {it.matched ? 'Matched' : 'New'}
+                <div className="result-panel" role="status">
+                  <p className="result-panel-title">
+                    <span>Preview</span>
+                    <span>
+                      {formatCount(preview.matched_count)} matched ·{' '}
+                      {formatCount(preview.unmatched_count)} new
+                    </span>
+                  </p>
+                  <ul className="result-list">
+                    {(preview.items || []).map((item) => (
+                      <li key={item.external_id}>
+                        <span>{item.title}</span>
+                        <span className={item.matched ? 'text-ok' : 'text-demo'}>
+                          {item.matched ? 'In library' : 'New'}
                         </span>
                       </li>
                     ))}
                   </ul>
+                  <p className="field-hint">
+                    This is the first page. Importing saves the page and lets you
+                    continue when you are ready.
+                  </p>
                 </div>
               )}
             </div>
           ) : (
-            <form onSubmit={handleExport} className="space-y-3">
-              <div>
-                <label htmlFor="sync-playlist" className="block text-xs font-medium text-slate-300">
-                  OmniStream Playlist to Export
+            <form onSubmit={handleExport} className="form-stack mt-4">
+              <div className="form-row">
+                <label htmlFor="sync-playlist" className="field-label">
+                  OmniStream playlist to export
                 </label>
                 <select
                   id="sync-playlist"
                   value={exportPlaylistId}
-                  onChange={(e) => setExportPlaylistId(e.target.value)}
-                  className="input-base mt-1"
+                  onChange={(event) => setExportPlaylistId(event.target.value)}
+                  className="field"
+                  disabled={playlists.length === 0}
                 >
-                  {playlists.map((pl) => (
-                    <option key={pl.playlist_id} value={pl.playlist_id}>
-                      {pl.title} ({pl.track_count} tracks)
-                    </option>
-                  ))}
+                  {playlists.length === 0 ? (
+                    <option value="">No playlists available</option>
+                  ) : (
+                    playlists.map((playlist) => (
+                      <option key={playlist.playlist_id} value={playlist.playlist_id}>
+                        {playlist.title} ({formatCount(playlist.track_count)} tracks)
+                      </option>
+                    ))
+                  )}
                 </select>
+                {playlists.length === 0 && (
+                  <p className="field-hint">
+                    Save a playlist or make a blend first, then return here to
+                    export it.
+                  </p>
+                )}
               </div>
 
-              <label className="flex items-center gap-2 text-xs text-slate-300">
+              <label className="check-row">
                 <input
                   type="checkbox"
                   checked={exportApproved}
-                  onChange={(e) => setExportApproved(e.target.checked)}
+                  onChange={(event) => setExportApproved(event.target.checked)}
                 />
-                I approve creating/updating a private playlist on my connected {platform} account.
+                <span>
+                  I approve creating or updating a private playlist on my
+                  connected {platform} account.
+                </span>
               </label>
 
-              <button
-                type="submit"
-                disabled={loading || !exportApproved || !authToken}
-                className="btn-primary px-4 disabled:opacity-50"
-              >
-                {loading ? 'Exporting...' : 'Export Approved Playlist'}
-              </button>
+              <div className="form-actions">
+                <button
+                  type="submit"
+                  disabled={loading || !exportApproved || !authToken || !exportPlaylistId}
+                  className="btn btn-primary"
+                >
+                  {loading && <span className="spinner" aria-hidden="true" />}
+                  {loading ? 'Exporting…' : 'Export approved playlist'}
+                </button>
+              </div>
             </form>
           )}
 
           {error && (
-            <div role="alert" className="rounded-md border border-rose-800/60 bg-rose-950/40 p-3 text-xs text-rose-300">
+            <div role="alert" className="alert alert-error mt-3">
               {error}
             </div>
           )}
 
           {result && (
-            <div className="rounded-md border border-slate-700 bg-slate-950 p-3 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-slate-200">Status: {result.status}</span>
-                <span className="text-slate-400">Processed: {result.tracks_processed}</span>
+            <div className="result-panel mt-3" role="status">
+              <div className="result-panel-title">
+                <span>{statusInfo?.text}</span>
+                <span className={`badge ${statusInfo?.tone || 'badge-muted'}`}>
+                  {formatCount(result.tracks_processed)} tracks processed
+                </span>
               </div>
+              {result.error_message && (
+                <p className="field-hint">{result.error_message}</p>
+              )}
               {result.next_cursor && (
-                <p className="mt-1 text-emerald-300">
-                  More pages available (cursor: {result.next_cursor}). Click Resume / Next Page.
+                <p className="field-hint">
+                  More pages are ready. Continue when you want to bring in the
+                  rest.
                 </p>
               )}
               {result.unmatched_tracks?.length > 0 && (
-                <p className="mt-1 text-amber-300">
-                  Unmatched tracks skipped: {result.unmatched_tracks.map((t) => t.title).join(', ')}
-                </p>
-              )}
-              {importedItems.length > 0 && mode === 'import' && (
-                <div className="mt-2 max-h-24 overflow-y-auto text-slate-400">
-                  {importedItems.map((it) => (
-                    <div key={it.external_id}>
-                      {it.title} — {it.outcome}
-                    </div>
-                  ))}
+                <div className="field-hint">
+                  <p>Some tracks could not be matched and were left out:</p>
+                  <ul className="result-list">
+                    {result.unmatched_tracks.map((track, index) => (
+                      <li key={`${track.title}-${index}`}>
+                        <span>{track.title || 'Untitled track'}</span>
+                      </li>
+                    ))}
+                  </ul>
                 </div>
+              )}
+              {mode === 'import' && importedItems.length > 0 && (
+                <ul className="result-list">
+                  {importedItems.map((item, index) => (
+                    <li key={`${item.external_id}-${index}`}>
+                      <span>{item.title || 'Untitled track'}</span>
+                      <span>{outcomeLabel(item.outcome)}</span>
+                    </li>
+                  ))}
+                </ul>
               )}
             </div>
           )}
+
+          <p className="field-hint mt-3">
+            Provider playback and account access remain with the provider.
+            OmniStream only stores the playlist data you choose to sync.
+          </p>
         </div>
       </div>
-    </div>
+    </Dialog>
   );
 }

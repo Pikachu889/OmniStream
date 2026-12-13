@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   fetchPlaylists,
   fetchTracks,
@@ -13,8 +13,46 @@ import ImportExportModal from './components/ImportExportModal';
 import BlendDialog from './components/BlendDialog';
 import UploadModal from './components/UploadModal';
 import AuthModal from './components/AuthModal';
+import ProviderMark from './components/ui/ProviderMark';
+import { BlendIcon, SignalMark, SyncIcon, UploadIcon } from './components/ui/Icons';
+import { formatCount, formatLongDuration } from './lib/format';
 
 const AUTH_STORAGE_KEY = 'omnistream_auth';
+const SOURCE_PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload'];
+const STARTER_TRACKS = [
+  {
+    title: 'Need 2',
+    artists: 'Pinegrove',
+    platform: 'Spotify',
+    external_id: '1BDRKVuooLvqayamtAEV4z',
+    canonical_url: 'https://open.spotify.com/track/1BDRKVuooLvqayamtAEV4z',
+    embed_url: 'https://open.spotify.com/embed/track/1BDRKVuooLvqayamtAEV4z',
+  },
+  {
+    title: 'Need 2',
+    artists: 'Pinegrove',
+    platform: 'YouTube',
+    external_id: 'ZzdbigKn6Nw',
+    canonical_url: 'https://www.youtube.com/watch?v=ZzdbigKn6Nw',
+    embed_url: 'https://www.youtube-nocookie.com/embed/ZzdbigKn6Nw',
+  },
+  {
+    title: 'Get Lucky',
+    artists: 'Daft Punk, Pharrell Williams, Nile Rodgers',
+    platform: 'Spotify',
+    external_id: '2Foc5Q5nqNiosCNqttzHof',
+    canonical_url: 'https://open.spotify.com/track/2Foc5Q5nqNiosCNqttzHof',
+    embed_url: 'https://open.spotify.com/embed/track/2Foc5Q5nqNiosCNqttzHof',
+  },
+  {
+    title: 'Get Lucky',
+    artists: 'Daft Punk, Pharrell Williams, Nile Rodgers',
+    platform: 'YouTube',
+    external_id: '5NV6Rdv1a3I',
+    canonical_url: 'https://www.youtube.com/watch?v=5NV6Rdv1a3I',
+    embed_url: 'https://www.youtube-nocookie.com/embed/5NV6Rdv1a3I',
+  },
+];
 
 function loadStoredAuth() {
   try {
@@ -43,7 +81,7 @@ export default function App() {
   const [stream, setStream] = useState(null);
   const [streamLoading, setStreamLoading] = useState(false);
   const [streamError, setStreamError] = useState('');
-  const [preferredPlatform, setPreferredPlatform] = useState('Spotify');
+  const [preferredPlatform, setPreferredPlatform] = useState('');
 
   const [syncOpen, setSyncOpen] = useState(false);
   const [blendOpen, setBlendOpen] = useState(false);
@@ -83,6 +121,18 @@ export default function App() {
       .then((d) => setUsers(d.users || []))
       .catch(() => {});
   }, [loadLibrary, loadPlaylists]);
+
+  const summary = useMemo(() => {
+    const sources = tracks.reduce(
+      (total, track) => total + (Number(track.available_sources) || 0),
+      0
+    );
+    const duration = tracks.reduce(
+      (total, track) => total + (Number(track.duration_seconds) || 0),
+      0
+    );
+    return { sources, duration };
+  }, [tracks]);
 
   function handleAuthenticated(data) {
     setAuth(data);
@@ -134,7 +184,11 @@ export default function App() {
         setStream(resolved);
       } catch (err) {
         setStream(null);
-        setStreamError(err.message);
+        setStreamError(
+          platformToUse && err.status >= 500
+            ? 'This source could not be opened. Switch to Auto to use the available source.'
+            : err.message
+        );
       } finally {
         setStreamLoading(false);
       }
@@ -149,96 +203,271 @@ export default function App() {
     }
   }
 
+  function jumpTo(sectionId, headingId) {
+    const section = document.getElementById(sectionId);
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    section?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+    if (headingId) {
+      const heading = document.getElementById(headingId);
+      if (heading) {
+        heading.setAttribute('tabindex', '-1');
+        heading.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function focusSearch() {
+    document.getElementById('omni-search')?.focus();
+  }
+
+  function requestSignIn(close) {
+    close?.();
+    setAuthOpen(true);
+  }
+
+  const username = auth?.user?.username || '';
+
   return (
-    <div className="min-h-screen bg-ink pb-36 text-warm-white">
-      <header className="sticky top-0 z-20 border-b border-border-subtle/60 bg-ink/80 backdrop-blur">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-3 py-3 sm:px-4 lg:flex-nowrap">
-          <div className="flex min-w-[155px] items-center gap-2.5">
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border-subtle bg-charcoal-raised text-sm font-medium text-primary">
-              OS
-            </span>
-            <div>
-              <h1 className="text-base font-medium tracking-tight text-primary">
-                OmniStream
-              </h1>
-              <p className="text-[11px] text-muted">
-                Cross-platform audio
-              </p>
+    <div className="app-shell">
+      <header className="app-header">
+        <div className="shell-width">
+          <div className="station-bar">
+            <button
+              type="button"
+              className="brand"
+              onClick={() => jumpTo('room-top', 'room-title')}
+              aria-label="OmniStream, back to the top of the listening room"
+            >
+              <span className="brand-mark">
+                <SignalMark size={19} />
+              </span>
+              <span className="min-w-0">
+                <span className="brand-word">OmniStream</span>
+                <span className="brand-note">a late-night listening room</span>
+              </span>
+            </button>
+
+            <div className="search-slot">
+              <SearchBar onSelectTrack={(t) => resolveAndPlay(t)} />
+            </div>
+
+            <div className="account">
+              {auth?.user ? (
+                <>
+                  <span className="avatar" aria-hidden="true">
+                    {username.slice(0, 2) || 'OS'}
+                  </span>
+                  <span className="account-name" title={username}>
+                    {username}
+                  </span>
+                  <button type="button" onClick={handleSignOut} className="btn btn-ghost btn-sm">
+                    Sign out
+                  </button>
+                </>
+              ) : (
+                <button type="button" onClick={() => setAuthOpen(true)} className="btn btn-primary btn-sm">
+                  Sign in
+                </button>
+              )}
             </div>
           </div>
 
-          <SearchBar onSelectTrack={(t) => resolveAndPlay(t)} />
-
-          <div className="order-3 flex w-full flex-wrap items-center gap-2 lg:order-none lg:w-auto lg:flex-nowrap">
-            {auth?.user ? (
-              <div className="flex items-center gap-2">
-                <span className="rounded-md border border-border-subtle/60 bg-charcoal-raised px-2.5 py-1.5 text-xs text-emerald-300">
-                  @{auth.user.username}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleSignOut}
-                  className="btn-secondary hover:bg-border-subtle"
-                >
-                  Sign Out
-                </button>
-              </div>
-            ) : (
+          <div className="header-sub">
+            <nav className="workspace-nav" aria-label="Workspace sections">
+              <button type="button" className="nav-btn" onClick={() => jumpTo('library', 'library-title')}>
+                Library
+              </button>
+              <button type="button" className="nav-btn" onClick={() => jumpTo('playlists', 'playlists-title')}>
+                Playlists
+              </button>
+              <button type="button" className="nav-btn" onClick={() => jumpTo('signal-guide', 'signal-guide-title')}>
+                Signal guide
+              </button>
+            </nav>
+            <div className="header-actions">
               <button
                 type="button"
-                onClick={() => setAuthOpen(true)}
-                className="btn-primary"
+                onClick={() => setBlendOpen(true)}
+                className="btn btn-secondary btn-sm"
+                aria-label="Create a blend playlist"
               >
-                Sign In
+                <BlendIcon width={14} height={14} />
+                <span>Blend</span>
               </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setBlendOpen(true)}
-              className="btn-secondary"
-            >
-              Create Blend
-            </button>
-            <button
-              type="button"
-              onClick={() => setUploadOpen(true)}
-              className="btn-secondary"
-            >
-              Upload Audio
-            </button>
-            <button
-              type="button"
-              onClick={() => setSyncOpen(true)}
-              className="btn-secondary"
-            >
-              Import / Export
-            </button>
+              <button
+                type="button"
+                onClick={() => setUploadOpen(true)}
+                className="btn btn-secondary btn-sm"
+                aria-label="Upload audio"
+              >
+                <UploadIcon width={14} height={14} />
+                <span>Upload</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSyncOpen(true)}
+                className="btn btn-secondary btn-sm"
+                aria-label="Import or export playlists with a provider"
+              >
+                <SyncIcon width={14} height={14} />
+                <span className="hidden sm:inline">Import / Export</span>
+                <span className="sm:hidden">Sync</span>
+              </button>
+            </div>
           </div>
         </div>
       </header>
 
-      <main className="mx-auto grid max-w-6xl grid-cols-1 gap-4 px-3 py-4 sm:gap-6 sm:px-4 sm:py-6 lg:grid-cols-3">
-        <div className="lg:col-span-2">
-          <TrackList
-            tracks={tracks}
-            loading={tracksLoading}
-            error={tracksError}
-            activeTrackId={activeTrack?.master_track_id}
-            onPlayTrack={(t) => resolveAndPlay(t)}
-          />
-        </div>
-        <div className="lg:col-span-1">
-          <PlaylistView
-            playlists={playlists}
-            loading={playlistsLoading}
-            error={playlistsError}
-            currentUserId={currentUserId}
-            authToken={authToken}
-            onPlayTrack={(t) => resolveAndPlay(t)}
-          />
-        </div>
-      </main>
+      <div id="app-scroll" className="app-scroll">
+        <main className="shell-width">
+          <section id="room-top" className="masthead" aria-labelledby="room-title">
+            <div>
+              <p className="masthead-kicker">A unified index for every source</p>
+              <h1 id="room-title" className="masthead-title">
+                The <em>Library</em>
+              </h1>
+              <p className="masthead-lede">
+                Your tracks, playlists and the services they live on, in one
+                quiet room. OmniStream finds the source; the platform plays it.
+              </p>
+              <div className="masthead-actions">
+                <button type="button" onClick={focusSearch} className="btn btn-primary">
+                  Find a track
+                </button>
+                <button type="button" onClick={() => setUploadOpen(true)} className="btn btn-secondary">
+                  <UploadIcon width={15} height={15} />
+                  Upload audio
+                </button>
+              </div>
+            </div>
+
+            <div className="index-panel">
+              <div className="index-label">
+                <span>In the room</span>
+                <span className="tabular">{tracksLoading ? 'Tuning' : 'Receiver open'}</span>
+              </div>
+              <dl className="stat-grid">
+                <div>
+                  <dd className="stat-value">{tracksLoading ? '–' : formatCount(tracks.length)}</dd>
+                  <dt className="stat-label">Tracks</dt>
+                </div>
+                <div>
+                  <dd className="stat-value">{tracksLoading ? '–' : formatCount(summary.sources)}</dd>
+                  <dt className="stat-label">Linked sources</dt>
+                </div>
+                <div>
+                  <dd className="stat-value">{playlistsLoading ? '–' : formatCount(playlists.length)}</dd>
+                  <dt className="stat-label">Playlists</dt>
+                </div>
+                <div>
+                  <dd className="stat-value">
+                    {tracksLoading ? '–' : formatLongDuration(summary.duration)}
+                  </dd>
+                  <dt className="stat-label">Library runtime</dt>
+                </div>
+              </dl>
+
+              <div className="signal-rail" aria-hidden="true" />
+            </div>
+          </section>
+
+          <section className="starter-room" aria-labelledby="starter-title">
+            <div className="starter-heading">
+              <div>
+                <p className="panel-kicker">Known-good listening links</p>
+                <h2 id="starter-title">Start with a real track</h2>
+              </div>
+              <span className="starter-note">Provider playback · no placeholder IDs</span>
+            </div>
+            <div className="starter-grid">
+              {STARTER_TRACKS.map((item) => (
+                <button
+                  type="button"
+                  className="starter-card"
+                  key={`${item.platform}-${item.external_id}`}
+                  onClick={() => resolveAndPlay({ ...item, _kind: 'live', provider: item.platform, playable: true })}
+                >
+                  <span className="starter-card-top">
+                    <ProviderMark platform={item.platform} />
+                    <span className="starter-open" aria-hidden="true">↗</span>
+                  </span>
+                  <span className="starter-title">{item.title}</span>
+                  <span className="starter-artist">{item.artists}</span>
+                  <span className="starter-action">Play in {item.platform}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+
+          <div className="workspace-grid">
+            <TrackList
+              tracks={tracks}
+              loading={tracksLoading}
+              error={tracksError}
+              activeTrackId={activeTrack?.master_track_id}
+              onPlayTrack={(t) => resolveAndPlay(t)}
+              onRetry={loadLibrary}
+              onUpload={() => setUploadOpen(true)}
+              onImport={() => setSyncOpen(true)}
+              onSearchFocus={focusSearch}
+            />
+            <div className="workspace-side">
+              <PlaylistView
+                playlists={playlists}
+                loading={playlistsLoading}
+                error={playlistsError}
+                currentUserId={currentUserId}
+                authToken={authToken}
+                onPlayTrack={(t) => resolveAndPlay(t)}
+                onRetry={loadPlaylists}
+                onCreateBlend={() => setBlendOpen(true)}
+                onImport={() => setSyncOpen(true)}
+              />
+
+              <aside
+                id="signal-guide"
+                className="panel guide-panel workspace-section"
+                aria-labelledby="signal-guide-title"
+              >
+                <div className="panel-head">
+                  <div>
+                    <p className="panel-kicker">Source notes</p>
+                    <h2 id="signal-guide-title" className="panel-title">
+                      Signal guide
+                    </h2>
+                  </div>
+                </div>
+                <div className="guide-body">
+                  <p>
+                    Provider players load in place. Local uploads stream securely
+                    from your library. OmniStream never re-hosts provider audio.
+                  </p>
+                  <div className="provider-line">
+                    {SOURCE_PLATFORMS.map((platform) => (
+                      <ProviderMark key={platform} platform={platform} />
+                    ))}
+                  </div>
+                  <p className="field-hint">
+                    Demo or non-canonical sources show an unavailable state and an
+                    external link instead of a broken player.
+                  </p>
+                </div>
+              </aside>
+            </div>
+          </div>
+
+          <footer className="room-footer">
+            <span>
+              <strong>OmniStream</strong> · one listening room for Spotify, YouTube,
+              SoundCloud and your own uploads.
+            </span>
+            <span>
+              Provider playback is controlled by each platform. Local audio plays
+              from your authenticated library.
+            </span>
+          </footer>
+        </main>
+      </div>
 
       <AudioPlayer
         track={activeTrack}
@@ -260,6 +489,7 @@ export default function App() {
           loadLibrary();
           loadPlaylists();
         }}
+        onRequestSignIn={() => requestSignIn(() => setSyncOpen(false))}
       />
 
       <BlendDialog
@@ -269,6 +499,7 @@ export default function App() {
         users={users}
         authToken={authToken}
         onCreated={() => loadPlaylists()}
+        onRequestSignIn={() => requestSignIn(() => setBlendOpen(false))}
       />
 
       <UploadModal
@@ -276,6 +507,7 @@ export default function App() {
         onClose={() => setUploadOpen(false)}
         authToken={authToken}
         onUploaded={() => loadLibrary()}
+        onRequestSignIn={() => requestSignIn(() => setUploadOpen(false))}
       />
 
       <AuthModal

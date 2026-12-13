@@ -1,5 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { loginUser, registerUser } from '../api';
+import Dialog from './ui/Dialog';
+import { CheckIcon, CloseIcon } from './ui/Icons';
 
 export default function AuthModal({ open, onClose, onAuthenticated }) {
   const [mode, setMode] = useState('login');
@@ -9,10 +11,12 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  if (!open) return null;
+  useEffect(() => {
+    if (open) setError('');
+  }, [open]);
 
-  async function handleSubmit(e) {
-    e.preventDefault();
+  async function handleSubmit(event) {
+    event.preventDefault();
     setLoading(true);
     setError('');
     try {
@@ -29,115 +33,140 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
     }
   }
 
+  function changeMode(nextMode) {
+    setMode(nextMode);
+    setError('');
+  }
+
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="auth-modal-title"
-      className="fixed inset-0 z-40 flex items-center justify-center overflow-y-auto bg-black/75 p-4"
-    >
-      <div className="w-full max-w-sm rounded-lg border border-border-subtle bg-charcoal p-5 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-border-subtle/60 pb-3">
-          <h2 id="auth-modal-title" className="text-base font-semibold text-primary">
-            {mode === 'login' ? 'Sign In to OmniStream' : 'Create OmniStream Account'}
+    <Dialog open={open} onClose={onClose} labelledBy="auth-modal-title">
+      <div className="dialog-head">
+        <div>
+          <p className="dialog-kicker">Your listening key</p>
+          <h2 id="auth-modal-title" className="dialog-title">
+            {mode === 'login' ? 'Sign in to OmniStream' : 'Create your account'}
           </h2>
-          <button
-            type="button"
-            onClick={onClose}
-            className="btn-ghost px-2 py-1 text-xs"
-          >
-            Close
-          </button>
         </div>
+        <button type="button" onClick={onClose} className="icon-btn" aria-label="Close account dialog">
+          <CloseIcon width={15} height={15} />
+        </button>
+      </div>
 
-        <div className="mt-4 flex gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setMode('login');
-              setError('');
-            }}
-            className={`flex-1 rounded-md py-1.5 text-xs font-semibold focus-ring ${
-              mode === 'login' ? 'bg-emerald-600 text-white' : 'btn-secondary'
-            }`}
-          >
-            Sign In
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('register');
-              setError('');
-            }}
-            className={`flex-1 rounded-md py-1.5 text-xs font-semibold focus-ring ${
-              mode === 'register' ? 'bg-emerald-600 text-white' : 'btn-secondary'
-            }`}
-          >
-            Register
-          </button>
-        </div>
+      <div className="dialog-grid">
+        <aside className="dialog-aside">
+          <h3 className="dialog-aside-title">One room, every source.</h3>
+          <p className="dialog-aside-text">
+            Signing in lets you upload your own audio, save playlists and carry
+            them between services. Provider playback still happens on the
+            service that owns the track.
+          </p>
+          <ul className="dialog-list">
+            <li>
+              <CheckIcon />
+              Keep your library in one place
+            </li>
+            <li>
+              <CheckIcon />
+              Make blends with other listeners
+            </li>
+            <li>
+              <CheckIcon />
+              Import and export playlists
+            </li>
+          </ul>
+        </aside>
 
-        <form onSubmit={handleSubmit} className="mt-4 space-y-3">
-          {mode === 'register' && (
-            <div>
-              <label htmlFor="auth-username" className="block text-xs font-medium text-slate-300">
-                Username
+        <div className="dialog-body">
+          <div className="segmented" role="group" aria-label="Account action">
+            <button
+              type="button"
+              onClick={() => changeMode('login')}
+              className="segment"
+              aria-pressed={mode === 'login'}
+            >
+              Sign in
+            </button>
+            <button
+              type="button"
+              onClick={() => changeMode('register')}
+              className="segment"
+              aria-pressed={mode === 'register'}
+            >
+              Register
+            </button>
+          </div>
+
+          <form onSubmit={handleSubmit} className="form-stack mt-4">
+            {mode === 'register' && (
+              <div className="form-row">
+                <label htmlFor="auth-username" className="field-label">
+                  Username
+                </label>
+                <input
+                  id="auth-username"
+                  type="text"
+                  required
+                  autoComplete="username"
+                  value={username}
+                  onChange={(event) => setUsername(event.target.value)}
+                  className="field"
+                />
+              </div>
+            )}
+
+            <div className="form-row">
+              <label htmlFor="auth-email" className="field-label">
+                Email
               </label>
               <input
-                id="auth-username"
-                type="text"
+                id="auth-email"
+                type="email"
                 required
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                className="input-base mt-1"
+                autoComplete="email"
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+                className="field"
               />
             </div>
-          )}
 
-          <div>
-            <label htmlFor="auth-email" className="block text-xs font-medium text-slate-300">
-              Email
-            </label>
-            <input
-              id="auth-email"
-              type="email"
-              required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="auth-password" className="block text-xs font-medium text-slate-300">
-              Password
-            </label>
-            <input
-              id="auth-password"
-              type="password"
-              required
-              minLength={6}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
-            />
-          </div>
-
-          {error && (
-            <div role="alert" className="rounded-md border border-rose-800/60 bg-rose-950/40 p-2.5 text-xs text-rose-300">
-              {error}
+            <div className="form-row">
+              <label htmlFor="auth-password" className="field-label">
+                Password
+              </label>
+              <input
+                id="auth-password"
+                type="password"
+                required
+                minLength={6}
+                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                className="field"
+              />
+              {mode === 'register' && (
+                <p className="field-hint">Use at least six characters.</p>
+              )}
             </div>
-          )}
 
-          <button
-            type="submit"
-            disabled={loading}
-            className="btn-primary w-full py-2 disabled:opacity-50"
-          >
-            {loading ? 'Please wait...' : mode === 'login' ? 'Sign In' : 'Create Account'}
-          </button>
-        </form>
+            {error && (
+              <div role="alert" className="alert alert-error">
+                {error}
+              </div>
+            )}
+
+            <div className="form-actions">
+              <button type="submit" disabled={loading} className="btn btn-primary btn-lg">
+                {loading && <span className="spinner" aria-hidden="true" />}
+                {loading
+                  ? 'Please wait…'
+                  : mode === 'login'
+                    ? 'Sign in'
+                    : 'Create account'}
+              </button>
+            </div>
+          </form>
+        </div>
       </div>
-    </div>
+    </Dialog>
   );
 }

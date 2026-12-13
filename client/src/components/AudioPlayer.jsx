@@ -1,5 +1,83 @@
 import { useEffect, useState } from 'react';
 import { createStreamTicket, resolveApiUrl } from '../api';
+import ProviderMark, { providerLabel } from './ui/ProviderMark';
+import { ExternalIcon, SignalMark } from './ui/Icons';
+import { displayArtists } from '../lib/format';
+
+function LocalAudio({ src }) {
+  return (
+    <div className="audio-frame">
+      <audio controls preload="metadata" src={src}>
+        Your browser can&apos;t play this audio file.
+      </audio>
+    </div>
+  );
+}
+
+function ProviderEmbed({ track, stream, large = false }) {
+  const title = track?.title || 'Selected track';
+  const valid = Boolean(stream?.embed_url) && stream?.embed_valid !== false;
+  if (!valid) return null;
+
+  if (stream.platform === 'YouTube') {
+    return (
+      <div className={`embed-frame ${large ? 'video-frame-stage' : 'video-frame'}`}>
+        <iframe
+          title={`YouTube player for ${title}`}
+          src={stream.embed_url}
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+          allowFullScreen
+        />
+      </div>
+    );
+  }
+
+  if (stream.platform === 'Spotify') {
+    return (
+      <div className={`embed-frame ${large ? 'spotify-frame-stage' : 'spotify-frame'}`}>
+        <iframe
+          title={`Spotify player for ${title}`}
+          src={stream.embed_url}
+          allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
+        />
+      </div>
+    );
+  }
+
+  if (stream.platform === 'SoundCloud') {
+    return (
+      <div className={`embed-frame ${large ? 'soundcloud-frame-stage' : 'soundcloud-frame'}`}>
+        <iframe
+          title={`SoundCloud player for ${title}`}
+          src={stream.embed_url}
+          allow="autoplay"
+        />
+      </div>
+    );
+  }
+
+  return null;
+}
+
+function UnavailableEmbed({ track, openUrl, platform }) {
+  const reason = track?.is_demo
+    ? 'This is a demo track, so there is no public provider preview to load.'
+    : 'The selected source did not return a playable preview for this track.';
+  return (
+    <div className="embed-unavailable" role="status">
+      <span className="embed-unavailable-icon" aria-hidden="true">
+        !
+      </span>
+      <span>
+        <span className="embed-unavailable-title block">No in-room player for this source</span>
+        <span className="embed-unavailable-text block">
+          {reason}
+          {openUrl ? ` Use “Open on ${providerLabel(platform) || 'provider'}” to listen there.` : ''}
+        </span>
+      </span>
+    </div>
+  );
+}
 
 export default function AudioPlayer({
   track,
@@ -11,23 +89,27 @@ export default function AudioPlayer({
   authToken,
 }) {
   const [localAudioSrc, setLocalAudioSrc] = useState(null);
+  const [localNotice, setLocalNotice] = useState('');
+  const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
-    if (stream?.platform !== 'Local_Upload' || !stream?.stream_uri) {
-      setLocalAudioSrc(null);
-      return;
+    setLocalAudioSrc(null);
+    setLocalNotice('');
+
+    if (!track || stream?.platform !== 'Local_Upload' || !stream?.stream_uri) {
+      return undefined;
     }
 
     const uploadMatch = stream.stream_uri.match(/^\/api\/uploads\/(\d+)\/stream$/);
     if (!uploadMatch) {
       setLocalAudioSrc(resolveApiUrl(stream.stream_uri));
-      return;
+      return undefined;
     }
 
     if (!authToken) {
-      setLocalAudioSrc(null);
-      return;
+      setLocalNotice('Sign in to stream this upload from your library.');
+      return undefined;
     }
 
     createStreamTicket(uploadMatch[1], authToken)
@@ -36,149 +118,255 @@ export default function AudioPlayer({
           setLocalAudioSrc(
             `${resolveApiUrl(stream.stream_uri)}?ticket=${encodeURIComponent(res.ticket)}`
           );
+        } else if (!cancelled) {
+          setLocalNotice('A temporary stream key could not be created for this upload.');
         }
       })
-      .catch(() => {
-        if (!cancelled) setLocalAudioSrc(null);
+      .catch((err) => {
+        if (!cancelled) {
+          setLocalNotice(err.message || 'This upload could not be prepared for playback.');
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [stream?.platform, stream?.stream_uri, authToken]);
+  }, [track, stream?.platform, stream?.stream_uri, authToken]);
 
-  const embedValid = stream?.embed_valid !== false && Boolean(stream?.embed_url);
+  useEffect(() => {
+    if (!expanded) return undefined;
+    function handleKeyDown(event) {
+      if (event.key === 'Escape') setExpanded(false);
+    }
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [expanded]);
+
+  useEffect(() => {
+    if (!track) setExpanded(false);
+  }, [track]);
+
+  const platform = stream?.platform || '';
+  const isLocal = platform === 'Local_Upload';
+  const hasEmbed = Boolean(stream?.embed_url) && stream?.embed_valid !== false;
   const openUrl =
     stream?.canonical_url ||
     (stream?.stream_uri?.startsWith('http') ? stream.stream_uri : null);
-  const isPlaying = Boolean(stream && !loading && !error);
+  const artists = displayArtists(track?.artists);
+
+  let statusText = 'Choose a track to find its source.';
+  let statusTone = '';
+  if (track) {
+    if (loading) {
+      statusText = 'Finding a source…';
+    } else if (error) {
+      statusText = error;
+      statusTone = 'is-error';
+    } else if (!stream) {
+      statusText = 'No source resolved yet.';
+      statusTone = 'is-warn';
+    } else if (isLocal) {
+      statusText = localAudioSrc
+        ? 'Your upload is ready in the player.'
+        : localNotice || 'Preparing your upload…';
+      if (!localAudioSrc) statusTone = 'is-warn';
+    } else if (hasEmbed) {
+      statusText = stream.fallback_triggered
+        ? 'Ready in the provider player from an alternate source.'
+        : `Ready in the ${providerLabel(platform)} player.`;
+    } else {
+      statusText = 'This source has no in-room player.';
+      statusTone = 'is-warn';
+    }
+  }
+
+  const stageBody = (() => {
+    if (!track) {
+      return <p className="player-stage-note">Select a track to open its listening stage.</p>;
+    }
+    if (loading) {
+      return (
+        <div className="stage-loading" role="status" aria-live="polite">
+          <span className="spinner" aria-hidden="true" />
+          Resolving a source for this track…
+        </div>
+      );
+    }
+    if (error) {
+      return (
+        <div role="alert" className="alert alert-error">
+          {error}
+        </div>
+      );
+    }
+    if (!stream) {
+      return (
+        <p className="player-stage-note">
+          No source has been resolved for this track yet.
+        </p>
+      );
+    }
+    if (isLocal) {
+      if (localAudioSrc) return <LocalAudio src={localAudioSrc} />;
+      return (
+        <div className="alert alert-warn" role="status">
+          {localNotice || 'Preparing this upload…'}
+        </div>
+      );
+    }
+    if (hasEmbed) return <ProviderEmbed track={track} stream={stream} large />;
+    return <UnavailableEmbed track={track} openUrl={openUrl} platform={platform} />;
+  })();
 
   return (
-    <section
-      aria-label="Unified audio player"
-      className="fixed inset-x-0 bottom-0 z-20 border-t border-border-subtle/60 bg-ink/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-2xl"
-    >
-      <div className="mx-auto flex max-w-6xl flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0 flex-1">
-          {!track ? (
-            <div className="text-sm text-muted">
-              Select a track to choose a source.
-            </div>
-          ) : (
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="truncate text-sm font-semibold text-primary">
-                  {track.title}
-                </span>
-                {stream?.platform && (
-                  <span className="badge badge-source">
-                    {stream.platform}
-                  </span>
-                )}
+    <section className={`player-dock ${track ? '' : 'is-idle'}`.trim()} aria-label="Now playing">
+      {expanded && track && (
+        <div className="player-stage-shell" id="player-stage">
+          <div className="shell-width player-stage-panel">
+            <div className="player-stage-main">
+              <div className="player-stage-identity">
+                {platform && <ProviderMark platform={platform} />}
                 {stream?.fallback_triggered && (
-                  <span
-                    role="status"
-                    className="rounded-full border border-amber/30 bg-amber/10 px-2.5 py-0.5 text-xs font-semibold text-amber-300"
-                  >
-                    Fallback Triggered
-                  </span>
-                )}
-                {stream?.cached && (
-                  <span className="rounded bg-cyan-500/15 px-2 py-0.5 text-[11px] text-cyan-300">
-                    LRU Cache Hit
-                  </span>
+                  <span className="badge badge-demo">Alternate source</span>
                 )}
               </div>
-
-              {loading && (
-                <p className="mt-1 text-xs text-muted">Resolving source...</p>
-              )}
-              {error && <p className="mt-1 text-xs text-rose-400">{error}</p>}
-
-              {!loading && !error && stream && (
-                <div className="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-muted">
-                  {localAudioSrc && (
-                    <audio controls src={localAudioSrc} className="h-8 max-w-xs" />
-                  )}
-
-                  {isPlaying && (
-                    <div className="flex w-32 items-center gap-1">
-                      {[1, 2, 3, 4, 5].map((i) => (
-                        <div
-                          key={i}
-                          className="w-1 h-4 bg-signal-cyan rounded animate-waveform"
-                          style={{ animationDelay: `${i * 100}ms` }}
-                        />
-                      ))}
-                    </div>
-                  )}
-
-                  {stream.platform === 'YouTube' && embedValid && (
-                    <iframe
-                      title={`YouTube player for ${track.title}`}
-                      src={stream.embed_url}
-                      className="h-16 w-full max-w-64 rounded-lg border border-border-subtle sm:w-64"
-                      allow="autoplay; encrypted-media"
-                      allowFullScreen
-                    />
-                  )}
-
-                  {stream.platform === 'Spotify' && embedValid && (
-                    <iframe
-                      title={`Spotify player for ${track.title}`}
-                      src={stream.embed_url}
-                      className="h-20 w-full max-w-72 rounded-lg border border-border-subtle sm:w-72"
-                      allow="encrypted-media"
-                    />
-                  )}
-
-                  {stream.platform === 'SoundCloud' && embedValid && (
-                    <iframe
-                      title={`SoundCloud widget for ${track.title}`}
-                      src={stream.embed_url}
-                      className="h-20 w-full max-w-72 rounded-lg border border-border-subtle sm:w-72"
-                      allow="autoplay"
-                    />
-                  )}
-
-                  {stream.platform !== 'Local_Upload' && !embedValid && (
-                    <span className="text-amber-300">
-                      Embed unavailable (non-canonical or demo ID: {stream.external_track_id})
-                    </span>
-                  )}
-
-                  {openUrl && (
-                    <a
-                      href={openUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-emerald-400 underline hover:text-emerald-300 focus-ring px-2 py-1 rounded"
-                    >
-                      Open on {stream.platform}
-                    </a>
-                  )}
-                </div>
-              )}
+              <h2 className="player-stage-title mt-2">{track.title}</h2>
+              <p className="player-stage-artist">
+                {artists}
+                {track.album_title ? ` · ${track.album_title}` : ''}
+              </p>
+              <div className="mt-4">{stageBody}</div>
             </div>
-          )}
-        </div>
 
-        <div className="flex w-full shrink-0 items-center justify-between gap-2 sm:w-auto sm:justify-end">
-          <label htmlFor="preferred-platform" className="text-xs text-muted">
-Source
-          </label>
-          <select
-            id="preferred-platform"
-            value={preferredPlatform}
-            onChange={(e) => onChangePlatform(e.target.value)}
-            className="input-base shrink-0 min-w-[120px] px-2.5 py-1.5 text-xs"
-          >
-            <option value="">Auto</option>
-            <option value="Spotify">Spotify</option>
-            <option value="YouTube">YouTube</option>
-            <option value="SoundCloud">SoundCloud</option>
-            <option value="Local_Upload">Local Upload</option>
-          </select>
+            <div className="player-stage-side">
+              <p className="player-stage-note">
+                Playback stays inside the provider&apos;s own player. OmniStream
+                resolves the source and never re-hosts provider audio.
+              </p>
+              {isLocal && (
+                <p className="player-stage-note">
+                  Local uploads stream securely from your authenticated library.
+                </p>
+              )}
+              <div className="flex flex-wrap gap-2">
+                {openUrl && (
+                  <a
+                    href={openUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn btn-secondary btn-sm"
+                  >
+                    Open on {providerLabel(platform) || 'provider'}
+                    <ExternalIcon />
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setExpanded(false)}
+                  className="btn btn-ghost btn-sm"
+                >
+                  Collapse stage
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="shell-width">
+        <div className="player-inner">
+          <div className="player-identity">
+            <span className="player-glyph" aria-hidden="true">
+              <SignalMark size={18} />
+            </span>
+            <div className="min-w-0">
+              <div className="player-title-line">
+                <span className="player-title">{track?.title || 'No track selected'}</span>
+                {track && platform && <span className="badge badge-muted">{providerLabel(platform)}</span>}
+              </div>
+              <p className="player-sub">
+                {track ? artists : 'Pick a track from the library or search the atlas.'}
+              </p>
+              <p className={`player-status ${statusTone}`.trim()} aria-live="polite">{statusText}</p>
+            </div>
+          </div>
+
+          <div className="player-stage">
+            {track && !expanded && !loading && !error && stream && (
+              isLocal ? (
+                localAudioSrc ? (
+                  <LocalAudio src={localAudioSrc} />
+                ) : (
+                  <span className="player-status is-warn">{localNotice || 'Preparing upload…'}</span>
+                )
+              ) : hasEmbed ? (
+                <ProviderEmbed track={track} stream={stream} />
+              ) : (
+                <UnavailableEmbed track={track} openUrl={openUrl} platform={platform} />
+              )
+            )}
+            {track && !expanded && !loading && !error && stream && hasEmbed && platform === 'YouTube' && (
+              <span className="player-video-note">
+                Video is playing in the listening stage.
+              </span>
+            )}
+          </div>
+
+          <div className="player-controls">
+            <div className="player-source">
+              <label htmlFor="preferred-platform" className="player-source-label">
+                Source
+              </label>
+              <select
+                id="preferred-platform"
+                value={preferredPlatform}
+                onChange={(event) => onChangePlatform(event.target.value)}
+                className="field"
+                disabled={!track}
+              >
+                <option value="">Auto</option>
+                <option value="Spotify">Spotify</option>
+                <option value="YouTube">YouTube</option>
+                <option value="SoundCloud">SoundCloud</option>
+                <option value="Local_Upload">Local upload</option>
+              </select>
+            </div>
+
+            {error && preferredPlatform && (
+              <button
+                type="button"
+                onClick={() => onChangePlatform('')}
+                className="btn btn-secondary btn-sm"
+              >
+                Use Auto source
+              </button>
+            )}
+
+            {openUrl && (
+              <a
+                href={openUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="btn btn-secondary btn-sm"
+                aria-label={`Open this track on ${providerLabel(platform) || 'the provider'}`}
+              >
+                Open
+                <ExternalIcon />
+              </a>
+            )}
+
+            {track && (
+              <button
+                type="button"
+                onClick={() => setExpanded((value) => !value)}
+                className="btn btn-ghost btn-sm"
+                aria-expanded={expanded}
+                aria-controls="player-stage"
+              >
+                {expanded ? 'Collapse' : 'Expand stage'}
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </section>
