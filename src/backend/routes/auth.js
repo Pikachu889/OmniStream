@@ -157,6 +157,7 @@ router.get('/:platform', requireAuth, (req, res, next) => {
         platform,
         action,
         nonce,
+        frontend_origin: getAllowedFrontendOrigin(req.query.frontend_origin),
       },
       600
     );
@@ -226,6 +227,12 @@ router.get('/:platform/callback', async (req, res, next) => {
       [decodedState.user_id, platform, profile.external_user_id, encAccess, encRefresh, expiresIn]
     );
 
+    const frontendOrigin = decodedState.frontend_origin;
+    if (frontendOrigin) {
+      res.set('Content-Type', 'text/html; charset=utf-8');
+      res.set('Cache-Control', 'no-store');
+      return res.send(`<!doctype html><html><head><meta charset="utf-8"><title>Connected</title></head><body><p>${platform} connected. You can close this window.</p><script>if(window.opener){window.opener.postMessage({type:'omnistream:provider-connected',platform:${JSON.stringify(platform)}},${JSON.stringify(frontendOrigin)});}window.close();</script></body></html>`);
+    }
     return res.json({
       connected: true,
       platform,
@@ -236,6 +243,21 @@ router.get('/:platform/callback', async (req, res, next) => {
     next(err);
   }
 });
+
+function getAllowedFrontendOrigin(candidate) {
+  if (typeof candidate !== 'string') return null;
+  try {
+    const url = new URL(candidate);
+    if (url.origin !== candidate || !['https:', 'http:'].includes(url.protocol)) return null;
+    const allowed = new Set(
+      (process.env.ALLOWED_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173')
+        .split(',').map((origin) => origin.trim()).filter(Boolean)
+    );
+    return allowed.has(url.origin) ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
 
 router.post('/:platform/refresh', requireAuth, async (req, res, next) => {
   try {

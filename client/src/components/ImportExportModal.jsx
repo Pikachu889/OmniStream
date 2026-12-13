@@ -92,6 +92,20 @@ export default function ImportExportModal({
   }, [open, authToken]);
 
   useEffect(() => {
+    if (!open || !authToken) return undefined;
+    const handleOAuthMessage = (event) => {
+      if (event.origin !== window.location.origin || event.data?.type !== 'omnistream:provider-connected') return;
+      if (!PLATFORMS.includes(event.data.platform)) return;
+      setError('');
+      fetchMyConnections(authToken)
+        .then((data) => setConnections(data.connections || []))
+        .catch((err) => setError(err.message || 'Connection completed, but its status could not be refreshed.'));
+    };
+    window.addEventListener('message', handleOAuthMessage);
+    return () => window.removeEventListener('message', handleOAuthMessage);
+  }, [open, authToken]);
+
+  useEffect(() => {
     if (playlists.length === 0) {
       setExportPlaylistId('');
       return;
@@ -117,13 +131,7 @@ export default function ImportExportModal({
         throw new Error('The provider did not return a sign-in link. Try again.');
       }
       const popup = window.open(data.authorization_url, '_blank');
-      if (popup) {
-        try {
-          popup.opener = null;
-        } catch {
-          // Cross-origin window handles may not be writable.
-        }
-      } else {
+      if (!popup) {
         setError('Your browser blocked the provider sign-in window. Allow pop-ups and try again.');
       }
     } catch (err) {

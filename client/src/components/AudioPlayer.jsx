@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { createStreamTicket, resolveApiUrl } from '../api';
 import ProviderMark, { providerLabel } from './ui/ProviderMark';
-import { ExternalIcon, SignalMark } from './ui/Icons';
+import { CloseIcon, ExternalIcon, SignalMark } from './ui/Icons';
 import { displayArtists } from '../lib/format';
 
 function LocalAudio({ src }) {
@@ -222,6 +222,15 @@ export default function AudioPlayer({
     <section className={`player-dock ${track ? '' : 'is-idle'}`.trim()} aria-label="Now playing">
       {expanded && track && (
         <div className="player-stage-shell" id="player-stage">
+          <button
+            type="button"
+            onClick={() => setExpanded(false)}
+            className="player-stage-close"
+            aria-label="Close listening stage"
+            title="Close listening stage"
+          >
+            <CloseIcon width={16} height={16} />
+          </button>
           <div className="shell-width player-stage-panel">
             <div className="player-stage-main">
               <div className="player-stage-identity">

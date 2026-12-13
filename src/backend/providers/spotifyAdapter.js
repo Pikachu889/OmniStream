@@ -271,7 +271,7 @@ async function listUserPlaylists(accessToken, cursor = '0') {
   const playlists = (data.items || []).map((p) => ({
     id: p.id,
     title: p.name,
-    track_count: p.tracks?.total ?? 0,
+    track_count: p.tracks?.total ?? p.tracks?.items?.total ?? p.total_tracks ?? p.items?.total ?? 0,
   }));
   const nextOffset = offset + playlists.length;
   const nextCursor = data.next ? String(nextOffset) : null;

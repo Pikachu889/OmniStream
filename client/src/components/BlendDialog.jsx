@@ -23,8 +23,15 @@ export default function BlendDialog({
 
   async function handleSubmit(event) {
     event.preventDefault();
+    const userId = Number(currentUserId);
     const targetId = Number(otherUserId || friends[0]?.user_id);
-    if (!targetId) {
+    if (
+      !Number.isSafeInteger(userId) ||
+      userId <= 0 ||
+      !Number.isSafeInteger(targetId) ||
+      targetId <= 0 ||
+      targetId === userId
+    ) {
       setError('Choose another listener to blend with.');
       return;
     }
@@ -33,7 +40,7 @@ export default function BlendDialog({
     setError('');
     setCreated(null);
     try {
-      const res = await createBlendPlaylist([currentUserId, targetId], title, authToken);
+      const res = await createBlendPlaylist([userId, targetId], title, authToken);
       setCreated(res);
       onCreated?.(res);
     } catch (err) {

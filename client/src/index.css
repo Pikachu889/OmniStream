@@ -1892,10 +1892,35 @@ select.field {
   margin-top: 0.1rem;
 }
 .player-stage-shell {
+  position: relative;
   border-bottom: 1px solid var(--color-line-strong);
   background:
     radial-gradient(900px 320px at 18% 0%, rgba(36, 211, 230, 0.08), transparent 70%),
     var(--color-ink-deep);
+}
+.player-stage-close {
+  position: absolute;
+  z-index: 3;
+  top: 0.65rem;
+  right: clamp(1rem, 3.2vw, 2.75rem);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border: 1px solid var(--color-line-strong);
+  border-radius: 7px;
+  background: rgba(6, 9, 14, 0.9);
+  color: var(--color-paper);
+  cursor: pointer;
+}
+.player-stage-close:hover {
+  border-color: var(--color-signal);
+  color: var(--color-signal);
+}
+.player-stage-close:focus-visible {
+  outline: 2px solid var(--color-signal);
+  outline-offset: 2px;
 }
 .player-stage-shell .player-stage-panel {
   max-height: min(68dvh, 44rem);

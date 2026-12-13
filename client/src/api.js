@@ -7,8 +7,8 @@ export function resolveApiUrl(path) {
 async function request(url, options = {}) {
   const targetUrl = resolveApiUrl(url);
   const res = await fetch(targetUrl, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -77,7 +77,10 @@ export function fetchSmartShuffle(playlistId, userId, token) {
 export function createBlendPlaylist(userIds, title = '', token) {
   return request('/api/playlists/blend', {
     method: 'POST',
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
     body: JSON.stringify({ userIds, title: title || undefined, limit: 15 }),
   });
 }
@@ -107,7 +110,11 @@ export function fetchMyConnections(token) {
 }
 
 export function startProviderOAuth(platform, action, token) {
-  return request(`/api/auth/${encodeURIComponent(platform)}?action=${encodeURIComponent(action)}`, {
+  const params = new URLSearchParams({
+    action,
+    frontend_origin: window.location.origin,
+  });
+  return request(`/api/auth/${encodeURIComponent(platform)}?${params.toString()}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
 }
