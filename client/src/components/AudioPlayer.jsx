@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { createStreamTicket, resolveApiUrl } from '../api';
 import ProviderMark, { providerLabel } from './ui/ProviderMark';
-import { CloseIcon, ExternalIcon, SignalMark } from './ui/Icons';
+import { AlertIcon, CloseIcon, ExternalIcon, SignalMark } from './ui/Icons';
 import { displayArtists } from '../lib/format';
 
 function LocalAudio({ src }) {
@@ -66,7 +66,7 @@ function UnavailableEmbed({ track, openUrl, platform }) {
   return (
     <div className="embed-unavailable" role="status">
       <span className="embed-unavailable-icon" aria-hidden="true">
-        !
+        <AlertIcon width={15} height={15} />
       </span>
       <span>
         <span className="embed-unavailable-title block">No in-room player for this source</span>
@@ -91,6 +91,7 @@ export default function AudioPlayer({
   const [localAudioSrc, setLocalAudioSrc] = useState(null);
   const [localNotice, setLocalNotice] = useState('');
   const [expanded, setExpanded] = useState(false);
+  const [youtubeEmbedHidden, setYoutubeEmbedHidden] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -145,6 +146,10 @@ export default function AudioPlayer({
   useEffect(() => {
     if (!track) setExpanded(false);
   }, [track]);
+
+  useEffect(() => {
+    setYoutubeEmbedHidden(false);
+  }, [track?.master_track_id, track?.track_id, track?.title, stream?.platform, stream?.embed_url]);
 
   const platform = stream?.platform || '';
   const isLocal = platform === 'Local_Upload';
@@ -222,15 +227,6 @@ export default function AudioPlayer({
     <section className={`player-dock ${track ? '' : 'is-idle'}`.trim()} aria-label="Now playing">
       {expanded && track && (
         <div className="player-stage-shell" id="player-stage">
-          <button
-            type="button"
-            onClick={() => setExpanded(false)}
-            className="player-stage-close"
-            aria-label="Close listening stage"
-            title="Close listening stage"
-          >
-            <CloseIcon width={16} height={16} />
-          </button>
           <div className="shell-width player-stage-panel">
             <div className="player-stage-main">
               <div className="player-stage-identity">
@@ -294,7 +290,7 @@ export default function AudioPlayer({
                 {track && platform && <span className="badge badge-muted">{providerLabel(platform)}</span>}
               </div>
               <p className="player-sub">
-                {track ? artists : 'Pick a track from the library or search the atlas.'}
+                {track ? artists : 'Search for a track to get started.'}
               </p>
               <p className={`player-status ${statusTone}`.trim()} aria-live="polite">{statusText}</p>
             </div>
@@ -309,7 +305,35 @@ export default function AudioPlayer({
                   <span className="player-status is-warn">{localNotice || 'Preparing upload…'}</span>
                 )
               ) : hasEmbed ? (
-                <ProviderEmbed track={track} stream={stream} />
+                platform === 'YouTube' ? (
+                  youtubeEmbedHidden ? (
+                    <div className="player-video-dismissed">
+                      <span>YouTube player hidden</span>
+                      <button
+                        type="button"
+                        onClick={() => setYoutubeEmbedHidden(false)}
+                        className="btn btn-secondary btn-sm"
+                      >
+                        Show video
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="player-inline-video">
+                      <ProviderEmbed track={track} stream={stream} />
+                      <button
+                        type="button"
+                        onClick={() => setYoutubeEmbedHidden(true)}
+                        className="player-inline-video-close"
+                        aria-label="Close YouTube player"
+                        title="Close YouTube player"
+                      >
+                        <CloseIcon width={16} height={16} />
+                      </button>
+                    </div>
+                  )
+                ) : (
+                  <ProviderEmbed track={track} stream={stream} />
+                )
               ) : (
                 <UnavailableEmbed track={track} openUrl={openUrl} platform={platform} />
               )

@@ -100,7 +100,7 @@ export default function UploadModal({
     <Dialog open={open} onClose={onClose} labelledBy="upload-modal-title">
       <div className="dialog-head">
         <div>
-          <p className="dialog-kicker">Your own recordings</p>
+          <p className="dialog-kicker">Your uploads</p>
           <h2 id="upload-modal-title" className="dialog-title">
             Upload audio
           </h2>
@@ -115,7 +115,7 @@ export default function UploadModal({
           <span className="state-icon">
             <UploadIcon />
           </span>
-          <h3 className="dialog-aside-title mt-3">Keep it yours.</h3>
+          <h3 className="dialog-aside-title mt-3">Upload audio you can use</h3>
           <p className="dialog-aside-text">
             Add audio you own or have permission to use. Uploads live in your
             OmniStream library and stream securely for your signed-in account.

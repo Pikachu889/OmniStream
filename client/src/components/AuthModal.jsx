@@ -42,7 +42,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
     <Dialog open={open} onClose={onClose} labelledBy="auth-modal-title">
       <div className="dialog-head">
         <div>
-          <p className="dialog-kicker">Your listening key</p>
+          <p className="dialog-kicker">Account</p>
           <h2 id="auth-modal-title" className="dialog-title">
             {mode === 'login' ? 'Sign in to OmniStream' : 'Create your account'}
           </h2>
@@ -54,11 +54,10 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
 
       <div className="dialog-grid">
         <aside className="dialog-aside">
-          <h3 className="dialog-aside-title">One room, every source.</h3>
+          <h3 className="dialog-aside-title">Your music library</h3>
           <p className="dialog-aside-text">
-            Signing in lets you upload your own audio, save playlists and carry
-            them between services. Provider playback still happens on the
-            service that owns the track.
+            Sign in to upload audio, save playlists, and sync with providers.
+            Provider playback stays on the service that owns the track.
           </p>
           <ul className="dialog-list">
             <li>

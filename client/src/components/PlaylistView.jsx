@@ -141,10 +141,10 @@ export default function PlaylistView({
           <span className="state-icon">
             <AlertIcon />
           </span>
-          <h3 className="state-title">Playlists are out of reach</h3>
+          <h3 className="state-title">Could not load playlists</h3>
           <p className="state-text">
-            OmniStream could not load saved or shared playlists. The library is
-            still available while this reconnects.
+            The playlist request failed. Try again to reload saved and shared
+            playlists.
           </p>
           <p className="state-error-text">{error}</p>
           <div className="state-actions">
@@ -192,7 +192,7 @@ export default function PlaylistView({
                   aria-controls={isSelected ? 'playlist-detail' : undefined}
                 >
                   <span className="playlist-index" aria-hidden="true">
-                    {String(index + 1).padStart(2, '0')}
+                    {index + 1}
                   </span>
                   <span className="min-w-0">
                     <span className="playlist-name block">{pl.title}</span>
@@ -271,7 +271,7 @@ export default function PlaylistView({
                             className="playlist-track"
                           >
                             <span className="playlist-track-index" aria-hidden="true">
-                              {String(trackIndex + 1).padStart(2, '0')}
+                              {trackIndex + 1}
                             </span>
                             <span className="min-w-0">
                               <span className="playlist-track-title block">{track.title}</span>

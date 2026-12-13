@@ -23,34 +23,38 @@ const STARTER_TRACKS = [
   {
     title: 'Need 2',
     artists: 'Pinegrove',
-    platform: 'Spotify',
-    external_id: '1BDRKVuooLvqayamtAEV4z',
-    canonical_url: 'https://open.spotify.com/track/1BDRKVuooLvqayamtAEV4z',
-    embed_url: 'https://open.spotify.com/embed/track/1BDRKVuooLvqayamtAEV4z',
-  },
-  {
-    title: 'Need 2',
-    artists: 'Pinegrove',
-    platform: 'YouTube',
-    external_id: 'ZzdbigKn6Nw',
-    canonical_url: 'https://www.youtube.com/watch?v=ZzdbigKn6Nw',
-    embed_url: 'https://www.youtube-nocookie.com/embed/ZzdbigKn6Nw',
-  },
-  {
-    title: 'Get Lucky',
-    artists: 'Daft Punk, Pharrell Williams, Nile Rodgers',
-    platform: 'Spotify',
-    external_id: '2Foc5Q5nqNiosCNqttzHof',
-    canonical_url: 'https://open.spotify.com/track/2Foc5Q5nqNiosCNqttzHof',
-    embed_url: 'https://open.spotify.com/embed/track/2Foc5Q5nqNiosCNqttzHof',
+    sources: [
+      {
+        platform: 'Spotify',
+        external_id: '1BDRKVuooLvqayamtAEV4z',
+        canonical_url: 'https://open.spotify.com/track/1BDRKVuooLvqayamtAEV4z',
+        embed_url: 'https://open.spotify.com/embed/track/1BDRKVuooLvqayamtAEV4z',
+      },
+      {
+        platform: 'YouTube',
+        external_id: 'ZzdbigKn6Nw',
+        canonical_url: 'https://www.youtube.com/watch?v=ZzdbigKn6Nw',
+        embed_url: 'https://www.youtube-nocookie.com/embed/ZzdbigKn6Nw',
+      },
+    ],
   },
   {
     title: 'Get Lucky',
     artists: 'Daft Punk, Pharrell Williams, Nile Rodgers',
-    platform: 'YouTube',
-    external_id: '5NV6Rdv1a3I',
-    canonical_url: 'https://www.youtube.com/watch?v=5NV6Rdv1a3I',
-    embed_url: 'https://www.youtube-nocookie.com/embed/5NV6Rdv1a3I',
+    sources: [
+      {
+        platform: 'Spotify',
+        external_id: '2Foc5Q5nqNiosCNqttzHof',
+        canonical_url: 'https://open.spotify.com/track/2Foc5Q5nqNiosCNqttzHof',
+        embed_url: 'https://open.spotify.com/embed/track/2Foc5Q5nqNiosCNqttzHof',
+      },
+      {
+        platform: 'YouTube',
+        external_id: '5NV6Rdv1a3I',
+        canonical_url: 'https://www.youtube.com/watch?v=5NV6Rdv1a3I',
+        embed_url: 'https://www.youtube-nocookie.com/embed/5NV6Rdv1a3I',
+      },
+    ],
   },
 ];
 
@@ -243,7 +247,7 @@ export default function App() {
               </span>
               <span className="min-w-0">
                 <span className="brand-word">OmniStream</span>
-                <span className="brand-note">a late-night listening room</span>
+                <span className="brand-note">Cross-platform listening</span>
               </span>
             </button>
 
@@ -281,7 +285,7 @@ export default function App() {
                 Playlists
               </button>
               <button type="button" className="nav-btn" onClick={() => jumpTo('signal-guide', 'signal-guide-title')}>
-                Signal guide
+                Playback notes
               </button>
             </nav>
             <div className="header-actions">
@@ -322,13 +326,13 @@ export default function App() {
         <main className="shell-width">
           <section id="room-top" className="masthead" aria-labelledby="room-title">
             <div>
-              <p className="masthead-kicker">A unified index for every source</p>
+              <p className="masthead-kicker">Search and play across providers</p>
               <h1 id="room-title" className="masthead-title">
-                The <em>Library</em>
+                Library
               </h1>
               <p className="masthead-lede">
-                Your tracks, playlists and the services they live on, in one
-                quiet room. OmniStream finds the source; the platform plays it.
+                Search the catalog, compare available sources, and listen in the
+                provider&apos;s own player. Your uploads stay in your library.
               </p>
               <div className="masthead-actions">
                 <button type="button" onClick={focusSearch} className="btn btn-primary">
@@ -343,8 +347,10 @@ export default function App() {
 
             <div className="index-panel">
               <div className="index-label">
-                <span>In the room</span>
-                <span className="tabular">{tracksLoading ? 'Tuning' : 'Receiver open'}</span>
+                <span>Track index</span>
+                <span className="tabular">
+                  {tracksError ? 'Unavailable' : tracksLoading ? 'Loading' : 'Loaded'}
+                </span>
               </div>
               <dl className="stat-grid">
                 <div>
@@ -367,34 +373,45 @@ export default function App() {
                 </div>
               </dl>
 
-              <div className="signal-rail" aria-hidden="true" />
             </div>
           </section>
 
           <section className="starter-room" aria-labelledby="starter-title">
             <div className="starter-heading">
               <div>
-                <p className="panel-kicker">Known-good listening links</p>
-                <h2 id="starter-title">Start with a real track</h2>
+                <p className="panel-kicker">Live examples</p>
+                <h2 id="starter-title">Play a provider track</h2>
               </div>
-              <span className="starter-note">Provider playback · no placeholder IDs</span>
+              <span className="starter-note">Spotify and YouTube</span>
             </div>
             <div className="starter-grid">
               {STARTER_TRACKS.map((item) => (
-                <button
-                  type="button"
-                  className="starter-card"
-                  key={`${item.platform}-${item.external_id}`}
-                  onClick={() => resolveAndPlay({ ...item, _kind: 'live', provider: item.platform, playable: true })}
-                >
-                  <span className="starter-card-top">
-                    <ProviderMark platform={item.platform} />
-                    <span className="starter-open" aria-hidden="true">↗</span>
-                  </span>
-                  <span className="starter-title">{item.title}</span>
-                  <span className="starter-artist">{item.artists}</span>
-                  <span className="starter-action">Play in {item.platform}</span>
-                </button>
+                <article className="starter-card" key={item.title}>
+                  <div className="starter-card-top">
+                    <h3 className="starter-title">{item.title}</h3>
+                    <span className="starter-note">{item.sources.length} sources</span>
+                  </div>
+                  <p className="starter-artist">{item.artists}</p>
+                  <div className="starter-sources" aria-label={`Play ${item.title} on a provider`}>
+                    {item.sources.map((source) => (
+                      <button
+                        type="button"
+                        className="starter-source"
+                        key={`${item.title}-${source.platform}`}
+                        onClick={() => resolveAndPlay({
+                          ...item,
+                          ...source,
+                          _kind: 'live',
+                          provider: source.platform,
+                          playable: true,
+                        })}
+                      >
+                        <ProviderMark platform={source.platform} showLabel={false} />
+                        <span>Play on {source.platform}</span>
+                      </button>
+                    ))}
+                  </div>
+                </article>
               ))}
             </div>
           </section>
@@ -431,16 +448,16 @@ export default function App() {
               >
                 <div className="panel-head">
                   <div>
-                    <p className="panel-kicker">Source notes</p>
+                    <p className="panel-kicker">Playback behavior</p>
                     <h2 id="signal-guide-title" className="panel-title">
-                      Signal guide
+                      Playback notes
                     </h2>
                   </div>
                 </div>
                 <div className="guide-body">
                   <p>
-                    Provider players load in place. Local uploads stream securely
-                    from your library. OmniStream never re-hosts provider audio.
+                    When available, Spotify, YouTube, and SoundCloud play in
+                    their provider player. Your uploads stream from your library.
                   </p>
                   <div className="provider-line">
                     {SOURCE_PLATFORMS.map((platform) => (
@@ -448,8 +465,8 @@ export default function App() {
                     ))}
                   </div>
                   <p className="field-hint">
-                    Demo or non-canonical sources show an unavailable state and an
-                    external link instead of a broken player.
+                    Some tracks cannot be embedded. When that happens, use the
+                    link to open the track on its provider.
                   </p>
                 </div>
               </aside>
@@ -458,12 +475,12 @@ export default function App() {
 
           <footer className="room-footer">
             <span>
-              <strong>OmniStream</strong> · one listening room for Spotify, YouTube,
-              SoundCloud and your own uploads.
+              <strong>OmniStream</strong> · one library for Spotify, YouTube,
+              SoundCloud, and your uploads.
             </span>
             <span>
-              Provider playback is controlled by each platform. Local audio plays
-              from your authenticated library.
+              Each platform controls its player. Your uploads play from your
+              authenticated library.
             </span>
           </footer>
         </main>

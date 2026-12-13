@@ -54,7 +54,7 @@ export default function BlendDialog({
     <Dialog open={open} onClose={onClose} labelledBy="blend-dialog-title">
       <div className="dialog-head">
         <div>
-          <p className="dialog-kicker">Two libraries, one mix</p>
+          <p className="dialog-kicker">Shared playlist</p>
           <h2 id="blend-dialog-title" className="dialog-title">
             Make a blend
           </h2>
@@ -69,16 +69,15 @@ export default function BlendDialog({
           <span className="state-icon">
             <BlendIcon />
           </span>
-          <h3 className="dialog-aside-title mt-3">A shared signal.</h3>
+          <h3 className="dialog-aside-title mt-3">Build a blend</h3>
           <p className="dialog-aside-text">
-            A blend gathers tracks from two listeners into one playlist. The mix
-            is built from what is already in both libraries, so neither person
-            needs to share an account.
+            Choose another listener. OmniStream builds a playlist from tracks in
+            both libraries and saves it to your account.
           </p>
           <ul className="dialog-list">
             <li>
               <CheckIcon />
-              Up to fifteen tracks
+              Up to 15 tracks
             </li>
             <li>
               <CheckIcon />
@@ -86,7 +85,7 @@ export default function BlendDialog({
             </li>
             <li>
               <CheckIcon />
-              Plays in the same listening room
+              The other listener can edit it
             </li>
           </ul>
         </aside>
@@ -181,7 +180,7 @@ export default function BlendDialog({
                     {(created.tracks || []).map((track) => (
                       <li key={`${track.master_track_id}-${track.order_index}`}>
                         <span>{track.title}</span>
-                        <span aria-hidden="true">{String(track.order_index).padStart(2, '0')}</span>
+                        <span aria-hidden="true">{track.order_index}</span>
                       </li>
                     ))}
                   </ul>

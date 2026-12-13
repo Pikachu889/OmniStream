@@ -262,7 +262,7 @@ export default function ImportExportModal({
     <Dialog open={open} onClose={onClose} labelledBy="sync-modal-title" wide>
       <div className="dialog-head">
         <div>
-          <p className="dialog-kicker">Playlists in transit</p>
+          <p className="dialog-kicker">Provider playlists</p>
           <h2 id="sync-modal-title" className="dialog-title">
             Import and export
           </h2>
@@ -277,11 +277,11 @@ export default function ImportExportModal({
           <span className="state-icon">
             <SyncIcon />
           </span>
-          <h3 className="dialog-aside-title mt-3">Carry playlists across.</h3>
+          <h3 className="dialog-aside-title mt-3">Move a playlist</h3>
           <p className="dialog-aside-text">
-            Bring playlists from a connected service into this room, or send an
-            OmniStream playlist back out. Imports can pause and resume; exports
-            only touch your account after you approve them.
+            Import a playlist from a connected provider, or export an OmniStream
+            playlist after reviewing it. Imports can resume if a provider limits
+            requests.
           </p>
           <ul className="dialog-list">
             <li>

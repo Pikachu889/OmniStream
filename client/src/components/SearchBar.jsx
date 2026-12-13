@@ -154,7 +154,7 @@ export default function SearchBar({ onSelectTrack }) {
           }}
           onFocus={() => suggestions.length > 0 && setOpen(true)}
           onKeyDown={handleKeyDown}
-          placeholder="Search the atlas — titles, artists, services"
+          placeholder="Search titles or artists"
           aria-autocomplete="list"
           aria-haspopup="listbox"
           aria-controls="omni-search-results"
@@ -175,7 +175,7 @@ export default function SearchBar({ onSelectTrack }) {
         <div id="omni-search-results" role="listbox" className="search-results">
           {loading && (
             <div role="status" aria-live="polite" className="search-status">
-              Searching the room and its services…
+              Searching catalogs…
             </div>
           )}
 
@@ -187,7 +187,7 @@ export default function SearchBar({ onSelectTrack }) {
 
           {!loading && !error && suggestions.length === 0 && (
             <div role="status" className="search-status">
-              No signal found for “{query.trim()}”.
+              No results for “{query.trim()}”.
             </div>
           )}
 

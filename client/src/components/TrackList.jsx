@@ -101,10 +101,10 @@ export default function TrackList({
           <span className="state-icon">
             <AlertIcon />
           </span>
-          <h3 className="state-title">The library went quiet</h3>
+          <h3 className="state-title">Could not load the library</h3>
           <p className="state-text">
-            OmniStream could not reach the unified track index. Nothing has been
-            replaced with placeholder tracks.
+            The library request failed. Retry to load your tracks, or search the
+            provider catalogs while you wait.
           </p>
           <p className="state-error-text">{error}</p>
           <div className="state-actions">
@@ -126,8 +126,8 @@ export default function TrackList({
           </span>
           <h3 className="state-title">Nothing in the library yet</h3>
           <p className="state-text">
-            Add your own audio, import a playlist from a connected service, or
-            search the live atlas to find a first track.
+            Upload audio you have permission to use, import a playlist, or
+            search a connected provider to find your first track.
           </p>
           <div className="state-actions">
             <button type="button" onClick={onUpload} className="btn btn-primary">
@@ -148,7 +148,7 @@ export default function TrackList({
         <>
           {fixtureCatalog && (
             <p className="fixture-note">
-              These rows are seeded demo records with placeholder provider IDs. Use the real-track picks above or search a connected catalog for playable provider links.
+              These sample tracks do not have playable provider links. Try a live example above or search a provider catalog.
             </p>
           )}
           <div className="track-columns" aria-hidden="true">
@@ -172,7 +172,7 @@ export default function TrackList({
                 <li key={track.master_track_id}>
                   <div className={`track-row ${isActive ? 'is-active' : ''}`}>
                     <span className="track-index" aria-hidden="true">
-                      {String(index + 1).padStart(2, '0')}
+                      {index + 1}
                     </span>
 
                     <div className="min-w-0">
