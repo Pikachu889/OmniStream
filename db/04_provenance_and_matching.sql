@@ -3,7 +3,7 @@ USE omnistream;
 -- Phase 9: Demo Flag, Source Provenance Audit, and Ambiguous Match Review Queue
 
 ALTER TABLE Master_Tracks
-  ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE AFTER status;
+  ADD COLUMN is_demo BOOLEAN NOT NULL DEFAULT FALSE AFTER status;
 
 CREATE TABLE IF NOT EXISTS Source_Provenance (
   provenance_id BIGINT AUTO_INCREMENT PRIMARY KEY,

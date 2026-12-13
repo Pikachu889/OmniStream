@@ -34,17 +34,17 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
       role="dialog"
       aria-modal="true"
       aria-labelledby="auth-modal-title"
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4"
+      className="fixed inset-0 z-40 flex items-center justify-center overflow-y-auto bg-black/75 p-4"
     >
-      <div className="w-full max-w-sm rounded-xl border border-slate-700 bg-slate-900 p-5 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <h2 id="auth-modal-title" className="text-base font-semibold text-slate-100">
+      <div className="w-full max-w-sm rounded-lg border border-border-subtle bg-charcoal p-5 shadow-2xl">
+        <div className="flex items-center justify-between border-b border-border-subtle/60 pb-3">
+          <h2 id="auth-modal-title" className="text-base font-semibold text-primary">
             {mode === 'login' ? 'Sign In to OmniStream' : 'Create OmniStream Account'}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="text-xs text-slate-400 hover:text-slate-200"
+            className="btn-ghost px-2 py-1 text-xs"
           >
             Close
           </button>
@@ -57,8 +57,8 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
               setMode('login');
               setError('');
             }}
-            className={`flex-1 rounded-md py-1.5 text-xs font-semibold ${
-              mode === 'login' ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
+            className={`flex-1 rounded-md py-1.5 text-xs font-semibold focus-ring ${
+              mode === 'login' ? 'bg-emerald-600 text-white' : 'btn-secondary'
             }`}
           >
             Sign In
@@ -69,8 +69,8 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
               setMode('register');
               setError('');
             }}
-            className={`flex-1 rounded-md py-1.5 text-xs font-semibold ${
-              mode === 'register' ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
+            className={`flex-1 rounded-md py-1.5 text-xs font-semibold focus-ring ${
+              mode === 'register' ? 'bg-emerald-600 text-white' : 'btn-secondary'
             }`}
           >
             Register
@@ -89,7 +89,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
                 required
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                className="input-base mt-1"
               />
             </div>
           )}
@@ -124,7 +124,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
           </div>
 
           {error && (
-            <div className="rounded-md border border-rose-800 bg-rose-950/40 p-2.5 text-xs text-rose-300">
+            <div role="alert" className="rounded-md border border-rose-800/60 bg-rose-950/40 p-2.5 text-xs text-rose-300">
               {error}
             </div>
           )}
@@ -132,7 +132,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
           <button
             type="submit"
             disabled={loading}
-            className="w-full rounded-md bg-emerald-600 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+            className="btn-primary w-full py-2 disabled:opacity-50"
           >
             {loading ? 'Please wait...' : mode === 'login' ? 'Sign In' : 'Create Account'}
           </button>

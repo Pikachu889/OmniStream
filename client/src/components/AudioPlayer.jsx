@@ -51,60 +51,73 @@ export default function AudioPlayer({
   const openUrl =
     stream?.canonical_url ||
     (stream?.stream_uri?.startsWith('http') ? stream.stream_uri : null);
+  const isPlaying = Boolean(stream && !loading && !error);
 
   return (
     <section
       aria-label="Unified audio player"
-      className="fixed inset-x-0 bottom-0 z-20 border-t border-slate-800 bg-slate-950/95 backdrop-blur"
+      className="fixed inset-x-0 bottom-0 z-20 border-t border-border-subtle/60 bg-ink/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-2xl"
     >
       <div className="mx-auto flex max-w-6xl flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 flex-1">
           {!track ? (
-            <div className="text-sm text-slate-400">
-              Select a track from the library or search bar to play.
+            <div className="text-sm text-muted">
+              Select a track to choose a source.
             </div>
           ) : (
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <span className="truncate text-sm font-semibold text-slate-100">
+                <span className="truncate text-sm font-semibold text-primary">
                   {track.title}
                 </span>
                 {stream?.platform && (
-                  <span className="rounded bg-slate-800 px-2 py-0.5 text-xs font-medium text-emerald-300">
+                  <span className="badge badge-source">
                     {stream.platform}
                   </span>
                 )}
                 {stream?.fallback_triggered && (
                   <span
                     role="status"
-                    className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-xs font-semibold text-amber-300"
+                    className="rounded-full border border-amber/30 bg-amber/10 px-2.5 py-0.5 text-xs font-semibold text-amber-300"
                   >
                     Fallback Triggered
                   </span>
                 )}
                 {stream?.cached && (
-                  <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300">
+                  <span className="rounded bg-cyan-500/15 px-2 py-0.5 text-[11px] text-cyan-300">
                     LRU Cache Hit
                   </span>
                 )}
               </div>
 
               {loading && (
-                <p className="mt-1 text-xs text-slate-400">Resolving stream route...</p>
+                <p className="mt-1 text-xs text-muted">Resolving source...</p>
               )}
               {error && <p className="mt-1 text-xs text-rose-400">{error}</p>}
 
               {!loading && !error && stream && (
-                <div className="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-slate-400">
+                <div className="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-muted">
                   {localAudioSrc && (
                     <audio controls src={localAudioSrc} className="h-8 max-w-xs" />
+                  )}
+
+                  {isPlaying && (
+                    <div className="flex w-32 items-center gap-1">
+                      {[1, 2, 3, 4, 5].map((i) => (
+                        <div
+                          key={i}
+                          className="w-1 h-4 bg-signal-cyan rounded animate-waveform"
+                          style={{ animationDelay: `${i * 100}ms` }}
+                        />
+                      ))}
+                    </div>
                   )}
 
                   {stream.platform === 'YouTube' && embedValid && (
                     <iframe
                       title={`YouTube player for ${track.title}`}
                       src={stream.embed_url}
-                      className="h-16 w-64 rounded border border-slate-800"
+                      className="h-16 w-full max-w-64 rounded-lg border border-border-subtle sm:w-64"
                       allow="autoplay; encrypted-media"
                       allowFullScreen
                     />
@@ -114,7 +127,7 @@ export default function AudioPlayer({
                     <iframe
                       title={`Spotify player for ${track.title}`}
                       src={stream.embed_url}
-                      className="h-20 w-72 rounded border border-slate-800"
+                      className="h-20 w-full max-w-72 rounded-lg border border-border-subtle sm:w-72"
                       allow="encrypted-media"
                     />
                   )}
@@ -123,7 +136,7 @@ export default function AudioPlayer({
                     <iframe
                       title={`SoundCloud widget for ${track.title}`}
                       src={stream.embed_url}
-                      className="h-20 w-72 rounded border border-slate-800"
+                      className="h-20 w-full max-w-72 rounded-lg border border-border-subtle sm:w-72"
                       allow="autoplay"
                     />
                   )}
@@ -139,7 +152,7 @@ export default function AudioPlayer({
                       href={openUrl}
                       target="_blank"
                       rel="noreferrer"
-                      className="text-emerald-400 underline hover:text-emerald-300"
+                      className="text-emerald-400 underline hover:text-emerald-300 focus-ring px-2 py-1 rounded"
                     >
                       Open on {stream.platform}
                     </a>
@@ -150,15 +163,15 @@ export default function AudioPlayer({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          <label htmlFor="preferred-platform" className="text-xs text-slate-400">
-            Preferred Source:
+        <div className="flex w-full shrink-0 items-center justify-between gap-2 sm:w-auto sm:justify-end">
+          <label htmlFor="preferred-platform" className="text-xs text-muted">
+Source
           </label>
           <select
             id="preferred-platform"
             value={preferredPlatform}
             onChange={(e) => onChangePlatform(e.target.value)}
-            className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+            className="input-base shrink-0 min-w-[120px] px-2.5 py-1.5 text-xs"
           >
             <option value="">Auto</option>
             <option value="Spotify">Spotify</option>

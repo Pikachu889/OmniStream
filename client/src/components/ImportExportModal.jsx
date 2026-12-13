@@ -153,17 +153,17 @@ export default function ImportExportModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="sync-modal-title"
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4"
+      className="fixed inset-0 z-40 flex items-center justify-center overflow-y-auto bg-black/75 p-4"
     >
-      <div className="w-full max-w-xl rounded-xl border border-slate-700 bg-slate-900 p-5 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <h2 id="sync-modal-title" className="text-base font-semibold text-slate-100">
+      <div className="w-full max-w-xl rounded-lg border border-border-subtle bg-charcoal p-5 shadow-2xl">
+        <div className="flex items-center justify-between border-b border-border-subtle/60 pb-3">
+          <h2 id="sync-modal-title" className="text-base font-semibold text-primary">
             Provider OAuth & Library Sync
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="text-xs text-slate-400 hover:text-slate-200"
+            className="btn-ghost px-2 py-1 text-xs"
           >
             Close
           </button>
@@ -177,8 +177,8 @@ export default function ImportExportModal({
               setResult(null);
               setError('');
             }}
-            className={`flex-1 rounded-md py-1.5 text-xs font-semibold ${
-              mode === 'import' ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
+            className={`flex-1 rounded-md py-1.5 text-xs font-semibold focus-ring ${
+              mode === 'import' ? 'bg-emerald-600 text-white' : 'btn-secondary'
             }`}
           >
             Resumable Import
@@ -190,8 +190,8 @@ export default function ImportExportModal({
               setResult(null);
               setError('');
             }}
-            className={`flex-1 rounded-md py-1.5 text-xs font-semibold ${
-              mode === 'export' ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
+            className={`flex-1 rounded-md py-1.5 text-xs font-semibold focus-ring ${
+              mode === 'export' ? 'bg-emerald-600 text-white' : 'btn-secondary'
             }`}
           >
             Approved Export
@@ -213,7 +213,7 @@ export default function ImportExportModal({
                   setPreview(null);
                   setImportCursor('');
                 }}
-                className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                className="input-base mt-1"
               >
                 <option value="Spotify">Spotify</option>
                 <option value="YouTube">YouTube</option>
@@ -224,7 +224,7 @@ export default function ImportExportModal({
               type="button"
               onClick={handleConnectProvider}
               disabled={!authToken || !isConfigured}
-              className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
+              className="btn-secondary px-3 py-2 text-emerald-300 disabled:opacity-40"
             >
               {isConnected ? 'Reconnect Provider' : 'Connect Provider'}
             </button>
@@ -248,7 +248,7 @@ export default function ImportExportModal({
                   type="button"
                   onClick={handleLoadPlaylists}
                   disabled={loading || !authToken}
-                  className="rounded-md bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                  className="btn-secondary disabled:opacity-50"
                 >
                   Load {platform} Playlists
                 </button>
@@ -261,7 +261,7 @@ export default function ImportExportModal({
                       setImportCursor('');
                       setPreview(null);
                     }}
-                    className="flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                    className="input-base flex-1 px-2.5 py-1.5 text-xs"
                   >
                     {providerPlaylists.map((p) => (
                       <option key={p.id} value={p.id}>
@@ -278,7 +278,7 @@ export default function ImportExportModal({
                     type="button"
                     onClick={handlePreview}
                     disabled={loading}
-                    className="rounded-md bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                    className="btn-secondary disabled:opacity-50"
                   >
                     Preview Page
                   </button>
@@ -286,7 +286,7 @@ export default function ImportExportModal({
                     type="button"
                     onClick={handleImportPage}
                     disabled={loading}
-                    className="rounded-md bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                    className="btn-primary px-4 disabled:opacity-50"
                   >
                     {importCursor ? 'Resume / Next Page' : 'Import Page'}
                   </button>
@@ -321,7 +321,7 @@ export default function ImportExportModal({
                   id="sync-playlist"
                   value={exportPlaylistId}
                   onChange={(e) => setExportPlaylistId(e.target.value)}
-                  className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                  className="input-base mt-1"
                 >
                   {playlists.map((pl) => (
                     <option key={pl.playlist_id} value={pl.playlist_id}>
@@ -343,7 +343,7 @@ export default function ImportExportModal({
               <button
                 type="submit"
                 disabled={loading || !exportApproved || !authToken}
-                className="rounded-md bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                className="btn-primary px-4 disabled:opacity-50"
               >
                 {loading ? 'Exporting...' : 'Export Approved Playlist'}
               </button>
@@ -351,7 +351,7 @@ export default function ImportExportModal({
           )}
 
           {error && (
-            <div className="rounded-md border border-rose-800 bg-rose-950/40 p-3 text-xs text-rose-300">
+            <div role="alert" className="rounded-md border border-rose-800/60 bg-rose-950/40 p-3 text-xs text-rose-300">
               {error}
             </div>
           )}

@@ -45,17 +45,17 @@ export default function BlendDialog({
       role="dialog"
       aria-modal="true"
       aria-labelledby="blend-dialog-title"
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4"
+      className="fixed inset-0 z-40 flex items-center justify-center overflow-y-auto bg-black/75 p-4"
     >
-      <div className="w-full max-w-md rounded-xl border border-slate-700 bg-slate-900 p-5 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <h2 id="blend-dialog-title" className="text-base font-semibold text-slate-100">
+      <div className="w-full max-w-md rounded-lg border border-border-subtle bg-charcoal p-5 shadow-2xl">
+        <div className="flex items-center justify-between border-b border-border-subtle/60 pb-3">
+          <h2 id="blend-dialog-title" className="text-base font-semibold text-primary">
             Create Algorithmic Blend
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="text-xs text-slate-400 hover:text-slate-200"
+            className="btn-ghost px-2 py-1 text-xs"
           >
             Close
           </button>
@@ -70,7 +70,7 @@ export default function BlendDialog({
               id="blend-friend"
               value={otherUserId || friends[0]?.user_id || ''}
               onChange={(e) => setOtherUserId(e.target.value)}
-              className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              className="input-base mt-1"
             >
               {friends.map((u) => (
                 <option key={u.user_id} value={u.user_id}>
@@ -90,18 +90,18 @@ export default function BlendDialog({
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="e.g., Late Night Blend"
-              className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              className="input-base mt-1"
             />
           </div>
 
           {error && (
-            <div className="rounded-md border border-rose-800 bg-rose-950/40 p-2.5 text-xs text-rose-300">
+            <div role="alert" className="rounded-md border border-rose-800/60 bg-rose-950/40 p-2.5 text-xs text-rose-300">
               {error}
             </div>
           )}
 
           {created && (
-            <div className="rounded-md border border-emerald-700/60 bg-emerald-950/30 p-3 text-xs">
+            <div role="status" className="rounded-md border border-emerald-700/60 bg-emerald-950/30 p-3 text-xs">
               <div className="font-semibold text-emerald-300">
                 Created: {created.title} ({created.tracks?.length || 0} tracks)
               </div>
@@ -119,14 +119,14 @@ export default function BlendDialog({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-md bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-700"
+              className="btn-secondary"
             >
               Close
             </button>
             <button
               type="submit"
               disabled={loading || friends.length === 0}
-              className="rounded-md bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              className="btn-primary px-4 disabled:opacity-50"
             >
               {loading ? 'Generating...' : 'Generate Blend'}
             </button>

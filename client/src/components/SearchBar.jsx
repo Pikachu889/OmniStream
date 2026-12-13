@@ -82,7 +82,7 @@ export default function SearchBar({ onSelectTrack }) {
   }
 
   return (
-    <div ref={containerRef} className="relative w-full max-w-md">
+    <div ref={containerRef} className="relative order-2 w-full lg:order-none lg:max-w-md lg:flex-1">
       <label htmlFor="omni-search" className="sr-only">
         Search tracks or artists
       </label>
@@ -93,25 +93,25 @@ export default function SearchBar({ onSelectTrack }) {
         onChange={(e) => setQuery(e.target.value)}
         onFocus={() => suggestions.length > 0 && setOpen(true)}
         onKeyDown={handleKeyDown}
-        placeholder="Omni-Search (Trie + Fuzzy)..."
+        placeholder="Search tracks or artists"
         aria-autocomplete="list"
         aria-expanded={open}
-        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm text-slate-100 placeholder-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+        className="input-base w-full rounded-md border border-border-subtle bg-ink-lighter px-3.5 py-2 text-sm text-warm-white placeholder-cool-gray focus:border-signal-cyan focus:ring-1 focus:ring-signal-cyan focus-visible:ring-offset-ink focus-visible:ring-signal-cyan transition-all duration-150"
       />
 
       {open && (
         <div
           role="listbox"
-          className="absolute z-30 mt-1.5 w-full overflow-hidden rounded-lg border border-slate-700 bg-slate-900 shadow-xl"
+          className="dropdown-base fixed left-3 right-3 mt-2 w-auto rounded-lg border border-border-subtle shadow-2xl sm:absolute sm:left-auto sm:right-auto sm:w-full sm:mt-1.5"
         >
           {loading && (
-            <div className="px-3.5 py-2.5 text-xs text-slate-400">Searching Trie...</div>
+            <div role="status" aria-live="polite" className="px-3.5 py-3 text-xs text-muted">Searching tracks...</div>
           )}
           {!loading && error && (
             <div className="px-3.5 py-2.5 text-xs text-rose-400">{error}</div>
           )}
           {!loading && !error && suggestions.length === 0 && (
-            <div className="px-3.5 py-2.5 text-xs text-slate-400">No matching tracks found.</div>
+            <div className="px-3.5 py-2.5 text-xs text-muted">No matching tracks found.</div>
           )}
           {!loading &&
             !error &&
@@ -125,18 +125,16 @@ export default function SearchBar({ onSelectTrack }) {
                   onSelectTrack(item);
                   setOpen(false);
                 }}
-                className={`flex w-full items-center justify-between px-3.5 py-2 text-left text-sm transition ${
-                  idx === activeIdx ? 'bg-slate-800 text-emerald-400' : 'hover:bg-slate-800/70'
-                }`}
+                className={`dropdown-item ${idx === activeIdx ? 'dropdown-item-active' : ''}`}
               >
                 <div className="min-w-0">
-                  <div className="truncate font-medium text-slate-100">{item.title}</div>
-                  <div className="truncate text-xs text-slate-400">
+                  <div className="truncate font-medium text-primary">{item.title}</div>
+                  <div className="truncate text-xs text-muted">
                     {item.artists || 'Unknown Artist'}
                     {item.genre_name ? ` · ${item.genre_name}` : ''}
                   </div>
                 </div>
-                <span className="ml-2 shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
+                <span className="ml-2 shrink-0 badge badge-source">
                   {item._kind === 'live' ? item.provider : 'Local'}
                   {item.metadata_source === 'scrape' ? ' ·scraped' : ''}
                 </span>

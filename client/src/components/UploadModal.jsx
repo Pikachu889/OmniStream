@@ -70,17 +70,17 @@ export default function UploadModal({ open, onClose, authToken, onUploaded }) {
       role="dialog"
       aria-modal="true"
       aria-labelledby="upload-modal-title"
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4"
+      className="fixed inset-0 z-40 flex items-center justify-center overflow-y-auto bg-black/75 p-4"
     >
-      <div className="w-full max-w-md rounded-xl border border-slate-700 bg-slate-900 p-5 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <h2 id="upload-modal-title" className="text-base font-semibold text-slate-100">
+      <div className="w-full max-w-md rounded-lg border border-border-subtle bg-charcoal p-5 shadow-2xl">
+        <div className="flex items-center justify-between border-b border-border-subtle/60 pb-3">
+          <h2 id="upload-modal-title" className="text-base font-semibold text-primary">
             Upload Owned Audio
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="text-xs text-slate-400 hover:text-slate-200"
+            className="btn-ghost px-2 py-1 text-xs"
           >
             Close
           </button>
@@ -96,7 +96,7 @@ export default function UploadModal({ open, onClose, authToken, onUploaded }) {
               type="file"
               accept="audio/*"
               onChange={handleFileChange}
-              className="mt-1 block w-full text-xs text-slate-300 file:mr-3 file:rounded-md file:border-0 file:bg-slate-800 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-200 hover:file:bg-slate-700"
+              className="mt-1 block w-full text-xs text-secondary file:mr-3 file:rounded-md file:border-0 file:bg-charcoal-raised file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-primary hover:file:bg-border-subtle/60 focus-ring"
             />
           </div>
 
@@ -110,7 +110,7 @@ export default function UploadModal({ open, onClose, authToken, onUploaded }) {
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="Track title"
-              className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              className="input-base mt-1"
             />
           </div>
 
@@ -127,13 +127,13 @@ export default function UploadModal({ open, onClose, authToken, onUploaded }) {
           </label>
 
           {error && (
-            <div className="rounded-md border border-rose-800 bg-rose-950/40 p-2.5 text-xs text-rose-300">
+            <div role="alert" className="rounded-md border border-rose-800/60 bg-rose-950/40 p-2.5 text-xs text-rose-300">
               {error}
             </div>
           )}
 
           {uploaded && (
-            <div className="rounded-md border border-emerald-700/60 bg-emerald-950/30 p-3 text-xs text-emerald-300">
+            <div role="status" className="rounded-md border border-emerald-700/60 bg-emerald-950/30 p-3 text-xs text-emerald-300">
               Uploaded <strong>{uploaded.title}</strong> ({uploaded.file_size_bytes} bytes).
             </div>
           )}
@@ -142,14 +142,14 @@ export default function UploadModal({ open, onClose, authToken, onUploaded }) {
             <button
               type="button"
               onClick={onClose}
-              className="rounded-md bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-700"
+              className="btn-secondary"
             >
               Close
             </button>
             <button
               type="submit"
               disabled={loading || !file || !rightsConfirmed}
-              className="rounded-md bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              className="btn-primary px-4 disabled:opacity-50"
             >
               {loading ? 'Uploading...' : 'Upload Audio'}
             </button>

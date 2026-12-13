@@ -150,35 +150,35 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 pb-36 text-slate-100">
-      <header className="sticky top-0 z-20 border-b border-slate-800 bg-slate-950/90 backdrop-blur">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <div className="flex items-center gap-2.5">
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-600 text-sm font-bold text-white">
+    <div className="min-h-screen bg-ink pb-36 text-warm-white">
+      <header className="sticky top-0 z-20 border-b border-border-subtle/60 bg-ink/80 backdrop-blur">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-3 py-3 sm:px-4 lg:flex-nowrap">
+          <div className="flex min-w-[155px] items-center gap-2.5">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border-subtle bg-charcoal-raised text-sm font-medium text-primary">
               OS
             </span>
             <div>
-              <h1 className="text-base font-bold tracking-tight text-slate-100">
+              <h1 className="text-base font-medium tracking-tight text-primary">
                 OmniStream
               </h1>
-              <p className="text-[11px] text-slate-400">
-                Cross-Platform Audio Aggregator
+              <p className="text-[11px] text-muted">
+                Cross-platform audio
               </p>
             </div>
           </div>
 
           <SearchBar onSelectTrack={(t) => resolveAndPlay(t)} />
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="order-3 flex w-full flex-wrap items-center gap-2 lg:order-none lg:w-auto lg:flex-nowrap">
             {auth?.user ? (
               <div className="flex items-center gap-2">
-                <span className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-emerald-300">
+                <span className="rounded-md border border-border-subtle/60 bg-charcoal-raised px-2.5 py-1.5 text-xs text-emerald-300">
                   @{auth.user.username}
                 </span>
                 <button
                   type="button"
                   onClick={handleSignOut}
-                  className="rounded-md bg-slate-800 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+                  className="btn-secondary hover:bg-border-subtle"
                 >
                   Sign Out
                 </button>
@@ -187,7 +187,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setAuthOpen(true)}
-                className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                className="btn-primary"
               >
                 Sign In
               </button>
@@ -196,21 +196,21 @@ export default function App() {
             <button
               type="button"
               onClick={() => setBlendOpen(true)}
-              className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+              className="btn-secondary"
             >
               Create Blend
             </button>
             <button
               type="button"
               onClick={() => setUploadOpen(true)}
-              className="rounded-md bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+              className="btn-secondary"
             >
               Upload Audio
             </button>
             <button
               type="button"
               onClick={() => setSyncOpen(true)}
-              className="rounded-md bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+              className="btn-secondary"
             >
               Import / Export
             </button>
@@ -218,7 +218,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto grid max-w-6xl grid-cols-1 gap-6 px-4 py-6 lg:grid-cols-3">
+      <main className="mx-auto grid max-w-6xl grid-cols-1 gap-4 px-3 py-4 sm:gap-6 sm:px-4 sm:py-6 lg:grid-cols-3">
         <div className="lg:col-span-2">
           <TrackList
             tracks={tracks}
