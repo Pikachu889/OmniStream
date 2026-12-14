@@ -59,6 +59,19 @@ function loadYouTubeIframeApi() {
   return youtubeApiPromise;
 }
 
+function startSpotifyPlayback(controller) {
+  if (!controller) return;
+  // Spotify IFrame API exposes play(), pause(), resume(), togglePlay(), loadUri().
+  // Resume first for an existing controller; play() is sufficient for a fresh URI.
+  if (typeof controller.resume === 'function') {
+    controller.resume();
+  } else if (typeof controller.play === 'function') {
+    controller.play();
+  } else {
+    controller.togglePlay?.();
+  }
+}
+
 function loadSoundCloudWidgetApi() {
   if (window.SC?.Widget) return Promise.resolve(window.SC);
   if (soundCloudApiPromise) return soundCloudApiPromise;
@@ -117,13 +130,42 @@ function YouTubePlayer({ track, stream, isPlaying, playbackIdentity, onEnded, on
   const isPlayingRef = useRef(isPlaying);
   const endedRef = useRef(false);
   const hasStartedRef = useRef(false);
-  const handlersRef = useRef({ onEnded, onPlaybackStateChange });
+  const playTimersRef = useRef([]);
+  const ignorePauseUntilRef = useRef(0);
+  const handlersRef = useRef({ onEnded, onPlaybackStateChange, playbackIdentity });
   const [apiFailed, setApiFailed] = useState(false);
   const videoId = stream.external_track_id || track?.external_id;
-  const fallbackSrc = `${stream.embed_url}${stream.embed_url.includes('?') ? '&' : '?'}enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}`;
+  const fallbackSrc = `${stream.embed_url}${stream.embed_url.includes('?') ? '&' : '?'}enablejsapi=1&autoplay=${isPlaying ? 1 : 0}&origin=${encodeURIComponent(window.location.origin)}`;
 
   isPlayingRef.current = isPlaying;
-  handlersRef.current = { onEnded, onPlaybackStateChange };
+  handlersRef.current = { onEnded, onPlaybackStateChange, playbackIdentity };
+
+  function clearPlayTimers() {
+    playTimersRef.current.forEach((id) => window.clearTimeout(id));
+    playTimersRef.current = [];
+  }
+
+  function schedulePlay(player) {
+    clearPlayTimers();
+    ignorePauseUntilRef.current = Date.now() + 1800;
+    // playVideo() in onReady is often ignored the first time, especially when
+    // the previous source was a Spotify iframe that still holds audio focus.
+    [0, 250, 700, 1400].forEach((delay) => {
+      const id = window.setTimeout(() => {
+        if (!isPlayingRef.current || !player) return;
+        let state = null;
+        try {
+          state = player.getPlayerState?.();
+        } catch {
+          state = null;
+        }
+        const playingState = window.YT?.PlayerState?.PLAYING;
+        if (playingState != null && state === playingState) return;
+        player.playVideo?.();
+      }, delay);
+      playTimersRef.current.push(id);
+    });
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -142,20 +184,24 @@ function YouTubePlayer({ track, stream, isPlaying, playbackIdentity, onEnded, on
           },
           events: {
             onReady: (event) => {
-              if (isPlayingRef.current) event.target.playVideo();
+              if (isPlayingRef.current) schedulePlay(event.target);
             },
             onStateChange: (event) => {
               if (cancelled) return;
               const states = window.YT?.PlayerState || {};
+              const identity = handlersRef.current.playbackIdentity;
               if (event.data === states.PLAYING) {
                 endedRef.current = false;
                 hasStartedRef.current = true;
-                handlersRef.current.onPlaybackStateChange?.(true, playbackIdentity);
-              } else if (event.data === states.PAUSED && hasStartedRef.current) {
-                handlersRef.current.onPlaybackStateChange?.(false, playbackIdentity);
+                handlersRef.current.onPlaybackStateChange?.(true, identity);
+              } else if (event.data === states.CUED && isPlayingRef.current) {
+                event.target.playVideo?.();
+              } else if (event.data === states.PAUSED && hasStartedRef.current && !endedRef.current) {
+                if (Date.now() < ignorePauseUntilRef.current && isPlayingRef.current) return;
+                handlersRef.current.onPlaybackStateChange?.(false, identity);
               } else if (event.data === states.ENDED && !endedRef.current) {
                 endedRef.current = true;
-                handlersRef.current.onEnded?.(playbackIdentity);
+                handlersRef.current.onEnded?.(identity);
               }
             },
           },
@@ -167,6 +213,7 @@ function YouTubePlayer({ track, stream, isPlaying, playbackIdentity, onEnded, on
 
     return () => {
       cancelled = true;
+      clearPlayTimers();
       playerRef.current?.destroy?.();
       playerRef.current = null;
       endedRef.current = false;
@@ -177,8 +224,11 @@ function YouTubePlayer({ track, stream, isPlaying, playbackIdentity, onEnded, on
   useEffect(() => {
     const player = playerRef.current;
     if (!player) return;
-    if (isPlaying) player.playVideo?.();
-    else player.pauseVideo?.();
+    if (isPlaying) schedulePlay(player);
+    else {
+      clearPlayTimers();
+      player.pauseVideo?.();
+    }
   }, [isPlaying]);
 
   return (
@@ -207,44 +257,99 @@ function SpotifyPlayer({ track, stream, isPlaying, playbackIdentity, onEnded, on
   const targetRef = useRef(null);
   const controllerRef = useRef(null);
   const isPlayingRef = useRef(isPlaying);
-  const handlersRef = useRef({ onEnded, onPlaybackStateChange });
+  const handlersRef = useRef({ onEnded, onPlaybackStateChange, playbackIdentity });
   const lastPositionRef = useRef(0);
   const endedRef = useRef(false);
   const hasStartedRef = useRef(false);
+  const loadedUriRef = useRef('');
+  const awaitingUriRef = useRef(false);
+  const kickCountRef = useRef(0);
+  const lastKickAtRef = useRef(0);
+  const ignorePauseUntilRef = useRef(0);
+  const playTimerRef = useRef(0);
+  const spotifyAutoStartRef = useRef(false);
   const [apiFailed, setApiFailed] = useState(false);
   const spotifyId = stream.external_track_id || track?.external_id || stream.embed_url?.match(/\/track\/([^/?]+)/)?.[1];
+  const spotifyIdRef = useRef(spotifyId);
 
   isPlayingRef.current = isPlaying;
-  handlersRef.current = { onEnded, onPlaybackStateChange };
+  spotifyIdRef.current = spotifyId;
+  handlersRef.current = { onEnded, onPlaybackStateChange, playbackIdentity };
+
+  function kickPlay() {
+    if (!isPlayingRef.current || endedRef.current) return;
+    const now = Date.now();
+    if (now - lastKickAtRef.current < 400) return;
+    if (kickCountRef.current >= 8) return;
+    lastKickAtRef.current = now;
+    kickCountRef.current += 1;
+    ignorePauseUntilRef.current = now + 2200;
+    spotifyAutoStartRef.current = true;
+    startSpotifyPlayback(controllerRef.current);
+  }
 
   useEffect(() => {
     let cancelled = false;
-    if (!spotifyId) {
+    if (!spotifyIdRef.current) {
       setApiFailed(true);
       return undefined;
     }
 
     loadSpotifyIframeApi()
       .then((api) => {
-        if (cancelled || !targetRef.current) return;
+        if (cancelled || !targetRef.current || controllerRef.current) return;
+        const initialUri = `spotify:track:${spotifyIdRef.current}`;
+        loadedUriRef.current = initialUri;
         api.createController(
           targetRef.current,
-          { uri: `spotify:track:${spotifyId}`, width: '100%', height: '152' },
+          { uri: initialUri, width: '100%', height: '152' },
           (controller) => {
             if (cancelled) {
               controller.destroy?.();
               return;
             }
             controllerRef.current = controller;
+            const desiredUri = () => `spotify:track:${spotifyIdRef.current}`;
+            const syncToDesiredTrack = () => {
+              const desired = desiredUri();
+              if (!desired || loadedUriRef.current === desired || typeof controller.loadUri !== 'function') {
+                return false;
+              }
+              loadedUriRef.current = desired;
+              awaitingUriRef.current = true;
+              kickCountRef.current = 0;
+              controller.loadUri(desired);
+              return true;
+            };
             controller.addListener('playback_started', () => {
-              if (cancelled) return;
+              if (cancelled || awaitingUriRef.current) return;
               hasStartedRef.current = true;
               endedRef.current = false;
-              handlersRef.current.onPlaybackStateChange?.(true, playbackIdentity);
+              window.clearTimeout(playTimerRef.current);
+              handlersRef.current.onPlaybackStateChange?.(true, handlersRef.current.playbackIdentity);
             });
             controller.addListener('playback_update', (event) => {
               if (cancelled) return;
               const data = event.data || {};
+              const playingUri = data.playingURI || data.playingUri || data.uri || '';
+              const currentId = spotifyIdRef.current;
+              const uriMatches = !playingUri || (currentId && String(playingUri).includes(currentId));
+              if (!uriMatches) return;
+              if (awaitingUriRef.current) {
+                if (!playingUri || !String(playingUri).includes(currentId)) return;
+                awaitingUriRef.current = false;
+                endedRef.current = false;
+                hasStartedRef.current = false;
+                spotifyAutoStartRef.current = true;
+                lastPositionRef.current = 0;
+                kickCountRef.current = 0;
+                lastKickAtRef.current = 0;
+                window.setTimeout(kickPlay, 80);
+              }
+              // Ignore the pause/seek burst Spotify emits after a track ends.
+              // Reporting it clears play state and the next embed never starts.
+              if (endedRef.current) return;
+
               const position = Number(data.position) || 0;
               const duration = Number(data.duration) || 0;
               const paused = typeof data.isPaused === 'boolean'
@@ -258,26 +363,38 @@ function SpotifyPlayer({ track, stream, isPlaying, playbackIdentity, onEnded, on
               const wrappedToStart = duration > 0
                 && lastPositionRef.current >= duration - 1200
                 && position < 1000;
+              const reachedEnd = (paused === true && atEnd) || wrappedToStart;
+              const identity = handlersRef.current.playbackIdentity;
+
+              if (hasStartedRef.current && reachedEnd) {
+                endedRef.current = true;
+                lastPositionRef.current = position;
+                handlersRef.current.onEnded?.(identity);
+                return;
+              }
 
               if (paused === false) {
                 hasStartedRef.current = true;
-                handlersRef.current.onPlaybackStateChange?.(true, playbackIdentity);
-              } else if (paused === true && hasStartedRef.current) {
-                handlersRef.current.onPlaybackStateChange?.(false, playbackIdentity);
-              }
-              const reachedEnd = (paused === true && atEnd) || wrappedToStart;
-              if (hasStartedRef.current && reachedEnd && !endedRef.current) {
-                endedRef.current = true;
-                // The next-track transition sets playback state to true. Avoid a
-                // trailing false update from the ending player overriding it.
-                handlersRef.current.onEnded?.(playbackIdentity);
-              } else if (!paused) {
-                endedRef.current = false;
+                spotifyAutoStartRef.current = false;
+                window.clearTimeout(playTimerRef.current);
+                handlersRef.current.onPlaybackStateChange?.(true, identity);
+              } else if (paused === true) {
+                if (isPlayingRef.current && spotifyAutoStartRef.current) {
+                  if (Date.now() >= ignorePauseUntilRef.current) kickPlay();
+                } else if (hasStartedRef.current && Date.now() >= ignorePauseUntilRef.current) {
+                  handlersRef.current.onPlaybackStateChange?.(false, identity);
+                }
+              } else if (isPlayingRef.current) {
+                kickPlay();
               }
               lastPositionRef.current = position;
             });
             controller.addListener('ready', () => {
-              if (!cancelled && isPlayingRef.current) controller.resume();
+              if (cancelled) return;
+              kickCountRef.current = 0;
+              lastKickAtRef.current = 0;
+              syncToDesiredTrack();
+              if (isPlayingRef.current && !awaitingUriRef.current) kickPlay();
             });
           }
         );
@@ -288,19 +405,57 @@ function SpotifyPlayer({ track, stream, isPlaying, playbackIdentity, onEnded, on
 
     return () => {
       cancelled = true;
+      window.clearTimeout(playTimerRef.current);
       controllerRef.current?.destroy?.();
       controllerRef.current = null;
+      loadedUriRef.current = '';
+      awaitingUriRef.current = false;
       lastPositionRef.current = 0;
       endedRef.current = false;
       hasStartedRef.current = false;
     };
+  }, []);
+
+  useEffect(() => {
+    const controller = controllerRef.current;
+    const uri = spotifyId ? `spotify:track:${spotifyId}` : '';
+    if (!controller || !uri || loadedUriRef.current === uri) {
+      if (controller && isPlayingRef.current && !hasStartedRef.current && !endedRef.current) kickPlay();
+      return undefined;
+    }
+
+    loadedUriRef.current = uri;
+    awaitingUriRef.current = true;
+    spotifyAutoStartRef.current = isPlayingRef.current;
+    kickCountRef.current = 0;
+    lastKickAtRef.current = 0;
+    window.clearTimeout(playTimerRef.current);
+    if (typeof controller.loadUri === 'function') controller.loadUri(uri);
+    playTimerRef.current = window.setTimeout(() => {
+      if (!isPlayingRef.current) return;
+      awaitingUriRef.current = false;
+      endedRef.current = false;
+      spotifyAutoStartRef.current = true;
+      lastPositionRef.current = 0;
+      kickCountRef.current = 0;
+      lastKickAtRef.current = 0;
+      kickPlay();
+      window.setTimeout(kickPlay, 500);
+      window.setTimeout(kickPlay, 1100);
+    }, 250);
+
+    return () => window.clearTimeout(playTimerRef.current);
   }, [spotifyId]);
 
   useEffect(() => {
     const controller = controllerRef.current;
     if (!controller) return;
-    if (isPlaying) controller.resume();
-    else controller.pause();
+    if (isPlaying) {
+      if (!hasStartedRef.current && !endedRef.current) kickPlay();
+      return;
+    }
+    window.clearTimeout(playTimerRef.current);
+    if (!awaitingUriRef.current && !endedRef.current) controller.pause?.();
   }, [isPlaying]);
 
   return (
@@ -477,7 +632,7 @@ export default function PersistentPlayerHost({
     );
   }
 
-  if (loading) {
+  if (loading && !stream) {
     return (
       <div className="flex items-center gap-2 py-4 text-xs text-muted" role="status" aria-live="polite">
         <span className="spinner" aria-hidden="true" />
@@ -516,14 +671,17 @@ export default function PersistentPlayerHost({
     stream.canonical_url ||
     (stream.stream_uri?.startsWith('http') ? stream.stream_uri : null);
 
-  // Key on source identity so unrelated layout toggles never remount the iframe or <audio>
+  // Spotify keeps one controller across tracks so the next song can loadUri()
+  // and start. Other sources get a fresh player when the media identity changes.
   const mediaKey = `${track.master_track_id || track.external_id || track.title}:${platform}:${stream.embed_url || stream.stream_uri || ''}`;
+  const embedKey = platform === 'Spotify' ? 'spotify' : mediaKey;
 
   return (
-    <div className="persistent-host" key={mediaKey}>
+    <div className="persistent-host">
       {isLocal ? (
         localAudioSrc ? (
           <LocalAudio
+            key={mediaKey}
             src={localAudioSrc}
             isPlaying={isPlaying}
             playbackIdentity={playbackIdentity}
@@ -537,6 +695,7 @@ export default function PersistentPlayerHost({
         )
       ) : hasEmbed ? (
         <ProviderEmbed
+          key={embedKey}
           track={track}
           stream={stream}
           isPlaying={isPlaying}

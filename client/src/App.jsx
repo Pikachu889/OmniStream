@@ -106,10 +106,29 @@ export default function App() {
   const playbackIdentity = `${activeTrack?._kind === 'live' ? activeTrack.external_id : activeTrack?.master_track_id || activeTrack?.title || ''}|${stream?.platform || ''}|${stream?.external_track_id || stream?.embed_url || ''}`;
   const playbackIdentityRef = useRef(playbackIdentity);
   playbackIdentityRef.current = playbackIdentity;
+  const wantsAutoplayRef = useRef(false);
+  const autoplayConfirmedRef = useRef(false);
+  const suppressPauseIdentityRef = useRef(null);
   const handleProviderPlaybackState = useCallback((playing, eventIdentity) => {
     if (eventIdentity !== playbackIdentityRef.current) return;
+    // Spotify emits pause as a track ends, and that event can arrive after the
+    // queue has already moved on. Ignore pauses until the next embed confirms
+    // it actually started, otherwise Spotify -> Spotify and Spotify -> YouTube
+    // stay paused.
+    if (!playing && wantsAutoplayRef.current && !autoplayConfirmedRef.current) return;
+    if (!playing && suppressPauseIdentityRef.current != null && eventIdentity === suppressPauseIdentityRef.current) {
+      return;
+    }
+    if (playing) autoplayConfirmedRef.current = true;
+    if (!playing) wantsAutoplayRef.current = false;
     setIsPlaying(playing);
   }, []);
+
+  useEffect(() => {
+    if (!wantsAutoplayRef.current) return;
+    if (suppressPauseIdentityRef.current != null && playbackIdentity === suppressPauseIdentityRef.current) return;
+    setIsPlaying(true);
+  }, [playbackIdentity]);
   const [streamLoading, setStreamLoading] = useState(false);
   const [streamError, setStreamError] = useState('');
   const [preferredPlatform, setPreferredPlatform] = useState('');
@@ -344,6 +363,15 @@ export default function App() {
     async (track, platformOverride, autoplay = false) => {
       if (!track) return;
       setRightPanelMode((prev) => (prev === 'closed' ? 'now-playing' : prev));
+      if (autoplay) {
+        wantsAutoplayRef.current = true;
+        autoplayConfirmedRef.current = false;
+        suppressPauseIdentityRef.current = playbackIdentityRef.current;
+      } else {
+        wantsAutoplayRef.current = false;
+        autoplayConfirmedRef.current = false;
+        suppressPauseIdentityRef.current = null;
+      }
       setIsPlaying(autoplay);
 
       if (track._kind === 'live') {
@@ -386,6 +414,9 @@ export default function App() {
         );
         setStream(resolved);
       } catch (err) {
+        wantsAutoplayRef.current = false;
+        autoplayConfirmedRef.current = false;
+        setIsPlaying(false);
         setStream(null);
         setStreamError(
           platformToUse && err.status >= 500
@@ -492,7 +523,13 @@ export default function App() {
 
   function togglePlayback() {
     if (!activeTrack) return;
-    setIsPlaying((playing) => !playing);
+    setIsPlaying((playing) => {
+      if (playing) {
+        wantsAutoplayRef.current = false;
+        suppressPauseIdentityRef.current = null;
+      }
+      return !playing;
+    });
   }
 
   function handleRemoveQueueEntry(uid) {
