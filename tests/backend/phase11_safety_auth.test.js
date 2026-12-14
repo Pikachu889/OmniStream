@@ -42,6 +42,77 @@ test('Phase 11: withTokenRefreshLock deduplicates concurrent refreshes and withR
   assert.equal(attempts, 2);
 });
 
+test('Phase 11: adding search tracks to playlists is permission-checked and idempotent', async () => {
+  const inserted = [];
+  let alreadyAdded = false;
+  const connection = {
+    execute: async (sql, params = []) => {
+      const q = sql.replace(/\\s+/g, ' ').trim();
+      if (q.includes('SELECT playlist_id, owner_id FROM Playlists')) {
+        return [[{ playlist_id: 8, owner_id: 1 }], []];
+      }
+      if (q.includes('FROM Playlist_Collaborators')) {
+        return params[1] === 2 ? [[{ permission_level: 'Editor' }], []] : [[], []];
+      }
+      if (q.includes("FROM Master_Tracks WHERE master_track_id = ? AND status = 'Active'")) {
+        return [[{ master_track_id: 55 }], []];
+      }
+      if (q.includes('SELECT 1 FROM Playlist_Tracks WHERE playlist_id = ?')) {
+        return [alreadyAdded ? [{ 1: 1 }] : [], []];
+      }
+      if (q.includes('SELECT COALESCE(MAX(order_index), 0) AS max_order')) {
+        return [[{ max_order: 2 }], []];
+      }
+      if (q.startsWith('INSERT INTO Playlist_Tracks')) {
+        inserted.push(params);
+        alreadyAdded = true;
+        return [{ affectedRows: 1 }, []];
+      }
+      return [[], []];
+    },
+    beginTransaction: async () => {},
+    commit: async () => {},
+    rollback: async () => {},
+    release: () => {},
+  };
+  db.setPool({ getConnection: async () => connection, execute: async () => [[], []] });
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const ownerToken = signToken({ user_id: 1, username: 'owner', role: 'Creator' });
+  const editorToken = signToken({ user_id: 2, username: 'editor', role: 'Creator' });
+  const outsiderToken = signToken({ user_id: 9, username: 'outsider', role: 'Listener' });
+
+  try {
+    const added = await fetch(`${baseUrl}/api/playlists/8/tracks`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ master_track_id: 55 }),
+    });
+    assert.equal(added.status, 201);
+    assert.deepEqual(inserted[0], [8, 55, 1, 3]);
+
+    const duplicate = await fetch(`${baseUrl}/api/playlists/8/tracks`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${editorToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ master_track_id: 55 }),
+    });
+    assert.equal(duplicate.status, 200);
+    assert.equal((await duplicate.json()).already_added, true);
+
+    const denied = await fetch(`${baseUrl}/api/playlists/8/tracks`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${outsiderToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ master_track_id: 55 }),
+    });
+    assert.equal(denied.status, 403);
+    assert.equal(inserted.length, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('Phase 11: private playlist isolation, source ownership, and idempotent import replay', async () => {
   db.setPool({
     execute: async (sql, params = []) => {

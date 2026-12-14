@@ -71,17 +71,23 @@ test('stepQueue navigates prev and next safely across bounds', () => {
   const state = replaceQueueWithTracks([libTrack(10), liveTrack('Spotify', 'sp1')], 0);
   assert.equal(stepQueue(state, -1), null);
   const next = stepQueue(state, 1);
-  assert.equal(next.queueIndex, 1);
+  assert.equal(next.queueIndex, 0);
   assert.equal(next.track.external_id, 'sp1');
+  assert.equal(next.queue.length, 1);
   assert.equal(stepQueue({ ...state, queueIndex: 1 }, 1), null);
 });
 
-test('playTrackImmediate advances queueIndex to newly played track while preserving upcoming queue', () => {
+test('playTrackImmediate replaces the active queue with the selected track', () => {
   const initial = replaceQueueWithTracks([libTrack(1), libTrack(2)], 0);
   const updated = playTrackImmediate(initial, libTrack(99));
-  assert.deepEqual(
-    updated.queue.map((e) => e.track.master_track_id),
-    [1, 99, 2]
-  );
-  assert.equal(updated.queueIndex, 1);
+  assert.deepEqual(updated.queue.map((e) => e.track.master_track_id), [99]);
+  assert.equal(updated.queueIndex, 0);
+});
+
+test('stepping forward removes the track that was advanced from', () => {
+  const initial = replaceQueueWithTracks([libTrack(1), libTrack(2), libTrack(3)], 0);
+  const next = stepQueue(initial, 1);
+  assert.deepEqual(next.queue.map((e) => e.track.master_track_id), [2, 3]);
+  assert.equal(next.queueIndex, 0);
+  assert.equal(next.track.master_track_id, 2);
 });

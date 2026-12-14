@@ -34,6 +34,8 @@ export default function NowPlayingPanel({
   onPlayQueueIndex,
   onRemoveQueueEntry,
   onClearQueue,
+  onTrackEnded,
+  onPlaybackStateChange,
 }) {
   const [notesOpen, setNotesOpen] = useState(false);
 
@@ -126,6 +128,8 @@ export default function NowPlayingPanel({
             localNotice={localNotice}
             preferredPlatform={preferredPlatform}
             onUseAutoSource={onUseAutoSource}
+            onTrackEnded={onTrackEnded}
+            onPlaybackStateChange={onPlaybackStateChange}
           />
         </div>
 

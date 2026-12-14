@@ -346,21 +346,58 @@ async function fetchPlaylistTracksPage(accessToken, playlistId, cursor = '') {
     PROVIDER
   );
 
-  const items = (data.items || [])
+  const playlistItems = (data.items || []).filter((item) =>
+    item.contentDetails?.videoId || item.snippet?.resourceId?.videoId
+  );
+  const videoIds = playlistItems
+    .map((item) => item.contentDetails?.videoId || item.snippet?.resourceId?.videoId)
+    .filter(Boolean);
+
+  let videoDetails = new Map();
+  if (videoIds.length > 0) {
+    const detailParams = new URLSearchParams({
+      part: 'contentDetails,status,snippet',
+      id: videoIds.join(','),
+    });
+    const apiKey = getApiKey();
+    if (apiKey) detailParams.set('key', apiKey);
+
+    try {
+      const detailData = await requestProviderJson(
+        `https://www.googleapis.com/youtube/v3/videos?${detailParams.toString()}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+        PROVIDER
+      );
+      videoDetails = new Map((detailData.items || []).map((video) => [video.id, video]));
+    } catch {
+      // Keep playlist title/channel metadata if video details are unavailable.
+    }
+  }
+
+  const items = playlistItems
     .map((item) => {
       const videoId = item.contentDetails?.videoId || item.snippet?.resourceId?.videoId;
       if (!videoId) return null;
+      const video = videoDetails.get(videoId);
       return normalizeProviderTrack({
         provider: PROVIDER,
         external_id: videoId,
-        title: item.snippet?.title || 'Untitled Video',
-        artists: item.snippet?.videoOwnerChannelTitle ? [item.snippet.videoOwnerChannelTitle] : [],
-        duration_ms: 0,
+        title: video?.snippet?.title || item.snippet?.title || 'Untitled Video',
+        artists: video?.snippet?.channelTitle
+          ? [video.snippet.channelTitle]
+          : item.snippet?.videoOwnerChannelTitle
+            ? [item.snippet.videoOwnerChannelTitle]
+            : [],
+        duration_ms: parseIso8601DurationMs(video?.contentDetails?.duration),
         isrc: null,
-        artwork_url: item.snippet?.thumbnails?.medium?.url || null,
+        artwork_url:
+          video?.snippet?.thumbnails?.medium?.url
+          || video?.snippet?.thumbnails?.default?.url
+          || item.snippet?.thumbnails?.medium?.url
+          || null,
         canonical_url: `https://www.youtube.com/watch?v=${videoId}`,
         embed_url: `https://www.youtube.com/embed/${videoId}`,
-        playable: true,
+        playable: video?.status?.privacyStatus !== 'private',
       });
     })
     .filter(Boolean);

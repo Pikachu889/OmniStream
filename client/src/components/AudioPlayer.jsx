@@ -5,6 +5,8 @@ import {
   ExternalIcon,
   PanelRightIcon,
   QueueIcon,
+  PauseIcon,
+  PlayIcon,
   SkipBackIcon,
   SkipForwardIcon,
 } from './ui/Icons';
@@ -23,6 +25,8 @@ export default function AudioPlayer({
   stageExpanded,
   onToggleRightPanel,
   onToggleExpand,
+  isPlaying,
+  onTogglePlay,
   canGoPrev,
   canGoNext,
   queueCount,
@@ -111,6 +115,17 @@ export default function AudioPlayer({
             title="Previous in queue"
           >
             <SkipBackIcon />
+          </button>
+
+          <button
+            type="button"
+            onClick={onTogglePlay}
+            disabled={!track}
+            className="icon-btn icon-btn-sm"
+            aria-label={isPlaying ? 'Pause playback' : 'Start playback'}
+            title={isPlaying ? 'Pause' : 'Play'}
+          >
+            {isPlaying ? <PauseIcon /> : <PlayIcon />}
           </button>
 
           <label htmlFor="preferred-platform" className="visually-hidden">

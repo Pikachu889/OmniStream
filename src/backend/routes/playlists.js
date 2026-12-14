@@ -37,6 +37,9 @@ router.get('/', optionalAuth, async (req, res, next) => {
     const userId = req.user?.user_id || 0;
     const rows = await db.query(
       `SELECT DISTINCT p.playlist_id, p.owner_id, u.username AS owner_username,
+              CASE WHEN p.owner_id = ? THEN 'Owner'
+                   WHEN pc.permission_level = 'Editor' THEN 'Editor'
+                   ELSE 'Viewer' END AS user_permission,
               p.title, p.description, p.playlist_type, p.is_public,
               p.track_count, p.total_duration_seconds, p.last_exported_at
        FROM Playlists p
@@ -44,7 +47,7 @@ router.get('/', optionalAuth, async (req, res, next) => {
        LEFT JOIN Playlist_Collaborators pc ON pc.playlist_id = p.playlist_id AND pc.user_id = ?
        WHERE p.is_public = TRUE OR p.owner_id = ? OR pc.user_id IS NOT NULL
        ORDER BY p.playlist_id ASC`,
-      [userId, userId]
+      [userId, userId, userId]
     );
     return res.json({ playlists: rows });
   } catch (err) {
@@ -100,6 +103,95 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
     return res.json({ ...playlists[0], tracks });
   } catch (err) {
     next(err);
+  }
+});
+
+router.post('/:id/tracks', requireAuth, async (req, res, next) => {
+  let connection;
+  try {
+    const playlistId = Number(req.params.id);
+    const masterTrackId = Number(req.body?.master_track_id);
+    if (!Number.isInteger(playlistId) || playlistId <= 0 || !Number.isInteger(masterTrackId) || masterTrackId <= 0) {
+      return res.status(400).json({ error: 'Valid playlist and master track IDs are required' });
+    }
+
+    connection = await db.getPool().getConnection();
+    await connection.beginTransaction();
+
+    const [playlists] = await connection.execute(
+      `SELECT playlist_id, owner_id FROM Playlists WHERE playlist_id = ? LIMIT 1`,
+      [playlistId]
+    );
+    const playlist = playlists[0];
+    if (!playlist) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Playlist not found' });
+    }
+
+    let canEdit = playlist.owner_id === req.user.user_id;
+    if (!canEdit) {
+      const [collaborators] = await connection.execute(
+        `SELECT 1 FROM Playlist_Collaborators
+         WHERE playlist_id = ? AND user_id = ? AND permission_level = 'Editor' LIMIT 1`,
+        [playlistId, req.user.user_id]
+      );
+      canEdit = collaborators.length > 0;
+    }
+    if (!canEdit) {
+      await connection.rollback();
+      await recordAuditLog({
+        userId: req.user.user_id,
+        action: 'add_track_to_playlist',
+        resourceType: 'Playlists',
+        resourceId: playlistId,
+        outcome: 'Denied',
+      });
+      return res.status(403).json({ error: 'You do not have permission to edit this playlist' });
+    }
+
+    const [tracks] = await connection.execute(
+      `SELECT master_track_id FROM Master_Tracks WHERE master_track_id = ? AND status = 'Active' LIMIT 1`,
+      [masterTrackId]
+    );
+    if (!tracks.length) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Track not found' });
+    }
+
+    const [existing] = await connection.execute(
+      `SELECT 1 FROM Playlist_Tracks WHERE playlist_id = ? AND master_track_id = ? LIMIT 1`,
+      [playlistId, masterTrackId]
+    );
+    if (existing.length) {
+      await connection.commit();
+      return res.json({ playlist_id: playlistId, master_track_id: masterTrackId, already_added: true });
+    }
+
+    const [orderRows] = await connection.execute(
+      `SELECT COALESCE(MAX(order_index), 0) AS max_order FROM Playlist_Tracks WHERE playlist_id = ?`,
+      [playlistId]
+    );
+    const orderIndex = Number(orderRows[0]?.max_order || 0) + 1;
+    await connection.execute(
+      `INSERT INTO Playlist_Tracks (playlist_id, master_track_id, added_by_user_id, order_index)
+       VALUES (?, ?, ?, ?)`,
+      [playlistId, masterTrackId, req.user.user_id, orderIndex]
+    );
+    await connection.commit();
+
+    await recordAuditLog({
+      userId: req.user.user_id,
+      action: 'add_track_to_playlist',
+      resourceType: 'Playlists',
+      resourceId: playlistId,
+      outcome: 'Success',
+    });
+    return res.status(201).json({ playlist_id: playlistId, master_track_id: masterTrackId, already_added: false });
+  } catch (err) {
+    if (connection) await connection.rollback().catch(() => {});
+    next(err);
+  } finally {
+    if (connection) connection.release();
   }
 });
 

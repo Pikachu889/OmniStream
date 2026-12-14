@@ -1,10 +1,17 @@
 import { providerLabel } from './ui/ProviderMark';
 import { AlertIcon, MusicIcon } from './ui/Icons';
 
-function LocalAudio({ src }) {
+function LocalAudio({ src, onEnded, onPlaybackStateChange }) {
   return (
     <div className="audio-frame">
-      <audio controls preload="metadata" src={src}>
+      <audio
+        controls
+        preload="metadata"
+        src={src}
+        onEnded={onEnded}
+        onPlay={() => onPlaybackStateChange?.(true)}
+        onPause={() => onPlaybackStateChange?.(false)}
+      >
         Your browser can&apos;t play this audio file.
       </audio>
     </div>
@@ -22,7 +29,7 @@ function ProviderEmbed({ track, stream }) {
         <div className="embed-frame video-frame">
           <iframe
             title={`YouTube player for ${title}`}
-            src={stream.embed_url}
+            src={`${stream.embed_url}${stream.embed_url.includes('?') ? '&' : '?'}enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}`}
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
             allowFullScreen
           />
@@ -91,6 +98,8 @@ export default function PersistentPlayerHost({
   localNotice,
   preferredPlatform,
   onUseAutoSource,
+  onTrackEnded,
+  onPlaybackStateChange,
 }) {
   if (!track) {
     return (
@@ -151,7 +160,11 @@ export default function PersistentPlayerHost({
     <div className="persistent-host" key={mediaKey}>
       {isLocal ? (
         localAudioSrc ? (
-          <LocalAudio src={localAudioSrc} />
+          <LocalAudio
+            src={localAudioSrc}
+            onEnded={onTrackEnded}
+            onPlaybackStateChange={onPlaybackStateChange}
+          />
         ) : (
           <div className="alert alert-warn" role="status">
             {localNotice || 'Preparing this upload…'}

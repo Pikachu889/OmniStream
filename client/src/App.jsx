@@ -4,8 +4,10 @@ import {
   fetchPlaylists,
   fetchSmartShuffle,
   fetchTracks,
+  addTrackToPlaylist,
   fetchTrackStream,
   fetchUsers,
+  saveCatalogTrack,
 } from './api';
 import ShellHeader from './components/ShellHeader';
 import LibrarySidebar from './components/LibrarySidebar';
@@ -14,6 +16,7 @@ import TrackList from './components/TrackList';
 import PlaylistView from './components/PlaylistView';
 import ArtistView from './components/ArtistView';
 import SearchResultsView from './components/SearchResultsView';
+import AddToPlaylistDialog from './components/AddToPlaylistDialog';
 import NowPlayingPanel from './components/NowPlayingPanel';
 import AudioPlayer from './components/AudioPlayer';
 import ImportExportModal from './components/ImportExportModal';
@@ -130,11 +133,13 @@ export default function App() {
 
   // Playback & client-side queue state
   const [activeTrack, setActiveTrack] = useState(null);
+  const [isPlaying, setIsPlaying] = useState(false);
   const [stream, setStream] = useState(null);
   const [streamLoading, setStreamLoading] = useState(false);
   const [streamError, setStreamError] = useState('');
   const [preferredPlatform, setPreferredPlatform] = useState('');
   const [queueState, setQueueState] = useState({ queue: [], queueIndex: -1 });
+  const [playHistory, setPlayHistory] = useState([]);
 
   // Modals
   const [syncOpen, setSyncOpen] = useState(false);
@@ -144,6 +149,7 @@ export default function App() {
   const [blendTargetUserId, setBlendTargetUserId] = useState('');
   const [uploadOpen, setUploadOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
+  const [playlistTrack, setPlaylistTrack] = useState(null);
 
   const { localAudioSrc, localNotice } = useLocalUploadSrc(activeTrack, stream, authToken);
 
@@ -257,20 +263,30 @@ export default function App() {
         if (tabletDrawerOpen) setTabletDrawerOpen(false);
         return;
       }
-      if (
-        event.key === '/' &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        !event.altKey &&
-        !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')
-      ) {
+
+      if (event.repeat) return;
+      const target = event.target;
+      const isEditing = target?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target?.tagName || '');
+      const isMenuInteraction = target?.closest?.('[role="menu"], [role="menuitem"]');
+      if (isEditing || isMenuInteraction || event.metaKey || event.ctrlKey || event.altKey) return;
+
+      if (event.key === '/' && !event.shiftKey) {
         event.preventDefault();
         document.getElementById('omni-search')?.focus();
+      } else if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        handleStepQueue(-1);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        handleStepQueue(1);
+      } else if ((event.key === ' ' || event.key === 'Spacebar') && !/^(BUTTON|A)$/.test(target?.tagName || '')) {
+        event.preventDefault();
+        togglePlayback();
       }
     }
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [stageExpanded, tabletDrawerOpen]);
+  }, [stageExpanded, tabletDrawerOpen, activeTrack, isPlaying, queueState, playHistory, stream]);
 
   useEffect(() => {
     if (!activeTrack) setStageExpanded(false);
@@ -299,6 +315,7 @@ export default function App() {
 
   function handleSignOut() {
     setAuth(null);
+    setPlaylistTrack(null);
     try {
       localStorage.removeItem(AUTH_STORAGE_KEY);
     } catch {
@@ -310,6 +327,7 @@ export default function App() {
     async (track, platformOverride) => {
       if (!track) return;
       setRightPanelMode((prev) => (prev === 'closed' ? 'now-playing' : prev));
+      setIsPlaying(false);
 
       if (track._kind === 'live') {
         setActiveTrack(track);
@@ -355,12 +373,14 @@ export default function App() {
 
   function handlePlayTrackDirect(track) {
     if (!track) return;
+    setPlayHistory([]);
     setQueueState((prev) => playTrackImmediate(prev, track));
     resolveAndPlay(track);
   }
 
   function handlePlayAll(trackList) {
     const next = replaceQueueWithTracks(trackList, 0);
+    setPlayHistory([]);
     setQueueState({ queue: next.queue, queueIndex: next.queueIndex });
     if (next.activeTrack) {
       resolveAndPlay(next.activeTrack);
@@ -384,15 +404,58 @@ export default function App() {
   function handlePlayQueueIndex(idx) {
     const entry = queueState.queue[idx];
     if (!entry) return;
-    setQueueState((prev) => ({ ...prev, queueIndex: idx }));
+    if (activeTrack && entry.track !== activeTrack) {
+      setPlayHistory((prev) => [...prev, activeTrack].slice(-50));
+    }
+    setQueueState((prev) => {
+      if (prev.queueIndex >= 0 && idx > prev.queueIndex) {
+        const queue = prev.queue.filter((_, queueIdx) => queueIdx !== prev.queueIndex);
+        return { queue, queueIndex: idx - 1 };
+      }
+      return { ...prev, queueIndex: idx };
+    });
     resolveAndPlay(entry.track);
   }
 
   function handleStepQueue(delta) {
+    if (delta < 0 && playHistory.length === 0 && queueState.queueIndex <= 0) return;
+    if (delta < 0 && playHistory.length > 0) {
+      const previousTrack = playHistory[playHistory.length - 1];
+      const restored = replaceQueueWithTracks(
+        [previousTrack, ...queueState.queue.map((entry) => entry.track)],
+        0
+      );
+      setPlayHistory((prev) => prev.slice(0, -1));
+      setQueueState({ queue: restored.queue, queueIndex: 0 });
+      resolveAndPlay(previousTrack);
+      return;
+    }
+
     const target = stepQueue(queueState, delta);
     if (!target) return;
-    setQueueState((prev) => ({ ...prev, queueIndex: target.queueIndex }));
+    if (delta > 0 && activeTrack) {
+      setPlayHistory((prev) => [...prev, activeTrack].slice(-50));
+    }
+    setQueueState({ queue: target.queue, queueIndex: target.queueIndex });
     resolveAndPlay(target.track);
+  }
+
+  function togglePlayback() {
+    if (!activeTrack) return;
+    const nextPlaying = !isPlaying;
+    const audio = document.querySelector('#now-playing-panel .persistent-host audio');
+    const iframe = document.querySelector('#now-playing-panel .persistent-host iframe');
+
+    if (audio) {
+      if (nextPlaying) audio.play().catch(() => {});
+      else audio.pause();
+    } else if (stream?.platform === 'YouTube' && iframe?.contentWindow) {
+      iframe.contentWindow.postMessage(
+        JSON.stringify({ event: 'command', func: nextPlaying ? 'playVideo' : 'pauseVideo', args: [] }),
+        '*'
+      );
+    }
+    setIsPlaying(nextPlaying);
   }
 
   function handleRemoveQueueEntry(uid) {
@@ -463,7 +526,29 @@ export default function App() {
     setAuthOpen(true);
   }
 
-  const canGoPrev = queueState.queue.length > 0 && queueState.queueIndex > 0;
+  function requestAddToPlaylist(track) {
+    if (!authToken) {
+      setAuthOpen(true);
+      return;
+    }
+    setPlaylistTrack(track);
+  }
+
+  async function handleAddTrackToPlaylist(track, playlistId) {
+    let masterTrackId = track?.master_track_id;
+    if (track?._kind === 'live' || !masterTrackId) {
+      const saved = await saveCatalogTrack(track, authToken);
+      masterTrackId = saved.master_track_id;
+    }
+    await addTrackToPlaylist(playlistId, masterTrackId, authToken);
+    await loadPlaylists();
+    if (activeView === 'playlist' && selectedPlaylistId === Number(playlistId)) {
+      await fetchDetailForId(selectedPlaylistId);
+    }
+    await loadLibrary();
+  }
+
+  const canGoPrev = playHistory.length > 0 || (queueState.queue.length > 0 && queueState.queueIndex > 0);
   const canGoNext =
     queueState.queue.length > 0 &&
     (queueState.queueIndex < 0 || queueState.queueIndex < queueState.queue.length - 1);
@@ -616,6 +701,7 @@ export default function App() {
               onPlayTrack={(t) => handlePlayTrackDirect(t)}
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
+              onRequestAddToPlaylist={requestAddToPlaylist}
               onFocusSearch={focusSearch}
             />
           )}
@@ -641,6 +727,8 @@ export default function App() {
           onPlayQueueIndex={handlePlayQueueIndex}
           onRemoveQueueEntry={handleRemoveQueueEntry}
           onClearQueue={handleClearQueue}
+          onTrackEnded={() => handleStepQueue(1)}
+          onPlaybackStateChange={setIsPlaying}
         />
       </div>
 
@@ -657,6 +745,8 @@ export default function App() {
         stageExpanded={stageExpanded}
         onToggleRightPanel={handleToggleRightPanel}
         onToggleExpand={() => setStageExpanded((v) => !v)}
+        isPlaying={isPlaying}
+        onTogglePlay={togglePlayback}
         canGoPrev={canGoPrev}
         canGoNext={canGoNext}
         queueCount={queueState.queue.length}
@@ -740,6 +830,14 @@ export default function App() {
         authToken={authToken}
         onUploaded={() => loadLibrary()}
         onRequestSignIn={() => requestSignIn(() => setUploadOpen(false))}
+      />
+
+      <AddToPlaylistDialog
+        open={Boolean(playlistTrack)}
+        track={playlistTrack}
+        playlists={playlists.filter((playlist) => ['Owner', 'Editor'].includes(playlist.user_permission))}
+        onClose={() => setPlaylistTrack(null)}
+        onAddTrack={handleAddTrackToPlaylist}
       />
 
       <AuthModal

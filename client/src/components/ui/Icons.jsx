@@ -171,6 +171,14 @@ export function PlayIcon(props) {
   );
 }
 
+export function PauseIcon(props) {
+  return (
+    <svg {...svgProps} {...props} width={14} height={14} fill="currentColor" stroke="none">
+      <path d="M6 5h4v14H6zM14 5h4v14h-4z" />
+    </svg>
+  );
+}
+
 export function CloseIcon(props) {
   return (
     <svg {...svgProps} {...props}>

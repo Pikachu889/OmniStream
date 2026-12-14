@@ -20,6 +20,7 @@ export default function SearchResultsView({
   onPlayTrack,
   onPlayNext,
   onAddToQueue,
+  onRequestAddToPlaylist,
   onFocusSearch,
 }) {
   const [providerTab, setProviderTab] = useState('all');
@@ -214,6 +215,12 @@ export default function SearchResultsView({
                             label: 'Add to queue',
                             icon: <ListPlusIcon width={14} height={14} />,
                             onSelect: () => onAddToQueue(item),
+                          },
+                          {
+                            id: 'add-playlist',
+                            label: 'Add to playlist',
+                            icon: <ListPlusIcon width={14} height={14} />,
+                            onSelect: () => onRequestAddToPlaylist?.(item),
                           },
                         ]}
                       />

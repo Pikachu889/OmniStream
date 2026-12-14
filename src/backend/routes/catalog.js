@@ -12,6 +12,34 @@ const router = express.Router();
 const catalogSearchCache = new LRUCache(100);
 const CACHE_TTL_MS = 60 * 1000;
 
+async function ensureCatalogTrackArtists(connection, masterTrackId, artists = []) {
+  const names = [...new Map(
+    (Array.isArray(artists) ? artists : [artists])
+      .map((name) => String(name || '').trim().slice(0, 150))
+      .filter(Boolean)
+      .map((name) => [name.toLocaleLowerCase(), name])
+  ).values()];
+
+  for (let index = 0; index < names.length; index += 1) {
+    const [existing] = await connection.execute(
+      `SELECT artist_id FROM Artists WHERE LOWER(name) = LOWER(?) LIMIT 1`,
+      [names[index]]
+    );
+    let artistId = existing[0]?.artist_id;
+    if (!artistId) {
+      const [created] = await connection.execute(
+        `INSERT INTO Artists (name, is_verified) VALUES (?, FALSE)`,
+        [names[index]]
+      );
+      artistId = created.insertId;
+    }
+    await connection.execute(
+      `INSERT IGNORE INTO Track_Artists (master_track_id, artist_id, role) VALUES (?, ?, ?)`,
+      [masterTrackId, artistId, index === 0 ? 'Primary' : 'Featured']
+    );
+  }
+}
+
 async function runLocalSearch(rawQuery, limit) {
   const trie = await getSearchTrie();
   const seenIds = new Set();
@@ -166,6 +194,7 @@ router.post('/save', requireAuth, async (req, res, next) => {
     );
 
     let masterTrackId = bySource[0]?.master_track_id || null;
+    const existingSource = Boolean(bySource.length);
     if (!masterTrackId && item.isrc) {
       const [byIsrc] = await connection.execute(
         `SELECT master_track_id FROM Master_Tracks WHERE isrc_code = ? AND is_demo = FALSE LIMIT 1`,
@@ -189,15 +218,29 @@ router.post('/save', requireAuth, async (req, res, next) => {
       if (match.outcome === 'auto_match') {
         masterTrackId = match.master_track_id;
       } else {
+        const [genres] = await connection.execute(
+          `SELECT genre_id FROM Genres WHERE genre_name = 'Electronic' LIMIT 1`
+        );
+        let genreId = genres[0]?.genre_id;
+        if (!genreId) {
+          const [genreResult] = await connection.execute(
+            `INSERT INTO Genres (genre_name) VALUES ('Electronic')`
+          );
+          genreId = genreResult.insertId;
+        }
         const durationSec = Math.max(Math.round((Number(item.duration_ms) || 0) / 1000), 1);
         const [trackRes] = await connection.execute(
           `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo)
-           VALUES (1, ?, ?, ?, 'Active', FALSE)`,
-          [title.slice(0, 255), durationSec, item.isrc || null]
+           VALUES (?, ?, ?, ?, 'Active', FALSE)`,
+          [genreId, title.slice(0, 255), durationSec, item.isrc || null]
         );
         masterTrackId = trackRes.insertId;
       }
+    }
 
+    await ensureCatalogTrackArtists(connection, masterTrackId, item.artists);
+
+    if (!existingSource) {
       const [srcRes] = await connection.execute(
         `INSERT INTO Platform_Sources
            (master_track_id, platform, external_track_id, stream_uri, is_available)

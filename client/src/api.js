@@ -67,6 +67,22 @@ export function fetchPlaylistDetail(playlistId, token) {
   });
 }
 
+export function addTrackToPlaylist(playlistId, trackId, token) {
+  return request(`/api/playlists/${playlistId}/tracks`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ master_track_id: trackId }),
+  });
+}
+
+export function saveCatalogTrack(item, token) {
+  return request('/api/catalog/save', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(item),
+  });
+}
+
 export function fetchSmartShuffle(playlistId, userId, token) {
   const qs = userId ? `?userId=${userId}` : '';
   return request(`/api/playlists/${playlistId}/shuffle${qs}`, {

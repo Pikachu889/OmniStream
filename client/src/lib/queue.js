@@ -53,18 +53,8 @@ export function enqueueNext(state, track) {
 
 export function playTrackImmediate(state, track) {
   if (!track) return state;
-  if (!state.queue.length || state.queueIndex < 0) {
-    const replaced = replaceQueueWithTracks([track], 0);
-    return { queue: replaced.queue, queueIndex: replaced.queueIndex };
-  }
-  const entry = createQueueEntry(track);
-  const insertAt = Math.min(state.queueIndex + 1, state.queue.length);
-  const nextQueue = [
-    ...state.queue.slice(0, insertAt),
-    entry,
-    ...state.queue.slice(insertAt),
-  ];
-  return { queue: nextQueue, queueIndex: insertAt };
+  const replaced = replaceQueueWithTracks([track], 0);
+  return { queue: replaced.queue, queueIndex: replaced.queueIndex };
 }
 
 export function enqueueLast(state, track) {
@@ -110,6 +100,7 @@ export function stepQueue(state, delta) {
   if (state.queueIndex < 0) {
     const targetIdx = delta >= 0 ? 0 : state.queue.length - 1;
     return {
+      queue: state.queue,
       queueIndex: targetIdx,
       track: state.queue[targetIdx].track,
     };
@@ -118,7 +109,19 @@ export function stepQueue(state, delta) {
   if (targetIdx < 0 || targetIdx >= state.queue.length) {
     return null;
   }
+
+  if (delta > 0) {
+    const queue = state.queue.filter((_, idx) => idx !== state.queueIndex);
+    const nextIndex = targetIdx - 1;
+    return {
+      queue,
+      queueIndex: nextIndex,
+      track: queue[nextIndex].track,
+    };
+  }
+
   return {
+    queue: state.queue,
     queueIndex: targetIdx,
     track: state.queue[targetIdx].track,
   };

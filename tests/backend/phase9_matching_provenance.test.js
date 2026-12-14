@@ -38,6 +38,9 @@ test('Phase 9: trackMatcher normalizes titles, detects auto_match vs ambiguous, 
 test('Phase 9: POST /api/catalog/save records Source_Provenance and deduplicates', async () => {
   const provenanceRows = [];
   const savedTracks = [];
+  const artistLinks = [];
+  let insertedTrackParams = null;
+  let nextArtistId = 500;
   let nextTrackId = 300;
   let nextSourceId = 400;
 
@@ -50,11 +53,25 @@ test('Phase 9: POST /api/catalog/save records Source_Provenance and deduplicates
       if (q.includes('SELECT master_track_id FROM Master_Tracks WHERE isrc_code')) {
         return [[], []];
       }
+      if (q.includes("SELECT genre_id FROM Genres WHERE genre_name = 'Electronic'")) {
+        return [[{ genre_id: 4 }], []];
+      }
+      if (q.includes('SELECT artist_id FROM Artists')) {
+        return [[], []];
+      }
       if (q.includes('WHERE mt.status = \'Active\' AND mt.is_demo = FALSE')) {
         return [[], []];
       }
       if (q.startsWith('INSERT INTO Master_Tracks')) {
+        insertedTrackParams = params;
         return [{ insertId: nextTrackId++ }, []];
+      }
+      if (q.startsWith('INSERT INTO Artists')) {
+        return [{ insertId: nextArtistId++ }, []];
+      }
+      if (q.startsWith('INSERT IGNORE INTO Track_Artists')) {
+        artistLinks.push(params);
+        return [{ affectedRows: 1 }, []];
       }
       if (q.startsWith('INSERT INTO Platform_Sources')) {
         return [{ insertId: nextSourceId++ }, []];
@@ -104,6 +121,8 @@ test('Phase 9: POST /api/catalog/save records Source_Provenance and deduplicates
     assert.equal(provenanceRows.length, 1);
     assert.equal(provenanceRows[0][2], 'Spotify');
     assert.equal(savedTracks.length, 1);
+    assert.equal(insertedTrackParams[0], 4);
+    assert.deepEqual(artistLinks, [[300, 500, 'Primary']]);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
