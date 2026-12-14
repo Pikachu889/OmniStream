@@ -144,6 +144,7 @@ function YouTubePlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChang
               if (isPlayingRef.current) event.target.playVideo();
             },
             onStateChange: (event) => {
+              if (cancelled) return;
               const states = window.YT?.PlayerState || {};
               if (event.data === states.PLAYING) {
                 endedRef.current = false;
@@ -152,7 +153,6 @@ function YouTubePlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChang
                 handlersRef.current.onPlaybackStateChange?.(false);
               } else if (event.data === states.ENDED && !endedRef.current) {
                 endedRef.current = true;
-                handlersRef.current.onPlaybackStateChange?.(false);
                 handlersRef.current.onEnded?.();
               }
             },
@@ -234,35 +234,47 @@ function SpotifyPlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChang
             }
             controllerRef.current = controller;
             controller.addListener('playback_started', () => {
+              if (cancelled) return;
               hasStartedRef.current = true;
               endedRef.current = false;
               handlersRef.current.onPlaybackStateChange?.(true);
             });
             controller.addListener('playback_update', (event) => {
+              if (cancelled) return;
               const data = event.data || {};
               const position = Number(data.position) || 0;
               const duration = Number(data.duration) || 0;
-              const reachedEnd = duration > 0 && (
-                position >= duration - 1200 ||
-                (lastPositionRef.current >= duration - 1500 && position < 1000)
-              );
+              const paused = typeof data.isPaused === 'boolean'
+                ? data.isPaused
+                : typeof data.paused === 'boolean'
+                  ? data.paused
+                  : typeof data.playing === 'boolean'
+                    ? !data.playing
+                    : null;
+              const atEnd = duration > 0 && position >= duration - 900;
+              const wrappedToStart = duration > 0
+                && lastPositionRef.current >= duration - 1200
+                && position < 1000;
 
-              if (!data.isPaused) {
+              if (paused === false) {
                 hasStartedRef.current = true;
                 handlersRef.current.onPlaybackStateChange?.(true);
-              } else if (hasStartedRef.current) {
+              } else if (paused === true && hasStartedRef.current) {
                 handlersRef.current.onPlaybackStateChange?.(false);
               }
-              if (data.isPaused && reachedEnd && !endedRef.current) {
+              const reachedEnd = (paused === true && atEnd) || wrappedToStart;
+              if (hasStartedRef.current && reachedEnd && !endedRef.current) {
                 endedRef.current = true;
+                // The next-track transition sets playback state to true. Avoid a
+                // trailing false update from the ending player overriding it.
                 handlersRef.current.onEnded?.();
-              } else if (!data.isPaused) {
+              } else if (!paused) {
                 endedRef.current = false;
               }
               lastPositionRef.current = position;
             });
             controller.addListener('ready', () => {
-              if (isPlayingRef.current) controller.resume();
+              if (!cancelled && isPlayingRef.current) controller.resume();
             });
           }
         );
@@ -321,12 +333,16 @@ function SoundCloudPlayer({ track, stream, isPlaying, onEnded, onPlaybackStateCh
         const widget = SC.Widget(iframeRef.current);
         widgetRef.current = widget;
         widget.bind(SC.Widget.Events.READY, () => {
-          if (isPlayingRef.current) widget.play();
+          if (!cancelled && isPlayingRef.current) widget.play();
         });
-        widget.bind(SC.Widget.Events.PLAY, () => handlersRef.current.onPlaybackStateChange?.(true));
-        widget.bind(SC.Widget.Events.PAUSE, () => handlersRef.current.onPlaybackStateChange?.(false));
+        widget.bind(SC.Widget.Events.PLAY, () => {
+          if (!cancelled) handlersRef.current.onPlaybackStateChange?.(true);
+        });
+        widget.bind(SC.Widget.Events.PAUSE, () => {
+          if (!cancelled) handlersRef.current.onPlaybackStateChange?.(false);
+        });
         widget.bind(SC.Widget.Events.FINISH, () => {
-          handlersRef.current.onPlaybackStateChange?.(false);
+          if (cancelled) return;
           handlersRef.current.onEnded?.();
         });
       })
