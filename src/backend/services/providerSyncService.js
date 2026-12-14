@@ -68,15 +68,16 @@ async function matchTracksAgainstCatalog(platform, items) {
     let matchedTrackId = null;
 
     const bySource = await db.query(
-      `SELECT master_track_id FROM Platform_Sources
-       WHERE platform = ? AND external_track_id = ? LIMIT 1`,
+      `SELECT ps.master_track_id FROM Platform_Sources ps
+       INNER JOIN Master_Tracks mt ON mt.master_track_id = ps.master_track_id
+       WHERE ps.platform = ? AND ps.external_track_id = ? AND mt.is_demo = FALSE LIMIT 1`,
       [platform, item.external_id]
     );
     if (bySource.length) {
       matchedTrackId = bySource[0].master_track_id;
     } else if (item.isrc) {
       const byIsrc = await db.query(
-        `SELECT master_track_id FROM Master_Tracks WHERE isrc_code = ? LIMIT 1`,
+        `SELECT master_track_id FROM Master_Tracks WHERE isrc_code = ? AND is_demo = FALSE LIMIT 1`,
         [item.isrc]
       );
       if (byIsrc.length) {
@@ -145,7 +146,8 @@ async function importProviderPlaylistPage(
   playlistId,
   targetTitle,
   cursor,
-  idempotencyKey = null
+  idempotencyKey = null,
+  maxItems = 25
 ) {
   if (idempotencyKey) {
     const existingJobs = await db.query(
@@ -173,7 +175,7 @@ async function importProviderPlaylistPage(
   let page;
   try {
     page = await withRetryBackoff(() =>
-      adapter.fetchPlaylistTracksPage(accessToken, playlistId, cursor)
+      adapter.fetchPlaylistTracksPage(accessToken, playlistId, cursor, Math.min(Math.max(Number(maxItems) || 25, 1), 50))
     );
   } catch (err) {
     if (err.code === 'RATE_LIMITED') {
@@ -212,7 +214,18 @@ async function importProviderPlaylistPage(
     connection = await db.getPool().getConnection();
     await connection.beginTransaction();
 
-    const playlistTitle = (targetTitle || `${platform} Imported Playlist`).slice(0, 150);
+    const sourceType = playlistId === '__spotify_saved_tracks__'
+      ? 'saved_tracks'
+      : playlistId === '__spotify_recently_played__'
+        ? 'recently_played'
+        : 'playlist';
+    const sourceTitle = sourceType === 'saved_tracks'
+      ? 'Spotify Liked Songs'
+      : sourceType === 'recently_played'
+        ? 'Spotify Recently Played'
+        : (targetTitle || `${platform} Imported Playlist`).slice(0, 150);
+    const externalPlaylistId = sourceType === 'playlist' ? playlistId : null;
+    const playlistTitle = sourceTitle.slice(0, 150);
     const [existingPl] = await connection.execute(
       `SELECT playlist_id FROM Playlists
        WHERE owner_id = ? AND title = ? AND playlist_type = 'Imported'
@@ -254,8 +267,9 @@ async function importProviderPlaylistPage(
 
     for (const item of page.items) {
       const [bySource] = await connection.execute(
-        `SELECT master_track_id FROM Platform_Sources
-         WHERE platform = ? AND external_track_id = ? LIMIT 1`,
+        `SELECT ps.master_track_id FROM Platform_Sources ps
+         INNER JOIN Master_Tracks mt ON mt.master_track_id = ps.master_track_id
+         WHERE ps.platform = ? AND ps.external_track_id = ? AND mt.is_demo = FALSE LIMIT 1`,
         [platform, item.external_id]
       );
 
@@ -265,7 +279,7 @@ async function importProviderPlaylistPage(
 
       if (!masterTrackId && item.isrc) {
         const [byIsrc] = await connection.execute(
-          `SELECT master_track_id FROM Master_Tracks WHERE isrc_code = ? LIMIT 1`,
+          `SELECT master_track_id FROM Master_Tracks WHERE isrc_code = ? AND is_demo = FALSE LIMIT 1`,
           [item.isrc]
         );
         if (byIsrc.length) {
@@ -376,6 +390,22 @@ async function importProviderPlaylistPage(
       await connection.execute(
         `INSERT IGNORE INTO User_Saved_Tracks (user_id, master_track_id) VALUES (?, ?)`,
         [userId, masterTrackId]
+      );
+      await connection.execute(
+        `INSERT IGNORE INTO User_Import_Entries
+           (user_id, master_track_id, provider, source_type, external_playlist_id,
+            external_playlist_title, external_track_id, provider_url)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          userId,
+          masterTrackId,
+          platform,
+          sourceType,
+          externalPlaylistId,
+          sourceTitle,
+          item.external_id,
+          item.canonical_url,
+        ]
       );
 
       orderIdx += 1;

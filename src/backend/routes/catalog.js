@@ -3,7 +3,7 @@ const db = require('../config/db');
 const { LRUCache } = require('../../dsa');
 const { getSearchTrie } = require('../services/dsaRegistry');
 const { ADAPTERS } = require('../providers');
-const { requireAuth } = require('../middleware/auth');
+const { optionalAuth, requireAuth } = require('../middleware/auth');
 const { findBestCandidateMatch } = require('../services/trackMatcher');
 
 const router = express.Router();
@@ -40,49 +40,28 @@ async function ensureCatalogTrackArtists(connection, masterTrackId, artists = []
   }
 }
 
-async function runLocalSearch(rawQuery, limit) {
-  const trie = await getSearchTrie();
-  const seenIds = new Set();
-  const localMatches = [];
-
-  for (const hit of trie.searchPrefix(rawQuery, limit * 2)) {
-    const id = hit.metadata?.master_track_id;
-    if (id != null && !seenIds.has(id)) {
-      seenIds.add(id);
-      localMatches.push({ ...hit.metadata, source_scope: 'local', distance: 0 });
-    }
-    if (localMatches.length >= limit) break;
-  }
-
-  if (localMatches.length < limit) {
-    const likePattern = `%${rawQuery}%`;
-    const dbRows = await db.query(
-      `SELECT mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name,
-              GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists
-       FROM Master_Tracks mt
-       INNER JOIN Genres g ON g.genre_id = mt.genre_id
-       LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
-       LEFT JOIN Artists a ON a.artist_id = ta.artist_id
-       WHERE mt.status = 'Active' AND (mt.title LIKE ? OR a.name LIKE ?)
-       GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name
-       ORDER BY mt.total_plays DESC, mt.master_track_id ASC
-       LIMIT ?`,
-      [likePattern, likePattern, limit]
-    );
-
-    for (const row of dbRows) {
-      if (!seenIds.has(row.master_track_id)) {
-        seenIds.add(row.master_track_id);
-        localMatches.push({ ...row, source_scope: 'local', distance: 0 });
-      }
-      if (localMatches.length >= limit) break;
-    }
-  }
-
-  return localMatches;
+async function runLocalSearch(rawQuery, limit, userId) {
+  if (!userId) return [];
+  const likePattern = `%${rawQuery}%`;
+  const rows = await db.query(
+    `SELECT mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name,
+            GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists
+     FROM User_Saved_Tracks ust
+     INNER JOIN Master_Tracks mt ON mt.master_track_id = ust.master_track_id
+     INNER JOIN Genres g ON g.genre_id = mt.genre_id
+     LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
+     LEFT JOIN Artists a ON a.artist_id = ta.artist_id
+     WHERE ust.user_id = ? AND mt.status = 'Active' AND mt.is_demo = FALSE
+       AND (mt.title LIKE ? OR a.name LIKE ?)
+     GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name
+     ORDER BY mt.total_plays DESC, ust.saved_at DESC
+     LIMIT ?`,
+    [userId, likePattern, likePattern, limit]
+  );
+  return rows.map((row) => ({ ...row, source_scope: 'local', distance: 0 }));
 }
 
-router.get('/search', async (req, res, next) => {
+router.get('/search', optionalAuth, async (req, res, next) => {
   try {
     const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (!rawQuery) {
@@ -103,13 +82,13 @@ router.get('/search', async (req, res, next) => {
       ? req.query.providers.split(',').map((s) => s.trim()).filter((p) => ADAPTERS[p])
       : Object.keys(ADAPTERS);
 
-    const cacheKey = `${rawQuery.toLowerCase()}|${requestedProviders.slice().sort().join(',')}|${limit}`;
+    const cacheKey = `${req.user?.user_id || 'anonymous'}|${rawQuery.toLowerCase()}|${requestedProviders.slice().sort().join(',')}|${limit}`;
     const cachedEntry = catalogSearchCache.get(cacheKey);
     if (cachedEntry && Date.now() < cachedEntry.expiresAt) {
       return res.json({ ...cachedEntry.payload, cached: true });
     }
 
-    const localPromise = runLocalSearch(rawQuery, limit).catch(() => []);
+    const localPromise = runLocalSearch(rawQuery, limit, req.user?.user_id).catch(() => []);
 
     const providerStatus = {};
     const providerTasks = [];
@@ -183,6 +162,21 @@ router.post('/save', requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: 'Valid provider, external_id, and title are required' });
     }
 
+    const adapter = ADAPTERS[provider];
+    if (typeof adapter.verifySource !== 'function') {
+      return res.status(400).json({ error: 'This provider result cannot be verified for saving' });
+    }
+    const verified = await adapter.verifySource(externalId, item.canonical_url || item.embed_url);
+    if (!verified?.canonical_url) {
+      return res.status(422).json({ error: 'The provider could not verify this track result' });
+    }
+
+    const verifiedItem = {
+      ...item,
+      canonical_url: verified.canonical_url,
+      embed_url: verified.embed_url || item.embed_url,
+      playable: verified.playable,
+    };
     const userId = req.user.user_id;
     connection = await db.getPool().getConnection();
     await connection.beginTransaction();
@@ -238,7 +232,7 @@ router.post('/save', requireAuth, async (req, res, next) => {
       }
     }
 
-    await ensureCatalogTrackArtists(connection, masterTrackId, item.artists);
+    await ensureCatalogTrackArtists(connection, masterTrackId, verifiedItem.artists);
 
     if (!existingSource) {
       const [srcRes] = await connection.execute(
@@ -249,8 +243,8 @@ router.post('/save', requireAuth, async (req, res, next) => {
           masterTrackId,
           provider,
           externalId,
-          item.canonical_url || item.embed_url || `${provider}:${externalId}`,
-          item.playable !== false,
+          verifiedItem.canonical_url,
+          verifiedItem.playable !== false,
         ]
       );
 
@@ -265,6 +259,12 @@ router.post('/save', requireAuth, async (req, res, next) => {
     await connection.execute(
       `INSERT IGNORE INTO User_Saved_Tracks (user_id, master_track_id) VALUES (?, ?)`,
       [userId, masterTrackId]
+    );
+    await connection.execute(
+      `INSERT IGNORE INTO User_Import_Entries
+         (user_id, master_track_id, provider, source_type, external_track_id, provider_url)
+       VALUES (?, ?, ?, 'live_search', ?, ?)`,
+      [userId, masterTrackId, provider, externalId, verifiedItem.canonical_url]
     );
 
     await connection.commit();

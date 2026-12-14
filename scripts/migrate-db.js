@@ -9,6 +9,7 @@ const MIGRATIONS = [
   'db/05_curated_cc_seed.sql',
   'db/06_local_uploads.sql',
   'db/07_jobs_idempotency_audit.sql',
+  'db/08_user_import_sources.sql',
 ];
 
 async function main() {

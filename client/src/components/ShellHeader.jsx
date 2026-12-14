@@ -17,6 +17,10 @@ export default function ShellHeader({
   onGoForward,
   onNavigate,
   onSelectSearchTrack,
+  onPlayNext,
+  onAddToQueue,
+  onRequestAddToPlaylist,
+  onSaveToLibrary,
   onSearchStateChange,
   onOpenFullSearch,
   auth,
@@ -81,6 +85,10 @@ export default function ShellHeader({
 
         <SearchBar
           onSelectTrack={onSelectSearchTrack}
+          onPlayNext={onPlayNext}
+          onAddToQueue={onAddToQueue}
+          onRequestAddToPlaylist={onRequestAddToPlaylist}
+          onSaveToLibrary={onSaveToLibrary}
           onSearchStateChange={onSearchStateChange}
           onOpenFullSearch={onOpenFullSearch}
           onBrowseLibrary={() => onNavigate('library')}

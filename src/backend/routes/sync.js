@@ -301,7 +301,7 @@ router.post('/:platform/preview', requireAuth, async (req, res, next) => {
 router.post('/:platform/import-page', requireAuth, async (req, res, next) => {
   try {
     const { platform } = req.params;
-    const { playlist_id, title, cursor, idempotency_key } = req.body || {};
+    const { playlist_id, title, cursor, idempotency_key, limit } = req.body || {};
     const idemKey = req.headers['idempotency-key'] || idempotency_key;
     if (!SYNC_PLATFORMS.has(platform)) {
       return res.status(400).json({ error: 'Unsupported platform' });
@@ -315,7 +315,8 @@ router.post('/:platform/import-page', requireAuth, async (req, res, next) => {
       String(playlist_id),
       title ? String(title) : undefined,
       cursor ? String(cursor) : undefined,
-      idemKey ? String(idemKey) : null
+      idemKey ? String(idemKey) : null,
+      Math.min(Math.max(Number(limit) || 25, 1), 50)
     );
     return res.status(result.rate_limited ? 429 : 200).json(result);
   } catch (err) {

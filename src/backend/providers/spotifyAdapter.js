@@ -33,7 +33,7 @@ function getAuthorizationUrl(state, options = {}) {
   const scope =
     options.action === 'export'
       ? 'playlist-read-private playlist-modify-private playlist-modify-public'
-      : 'user-library-read playlist-read-private';
+      : 'user-library-read user-read-recently-played playlist-read-private';
   const params = new URLSearchParams({
     client_id: clientId,
     response_type: 'code',
@@ -273,15 +273,68 @@ async function listUserPlaylists(accessToken, cursor = '0') {
     title: p.name,
     track_count: p.tracks?.total ?? p.tracks?.items?.total ?? p.total_tracks ?? p.items?.total ?? 0,
   }));
-  const nextOffset = offset + playlists.length;
+  if (offset === 0) {
+    playlists.unshift(
+      { id: '__spotify_recently_played__', title: 'Recently played', track_count: 50 },
+      { id: '__spotify_saved_tracks__', title: 'Saved tracks (Liked Songs)', track_count: null }
+    );
+  }
+  const nextOffset = offset + (data.items || []).length;
   const nextCursor = data.next ? String(nextOffset) : null;
   return { playlists, nextCursor };
 }
 
-async function fetchPlaylistTracksPage(accessToken, playlistId, cursor = '0') {
+function normalizeSpotifyTrack(item) {
+  return normalizeProviderTrack({
+    provider: PROVIDER,
+    external_id: item.id,
+    title: item.name,
+    artists: (item.artists || []).map((a) => a.name),
+    duration_ms: item.duration_ms,
+    isrc: item.external_ids?.isrc || null,
+    artwork_url: item.album?.images?.[0]?.url || null,
+    canonical_url: item.external_urls?.spotify || `https://open.spotify.com/track/${item.id}`,
+    embed_url: `https://open.spotify.com/embed/track/${item.id}`,
+    playable: item.is_playable !== false,
+  });
+}
+
+async function fetchSavedTracksPage(accessToken, cursor = '0', limit = 25) {
   const offset = Math.max(Number(cursor) || 0, 0);
+  const safeLimit = Math.min(Math.max(Number(limit) || 25, 1), 50);
   const data = await requestProviderJson(
-    `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/items?limit=25&offset=${offset}`,
+    `https://api.spotify.com/v1/me/tracks?limit=${safeLimit}&offset=${offset}`,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+    PROVIDER
+  );
+  const items = (data.items || []).map((entry) => entry.track).filter((track) => track?.id).map(normalizeSpotifyTrack);
+  return { items, nextCursor: data.next ? String(offset + (data.items || []).length) : null };
+}
+
+async function fetchRecentlyPlayedPage(accessToken, cursor = '', limit = 25) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 25, 1), 50);
+  const params = new URLSearchParams({ limit: String(safeLimit) });
+  if (cursor) params.set('before', cursor);
+  const data = await requestProviderJson(
+    `https://api.spotify.com/v1/me/player/recently-played?${params.toString()}`,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+    PROVIDER
+  );
+  const entries = data.items || [];
+  const items = entries.map((entry) => entry.track).filter((track) => track?.id).map(normalizeSpotifyTrack);
+  const nextCursor = entries.length >= safeLimit && entries[entries.length - 1]?.played_at
+    ? String(new Date(entries[entries.length - 1].played_at).getTime())
+    : null;
+  return { items, nextCursor };
+}
+
+async function fetchPlaylistTracksPage(accessToken, playlistId, cursor = '0', limit = 25) {
+  if (playlistId === '__spotify_saved_tracks__') return fetchSavedTracksPage(accessToken, cursor, limit);
+  if (playlistId === '__spotify_recently_played__') return fetchRecentlyPlayedPage(accessToken, cursor, limit);
+  const offset = Math.max(Number(cursor) || 0, 0);
+  const safeLimit = Math.min(Math.max(Number(limit) || 25, 1), 50);
+  const data = await requestProviderJson(
+    `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/items?limit=${safeLimit}&offset=${offset}`,
     { headers: { Authorization: `Bearer ${accessToken}` } },
     PROVIDER
   );

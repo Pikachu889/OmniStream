@@ -1,7 +1,7 @@
 # OmniStream Project Status
 
-**Last Updated:** 2026-12-09
-**Current Phase:** All Phases (1–12) Complete — Ready for Staging & Production Deployment
+**Last Updated:** 2026-12-14
+**Current Phase:** Phase 14: Account-private library and provider import onboarding — code complete; database/live-provider validation pending
 
 ---
 
@@ -125,6 +125,17 @@
 - `tests/backend/phase13_deployment.test.js` — 7 tests: MySQL TLS config, S3 URL styles + orphan cleanup, upload stream-ticket auth negatives, `VITE_API_BASE_URL` wiring, mocked SoundCloud scraping success/failure.
 - `docs/DEPLOYMENT.md`, `README.md`, `.env.example` — Managed MySQL/TLS steps, least-privilege DB grants and S3 bucket IAM, backup/restore procedures, provider limitations.
 - **Verification:** `npm test` — 31/31 passing; `cd client && npm run build` — clean production bundle.
+
+### Phase 14: Account-Private Library and First-Run Import (Code complete; live validation pending)
+- `src/backend/routes/tracks.js` — `GET /api/tracks` now requires authentication and returns only active, non-demo tracks joined through that account’s `User_Saved_Tracks` rows. The account’s imported-source context is returned with each track.
+- `src/backend/routes/catalog.js` — local catalog search is scoped to the signed-in user’s saved tracks; anonymous searches no longer receive another account’s library. Saving live search results verifies the provider source and records the verified URL and import origin.
+- `src/backend/providers/spotifyAdapter.js` — Spotify import authorization now requests `user-read-recently-played`; import sources include recently played, saved tracks, and actual playlists. `src/backend/providers/youtubeAdapter.js` continues to use accessible playlists only (YouTube Data API watch history is not available).
+- `src/backend/services/providerSyncService.js` and `src/backend/routes/sync.js` — provider imports save account ownership and provider/playlist/track URL context alongside the existing playlist and source provenance. Import page requests accept a capped page size.
+- `client/src/components/AuthModal.jsx`, `ImportExportModal.jsx`, `App.jsx` — new registrations open a welcome/import step, with a skip option and a route back through Import. Provider sources can be previewed; the welcome import flow caps processing at 50 tracks. Removed fixed demo/live sample titles from the home view; library summaries now derive from the signed-in account’s library.
+- `client/src/components/SearchBar.jsx`, `SearchResultsView.jsx`, `TrackList.jsx` — track actions include Save to library for live provider results and a separate Add to playlist action. Imported library tracks reuse their existing `master_track_id`; saves refresh the library.
+- `db/08_user_import_sources.sql` — adds `User_Import_Entries` to retain provider, source type, playlist ID/title, provider track ID/URL, and import timestamp for each user-owned entry. `scripts/migrate-db.js` includes this migration.
+- **Database migration required:** Yes. Configure the target database in `.env`, back it up, then run `npm run db:migrate` from the repository root. This applies any pending migrations, including `db/08_user_import_sources.sql`. The migration has not been run against a live database in this work session.
+- **Verification:** `npm test` — 32/32 passing; `cd client && npm run build` — clean production bundle; backend syntax checks and `git diff --check` pass. Provider-account end-to-end testing and applying the migration to the target database remain outstanding.
 
 ## Post-Phase Readiness: Recommended Next Work
 

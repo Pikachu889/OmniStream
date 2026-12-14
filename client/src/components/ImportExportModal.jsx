@@ -37,6 +37,7 @@ function resultLabel(status) {
 
 export default function ImportExportModal({
   open,
+  welcome = false,
   onClose,
   playlists,
   authToken,
@@ -56,6 +57,7 @@ export default function ImportExportModal({
   const [preview, setPreview] = useState(null);
   const [importCursor, setImportCursor] = useState('');
   const [importedItems, setImportedItems] = useState([]);
+  const [importedCount, setImportedCount] = useState(0);
 
   const [exportPlaylistId, setExportPlaylistId] = useState(playlists[0]?.playlist_id || '');
   const [exportApproved, setExportApproved] = useState(false);
@@ -70,6 +72,7 @@ export default function ImportExportModal({
       setPreview(null);
       setImportCursor('');
       setImportedItems([]);
+      setImportedCount(0);
       setResult(null);
       setError('');
       setExportApproved(false);
@@ -176,6 +179,7 @@ export default function ImportExportModal({
     setPreview(null);
     setResult(null);
     setImportedItems([]);
+    setImportedCount(0);
     setImportCursor('');
     try {
       const data = await fetchProviderPlaylists(platform, authToken);
@@ -210,6 +214,8 @@ export default function ImportExportModal({
 
   async function handleImportPage() {
     if (!selectedProviderPlaylist) return;
+    const remaining = Math.max(50 - importedCount, 0);
+    if (!remaining) return;
     setLoading(true);
     setError('');
     try {
@@ -221,9 +227,11 @@ export default function ImportExportModal({
         selectedProviderPlaylist,
         chosen?.title,
         authToken,
-        importCursor
+        importCursor,
+        remaining
       );
       setResult(res);
+      setImportedCount((count) => count + (Number(res.tracks_processed) || 0));
       setImportedItems((previous) => [...previous, ...(res.items || [])]);
       setImportCursor(res.next_cursor || res.resume_cursor || '');
       onSynced?.();
@@ -265,6 +273,7 @@ export default function ImportExportModal({
     setPreview(null);
     setImportCursor('');
     setImportedItems([]);
+    setImportedCount(0);
     setResult(null);
     setError('');
     setExportApproved(false);
@@ -277,6 +286,7 @@ export default function ImportExportModal({
     setPreview(null);
     setImportCursor('');
     setImportedItems([]);
+    setImportedCount(0);
     setResult(null);
     setError('');
   }
@@ -287,14 +297,17 @@ export default function ImportExportModal({
     <Dialog open={open} onClose={onClose} labelledBy="sync-modal-title" wide>
       <div className="dialog-head">
         <div>
-          <p className="dialog-kicker">Provider playlists</p>
+          <p className="dialog-kicker">{welcome ? 'Welcome to OmniStream' : 'Provider playlists'}</p>
           <h2 id="sync-modal-title" className="dialog-title">
-            Import and export
+            {welcome ? 'Build your unified library' : 'Import and export'}
           </h2>
         </div>
-        <button type="button" onClick={onClose} className="icon-btn" aria-label="Close sync dialog">
-          <CloseIcon width={15} height={15} />
-        </button>
+        <div className="flex items-center gap-2">
+          {welcome && <button type="button" onClick={onClose} className="btn btn-ghost btn-sm">Skip for now</button>}
+          <button type="button" onClick={onClose} className="icon-btn" aria-label="Close sync dialog">
+            <CloseIcon width={15} height={15} />
+          </button>
+        </div>
       </div>
 
       <div className="dialog-grid">
@@ -302,12 +315,13 @@ export default function ImportExportModal({
           <span className="state-icon">
             <SyncIcon />
           </span>
-          <h3 className="dialog-aside-title mt-3">Move a playlist</h3>
+          <h3 className="dialog-aside-title mt-3">{welcome ? 'Start with music you choose' : 'Move a playlist'}</h3>
           <p className="dialog-aside-text">
-            Import a playlist from a connected provider, or export an OmniStream
-            playlist after reviewing it. Imports can resume if a provider limits
-            requests.
+            {welcome
+              ? 'Connect Spotify or YouTube, choose a source, review the first tracks, then import up to 50. You can skip this and return from Import any time.'
+              : 'Import a playlist from a connected provider, or export an OmniStream playlist after reviewing it. Imports can resume if a provider limits requests.'}
           </p>
+          {welcome && <p className="field-hint">Spotify offers saved tracks, recently played (with permission), and playlists. YouTube’s Data API does not expose watch history; choose one of your accessible playlists.</p>}
           <ul className="dialog-list">
             <li>
               <CheckIcon />
@@ -345,14 +359,14 @@ export default function ImportExportModal({
             >
               Import
             </button>
-            <button
+            {!welcome && <button
               type="button"
               onClick={() => changeMode('export')}
               className="segment"
               aria-pressed={mode === 'export'}
             >
               Export
-            </button>
+            </button>}
           </div>
 
           <div className="form-row mt-4">
@@ -430,7 +444,7 @@ export default function ImportExportModal({
                   className="btn btn-secondary"
                 >
                   {loading && <span className="spinner" aria-hidden="true" />}
-                  Load {platform} playlists
+                  Load {platform} sources
                 </button>
                 {providerPlaylists.length > 0 && (
                   <div className="form-row min-w-0 flex-1">
@@ -444,6 +458,7 @@ export default function ImportExportModal({
                         setSelectedProviderPlaylist(event.target.value);
                         setImportCursor('');
                         setImportedItems([]);
+                        setImportedCount(0);
                         setPreview(null);
                         setResult(null);
                       }}
@@ -464,7 +479,7 @@ export default function ImportExportModal({
 
               {providerPlaylists.length === 0 && !loading && (
                 <p className="field-hint">
-                  Load this provider&apos;s playlists to choose one to bring over.
+                  Load this provider&apos;s available sources to choose what to bring over.
                 </p>
               )}
 
@@ -481,11 +496,11 @@ export default function ImportExportModal({
                   <button
                     type="button"
                     onClick={handleImportPage}
-                    disabled={loading}
+                    disabled={loading || importedCount >= 50}
                     className="btn btn-primary"
                   >
                     {loading && <span className="spinner" aria-hidden="true" />}
-                    {importCursor ? 'Continue import' : 'Import page'}
+                    {importedCount >= 50 ? '50-track limit reached' : importCursor ? 'Continue import' : 'Import page'}
                   </button>
                 </div>
               )}

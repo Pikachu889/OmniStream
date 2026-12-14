@@ -149,8 +149,7 @@ test('Phase 6: GET /api/catalog/search combines local + live providers, handles 
     const body1 = await res1.json();
 
     assert.equal(body1.cached, false);
-    assert.equal(body1.local_results.length, 1);
-    assert.equal(body1.local_results[0].source_scope, 'local');
+    assert.equal(body1.local_results.length, 0, 'anonymous search must not expose another account\'s library');
 
     assert.equal(body1.provider_results.length, 2);
     const sp = body1.provider_results.find((r) => r.provider === 'Spotify');

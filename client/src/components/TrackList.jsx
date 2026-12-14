@@ -61,6 +61,7 @@ export default function TrackList({
   onPlayTrack,
   onPlayNext,
   onAddToQueue,
+  onRequestAddToPlaylist,
   onRetry,
   onUpload,
   onImport,
@@ -321,6 +322,9 @@ export default function TrackList({
                                 · {sources} source{sources === 1 ? '' : 's'}
                               </span>
                             </p>
+                            {track.import_origins && (
+                              <p className="track-sub text-xs">Source: {track.import_origins}</p>
+                            )}
                           </div>
                         </div>
 
@@ -358,6 +362,12 @@ export default function TrackList({
                               label: 'Add to queue',
                               icon: <ListPlusIcon width={14} height={14} />,
                               onSelect: () => onAddToQueue(track),
+                            },
+                            {
+                              id: 'add-playlist',
+                              label: 'Add to playlist',
+                              icon: <ListPlusIcon width={14} height={14} />,
+                              onSelect: () => onRequestAddToPlaylist?.(track),
                             },
                           ]}
                         />

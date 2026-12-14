@@ -28,7 +28,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
         mode === 'login'
           ? await loginUser({ email, password })
           : await registerUser({ username, email, password });
-      onAuthenticated(res);
+      onAuthenticated(res, mode === 'register');
       onClose();
     } catch (err) {
       setError(err.message || 'Authentication failed');

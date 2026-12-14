@@ -38,47 +38,6 @@ import {
 
 const AUTH_STORAGE_KEY = 'omnistream_auth';
 
-const STARTER_TRACKS = [
-  {
-    title: 'Need 2',
-    artists: 'Pinegrove',
-    artwork_url: 'https://i.ytimg.com/vi/ZzdbigKn6Nw/hqdefault.jpg',
-    sources: [
-      {
-        platform: 'Spotify',
-        external_id: '1BDRKVuooLvqayamtAEV4z',
-        canonical_url: 'https://open.spotify.com/track/1BDRKVuooLvqayamtAEV4z',
-        embed_url: 'https://open.spotify.com/embed/track/1BDRKVuooLvqayamtAEV4z',
-      },
-      {
-        platform: 'YouTube',
-        external_id: 'ZzdbigKn6Nw',
-        canonical_url: 'https://www.youtube.com/watch?v=ZzdbigKn6Nw',
-        embed_url: 'https://www.youtube-nocookie.com/embed/ZzdbigKn6Nw',
-      },
-    ],
-  },
-  {
-    title: 'Get Lucky',
-    artists: 'Daft Punk, Pharrell Williams, Nile Rodgers',
-    artwork_url: 'https://i.ytimg.com/vi/5NV6Rdv1a3I/hqdefault.jpg',
-    sources: [
-      {
-        platform: 'Spotify',
-        external_id: '2Foc5Q5nqNiosCNqttzHof',
-        canonical_url: 'https://open.spotify.com/track/2Foc5Q5nqNiosCNqttzHof',
-        embed_url: 'https://open.spotify.com/embed/track/2Foc5Q5nqNiosCNqttzHof',
-      },
-      {
-        platform: 'YouTube',
-        external_id: '5NV6Rdv1a3I',
-        canonical_url: 'https://www.youtube.com/watch?v=5NV6Rdv1a3I',
-        embed_url: 'https://www.youtube-nocookie.com/embed/5NV6Rdv1a3I',
-      },
-    ],
-  },
-];
-
 function loadStoredAuth() {
   try {
     const raw = localStorage.getItem(AUTH_STORAGE_KEY);
@@ -143,6 +102,7 @@ export default function App() {
 
   // Modals
   const [syncOpen, setSyncOpen] = useState(false);
+  const [syncWelcome, setSyncWelcome] = useState(false);
   const [syncInitialMode, setSyncInitialMode] = useState('import');
   const [syncExportPlaylistId, setSyncExportPlaylistId] = useState('');
   const [blendOpen, setBlendOpen] = useState(false);
@@ -154,7 +114,7 @@ export default function App() {
   const { localAudioSrc, localNotice } = useLocalUploadSrc(activeTrack, stream, authToken);
 
   const artistDiscographies = useMemo(
-    () => buildArtistDiscographies(tracks, STARTER_TRACKS),
+    () => buildArtistDiscographies(tracks, []),
     [tracks]
   );
 
@@ -188,21 +148,31 @@ export default function App() {
   );
 
   const loadLibrary = useCallback(async () => {
-    setTracksLoading(true);
+    setTracksLoading(Boolean(authToken));
     setTracksError('');
+    if (!authToken) {
+      setTracks([]);
+      setTracksLoading(false);
+      return;
+    }
     try {
-      const data = await fetchTracks(50);
+      const data = await fetchTracks(100, authToken);
       setTracks(data.tracks || []);
     } catch (err) {
       setTracksError(err.message);
     } finally {
       setTracksLoading(false);
     }
-  }, []);
+  }, [authToken]);
 
   const loadPlaylists = useCallback(async () => {
-    setPlaylistsLoading(true);
+    setPlaylistsLoading(Boolean(authToken));
     setPlaylistsError('');
+    if (!authToken) {
+      setPlaylists([]);
+      setPlaylistsLoading(false);
+      return;
+    }
     try {
       const data = await fetchPlaylists(authToken);
       setPlaylists(data.playlists || []);
@@ -304,16 +274,25 @@ export default function App() {
     return { sources, duration };
   }, [tracks]);
 
-  function handleAuthenticated(data) {
+  function handleAuthenticated(data, isNewAccount = false) {
+    setTracks([]);
+    setPlaylists([]);
     setAuth(data);
     try {
       localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(data));
     } catch {
       // Ignore storage errors
     }
+    if (isNewAccount) {
+      setSyncInitialMode('import');
+      setSyncWelcome(true);
+      setSyncOpen(true);
+    }
   }
 
   function handleSignOut() {
+    setTracks([]);
+    setPlaylists([]);
     setAuth(null);
     setPlaylistTrack(null);
     try {
@@ -324,10 +303,10 @@ export default function App() {
   }
 
   const resolveAndPlay = useCallback(
-    async (track, platformOverride) => {
+    async (track, platformOverride, autoplay = false) => {
       if (!track) return;
       setRightPanelMode((prev) => (prev === 'closed' ? 'now-playing' : prev));
-      setIsPlaying(false);
+      setIsPlaying(autoplay);
 
       if (track._kind === 'live') {
         setActiveTrack(track);
@@ -417,7 +396,7 @@ export default function App() {
     resolveAndPlay(entry.track);
   }
 
-  function handleStepQueue(delta) {
+  function handleStepQueue(delta, autoplay = false) {
     if (delta < 0 && playHistory.length === 0 && queueState.queueIndex <= 0) return;
     if (delta < 0 && playHistory.length > 0) {
       const previousTrack = playHistory[playHistory.length - 1];
@@ -437,25 +416,12 @@ export default function App() {
       setPlayHistory((prev) => [...prev, activeTrack].slice(-50));
     }
     setQueueState({ queue: target.queue, queueIndex: target.queueIndex });
-    resolveAndPlay(target.track);
+    resolveAndPlay(target.track, undefined, autoplay);
   }
 
   function togglePlayback() {
     if (!activeTrack) return;
-    const nextPlaying = !isPlaying;
-    const audio = document.querySelector('#now-playing-panel .persistent-host audio');
-    const iframe = document.querySelector('#now-playing-panel .persistent-host iframe');
-
-    if (audio) {
-      if (nextPlaying) audio.play().catch(() => {});
-      else audio.pause();
-    } else if (stream?.platform === 'YouTube' && iframe?.contentWindow) {
-      iframe.contentWindow.postMessage(
-        JSON.stringify({ event: 'command', func: nextPlaying ? 'playVideo' : 'pauseVideo', args: [] }),
-        '*'
-      );
-    }
-    setIsPlaying(nextPlaying);
+    setIsPlaying((playing) => !playing);
   }
 
   function handleRemoveQueueEntry(uid) {
@@ -513,6 +479,7 @@ export default function App() {
 
   function openSyncModal(mode = 'import', exportPlaylistId = '') {
     setSyncInitialMode(mode);
+    setSyncWelcome(false);
     setSyncExportPlaylistId(exportPlaylistId ? String(exportPlaylistId) : '');
     setSyncOpen(true);
   }
@@ -524,6 +491,20 @@ export default function App() {
   function requestSignIn(close) {
     close?.();
     setAuthOpen(true);
+  }
+
+  async function handleSaveToLibrary(track) {
+    if (!authToken) {
+      setAuthOpen(true);
+      return;
+    }
+    if (track?._kind !== 'live') return;
+    try {
+      await saveCatalogTrack(track, authToken);
+      await loadLibrary();
+    } catch (err) {
+      setTracksError(err.message || 'This provider result could not be saved.');
+    }
   }
 
   function requestAddToPlaylist(track) {
@@ -566,6 +547,10 @@ export default function App() {
         onGoForward={() => canNavForward && setNavIndex((i) => Math.min(i + 1, navHistory.length - 1))}
         onNavigate={(view) => navigateTo({ view, playlistId: null, artistName: '' })}
         onSelectSearchTrack={(t) => handlePlayTrackDirect(t)}
+        onPlayNext={handlePlayNext}
+        onAddToQueue={handleAddToQueue}
+        onRequestAddToPlaylist={requestAddToPlaylist}
+        onSaveToLibrary={handleSaveToLibrary}
         onSearchStateChange={setSearchState}
         onOpenFullSearch={() => navigateTo({ view: 'search', playlistId: null, artistName: '' })}
         auth={auth}
@@ -614,7 +599,7 @@ export default function App() {
               users={users}
               artists={artistDiscographies}
               summary={summary}
-              starterTracks={STARTER_TRACKS}
+              starterTracks={[]}
               activeTrackId={activeTrack?.master_track_id}
               onPlayTrack={(t) => handlePlayTrackDirect(t)}
               onPlayNext={handlePlayNext}
@@ -647,6 +632,7 @@ export default function App() {
               onPlayTrack={(t) => handlePlayTrackDirect(t)}
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
+              onRequestAddToPlaylist={requestAddToPlaylist}
               onRetry={loadLibrary}
               onUpload={() => setUploadOpen(true)}
               onImport={() => openSyncModal('import')}
@@ -702,6 +688,7 @@ export default function App() {
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
               onRequestAddToPlaylist={requestAddToPlaylist}
+              onSaveToLibrary={handleSaveToLibrary}
               onFocusSearch={focusSearch}
             />
           )}
@@ -727,7 +714,8 @@ export default function App() {
           onPlayQueueIndex={handlePlayQueueIndex}
           onRemoveQueueEntry={handleRemoveQueueEntry}
           onClearQueue={handleClearQueue}
-          onTrackEnded={() => handleStepQueue(1)}
+          isPlaying={isPlaying}
+          onTrackEnded={() => handleStepQueue(1, true)}
           onPlaybackStateChange={setIsPlaying}
         />
       </div>
@@ -801,7 +789,11 @@ export default function App() {
 
       <ImportExportModal
         open={syncOpen}
-        onClose={() => setSyncOpen(false)}
+        welcome={syncWelcome}
+        onClose={() => {
+          setSyncOpen(false);
+          setSyncWelcome(false);
+        }}
         playlists={playlists}
         authToken={authToken}
         initialMode={syncInitialMode}

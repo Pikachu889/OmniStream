@@ -34,8 +34,10 @@ export function registerUser(payload) {
   });
 }
 
-export function fetchTracks(limit = 50) {
-  return request(`/api/tracks?limit=${limit}`);
+export function fetchTracks(limit = 50, token) {
+  return request(`/api/tracks?limit=${limit}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
 }
 
 export function fetchTrackStream(trackId, platform = '') {
@@ -150,7 +152,7 @@ export function previewProviderPlaylist(platform, playlistId, token, cursor = ''
   });
 }
 
-export function importProviderPlaylistPage(platform, playlistId, title, token, cursor = '') {
+export function importProviderPlaylistPage(platform, playlistId, title, token, cursor = '', limit = 25) {
   return request(`/api/sync/${encodeURIComponent(platform)}/import-page`, {
     method: 'POST',
     headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -158,6 +160,7 @@ export function importProviderPlaylistPage(platform, playlistId, title, token, c
       playlist_id: playlistId,
       title: title || undefined,
       cursor: cursor || undefined,
+      limit,
     }),
   });
 }

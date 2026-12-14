@@ -30,26 +30,31 @@ async function canModifyTrackSources(user, trackId) {
 
 const VALID_PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload']);
 
-router.get('/', async (req, res, next) => {
+router.get('/', requireAuth, async (req, res, next) => {
   try {
     const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
     const rows = await db.query(
       `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.total_plays, mt.is_demo,
               g.genre_name, al.title AS album_title, al.cover_art_url,
               GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
-              SUM(CASE WHEN ps.is_available = TRUE THEN 1 ELSE 0 END) AS available_sources
-       FROM Master_Tracks mt
+              COUNT(DISTINCT CASE WHEN ps.is_available = TRUE THEN ps.source_id END) AS available_sources,
+              GROUP_CONCAT(DISTINCT CONCAT(ip.provider, ': ', COALESCE(ip.external_playlist_title, ip.source_type))
+                ORDER BY ip.imported_at DESC SEPARATOR ' · ') AS import_origins
+       FROM User_Saved_Tracks ust
+       INNER JOIN Master_Tracks mt ON mt.master_track_id = ust.master_track_id
        INNER JOIN Genres g ON g.genre_id = mt.genre_id
        LEFT JOIN Albums al ON al.album_id = mt.album_id
        LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
        LEFT JOIN Artists a ON a.artist_id = ta.artist_id
        LEFT JOIN Platform_Sources ps ON ps.master_track_id = mt.master_track_id
-       WHERE mt.status = 'Active'
+       LEFT JOIN User_Import_Entries ip
+         ON ip.user_id = ust.user_id AND ip.master_track_id = ust.master_track_id
+       WHERE ust.user_id = ? AND mt.status = 'Active' AND mt.is_demo = FALSE
        GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, mt.total_plays, mt.is_demo,
                 g.genre_name, al.title, al.cover_art_url
-       ORDER BY mt.master_track_id ASC
+       ORDER BY ust.saved_at DESC, mt.master_track_id DESC
        LIMIT ?`,
-      [limit]
+      [req.user.user_id, limit]
     );
     return res.json({ tracks: rows });
   } catch (err) {

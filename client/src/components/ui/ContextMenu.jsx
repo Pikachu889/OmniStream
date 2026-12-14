@@ -1,11 +1,59 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { MoreIcon } from './Icons';
 
 export default function ContextMenu({ label, items, align = 'right' }) {
   const [open, setOpen] = useState(false);
+  const [opensUpward, setOpensUpward] = useState(false);
+  const [menuMaxHeight, setMenuMaxHeight] = useState(null);
   const rootRef = useRef(null);
   const triggerRef = useRef(null);
   const menuRef = useRef(null);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setOpensUpward(false);
+      setMenuMaxHeight(null);
+      return undefined;
+    }
+
+    function updatePlacement() {
+      const root = rootRef.current;
+      const menu = menuRef.current;
+      if (!root || !menu) return;
+
+      const triggerRect = root.getBoundingClientRect();
+      const menuRect = menu.getBoundingClientRect();
+      let clipTop = 0;
+      let clipBottom = document.documentElement.clientHeight;
+      let ancestor = root.parentElement;
+
+      while (ancestor && ancestor !== document.body) {
+        const overflowY = window.getComputedStyle(ancestor).overflowY;
+        if (/(auto|scroll|hidden|clip)/.test(overflowY)) {
+          const rect = ancestor.getBoundingClientRect();
+          clipTop = Math.max(clipTop, rect.top);
+          clipBottom = Math.min(clipBottom, rect.bottom);
+        }
+        ancestor = ancestor.parentElement;
+      }
+
+      const roomBelow = Math.max(clipBottom - triggerRect.bottom - 8, 0);
+      const roomAbove = Math.max(triggerRect.top - clipTop - 8, 0);
+      const upward = menuRect.height > roomBelow && roomAbove > roomBelow;
+      const availableRoom = upward ? roomAbove : roomBelow;
+
+      setOpensUpward(upward);
+      setMenuMaxHeight(menuRect.height > availableRoom ? Math.max(80, availableRoom) : null);
+    }
+
+    updatePlacement();
+    window.addEventListener('resize', updatePlacement);
+    document.addEventListener('scroll', updatePlacement, true);
+    return () => {
+      window.removeEventListener('resize', updatePlacement);
+      document.removeEventListener('scroll', updatePlacement, true);
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -76,7 +124,8 @@ export default function ContextMenu({ label, items, align = 'right' }) {
           ref={menuRef}
           role="menu"
           aria-label={label}
-          className={`context-menu ${align === 'left' ? 'is-left' : 'is-right'}`}
+          className={`context-menu ${align === 'left' ? 'is-left' : 'is-right'} ${opensUpward ? 'is-up' : ''}`.trim()}
+          style={menuMaxHeight ? { maxHeight: `${menuMaxHeight}px`, overflowY: 'auto' } : undefined}
           onClick={(event) => event.stopPropagation()}
         >
           {items.map((item) => (

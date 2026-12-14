@@ -25,7 +25,7 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
       if (q.includes('MAX(order_index)')) {
         return [[{ max_idx: importedPlaylistTracks.length }], []];
       }
-      if (q.includes('SELECT master_track_id FROM Platform_Sources')) {
+      if (q.includes('FROM Platform_Sources')) {
         if (params[1] === 'sp_t1') return [[{ master_track_id: 1 }], []];
         return [[], []];
       }
@@ -77,7 +77,7 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
           [],
         ];
       }
-      if (q.includes('SELECT master_track_id FROM Platform_Sources')) {
+      if (q.includes('FROM Platform_Sources')) {
         if (params[1] === 'sp_t1') return [[{ master_track_id: 1 }], []];
         return [[], []];
       }
@@ -213,7 +213,9 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
     });
     assert.equal(plRes.status, 200);
     const plBody = await plRes.json();
-    assert.equal(plBody.playlists[0].id, 'pl_sp_1');
+    assert.ok(plBody.playlists.some((playlist) => playlist.id === 'pl_sp_1'));
+    assert.ok(plBody.playlists.some((source) => source.id === '__spotify_recently_played__'));
+    assert.ok(plBody.playlists.some((source) => source.id === '__spotify_saved_tracks__'));
 
     // 3. Preview page 0
     const prevRes = await originalFetch(`${baseUrl}/api/sync/Spotify/preview`, {

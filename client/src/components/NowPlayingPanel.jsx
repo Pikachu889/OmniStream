@@ -34,6 +34,7 @@ export default function NowPlayingPanel({
   onPlayQueueIndex,
   onRemoveQueueEntry,
   onClearQueue,
+  isPlaying,
   onTrackEnded,
   onPlaybackStateChange,
 }) {
@@ -128,6 +129,7 @@ export default function NowPlayingPanel({
             localNotice={localNotice}
             preferredPlatform={preferredPlatform}
             onUseAutoSource={onUseAutoSource}
+            isPlaying={isPlaying}
             onTrackEnded={onTrackEnded}
             onPlaybackStateChange={onPlaybackStateChange}
           />

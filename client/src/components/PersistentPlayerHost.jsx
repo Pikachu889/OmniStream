@@ -1,10 +1,102 @@
+import { useEffect, useRef, useState } from 'react';
 import { providerLabel } from './ui/ProviderMark';
 import { AlertIcon, MusicIcon } from './ui/Icons';
 
-function LocalAudio({ src, onEnded, onPlaybackStateChange }) {
+let spotifyApiPromise;
+let youtubeApiPromise;
+let soundCloudApiPromise;
+
+function loadSpotifyIframeApi() {
+  if (window.__omniSpotifyIframeApi) return Promise.resolve(window.__omniSpotifyIframeApi);
+  if (spotifyApiPromise) return spotifyApiPromise;
+
+  spotifyApiPromise = new Promise((resolve, reject) => {
+    const previousCallback = window.onSpotifyIframeApiReady;
+    window.onSpotifyIframeApiReady = (api) => {
+      window.__omniSpotifyIframeApi = api;
+      previousCallback?.(api);
+      resolve(api);
+    };
+
+    let script = document.querySelector('script[src="https://open.spotify.com/embed/iframe-api/v1"]');
+    if (!script) {
+      script = document.createElement('script');
+      script.src = 'https://open.spotify.com/embed/iframe-api/v1';
+      script.async = true;
+      document.body.appendChild(script);
+    }
+    script.addEventListener('error', () => {
+      spotifyApiPromise = null;
+      reject(new Error('Spotify player controls could not be loaded'));
+    }, { once: true });
+  });
+  return spotifyApiPromise;
+}
+
+function loadYouTubeIframeApi() {
+  if (window.YT?.Player) return Promise.resolve(window.YT);
+  if (youtubeApiPromise) return youtubeApiPromise;
+
+  youtubeApiPromise = new Promise((resolve, reject) => {
+    const previousCallback = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      previousCallback?.();
+      resolve(window.YT);
+    };
+
+    let script = document.querySelector('script[src="https://www.youtube.com/iframe_api"]');
+    if (!script) {
+      script = document.createElement('script');
+      script.src = 'https://www.youtube.com/iframe_api';
+      script.async = true;
+      document.body.appendChild(script);
+    }
+    script.addEventListener('error', () => {
+      youtubeApiPromise = null;
+      reject(new Error('YouTube player controls could not be loaded'));
+    }, { once: true });
+  });
+  return youtubeApiPromise;
+}
+
+function loadSoundCloudWidgetApi() {
+  if (window.SC?.Widget) return Promise.resolve(window.SC);
+  if (soundCloudApiPromise) return soundCloudApiPromise;
+
+  soundCloudApiPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://w.soundcloud.com/player/api.js';
+    script.async = true;
+    script.onload = () => {
+      if (window.SC?.Widget) resolve(window.SC);
+      else reject(new Error('SoundCloud widget controls could not be loaded'));
+    };
+    script.onerror = () => {
+      soundCloudApiPromise = null;
+      reject(new Error('SoundCloud widget controls could not be loaded'));
+    };
+    document.body.appendChild(script);
+  });
+  return soundCloudApiPromise;
+}
+
+function LocalAudio({ src, isPlaying, onEnded, onPlaybackStateChange }) {
+  const audioRef = useRef(null);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (isPlaying) {
+      audio.play().catch(() => onPlaybackStateChange?.(false));
+    } else {
+      audio.pause();
+    }
+  }, [src, isPlaying, onPlaybackStateChange]);
+
   return (
     <div className="audio-frame">
       <audio
+        ref={audioRef}
         controls
         preload="metadata"
         src={src}
@@ -18,50 +110,297 @@ function LocalAudio({ src, onEnded, onPlaybackStateChange }) {
   );
 }
 
-function ProviderEmbed({ track, stream }) {
+function YouTubePlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChange }) {
   const title = track?.title || 'Selected track';
-  const valid = Boolean(stream?.embed_url) && stream?.embed_valid !== false;
-  if (!valid) return null;
+  const targetRef = useRef(null);
+  const playerRef = useRef(null);
+  const isPlayingRef = useRef(isPlaying);
+  const endedRef = useRef(false);
+  const handlersRef = useRef({ onEnded, onPlaybackStateChange });
+  const [apiFailed, setApiFailed] = useState(false);
+  const videoId = stream.external_track_id || track?.external_id;
+  const fallbackSrc = `${stream.embed_url}${stream.embed_url.includes('?') ? '&' : '?'}enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}`;
 
-  if (stream.platform === 'YouTube') {
-    return (
-      <>
-        <div className="embed-frame video-frame">
+  isPlayingRef.current = isPlaying;
+  handlersRef.current = { onEnded, onPlaybackStateChange };
+
+  useEffect(() => {
+    let cancelled = false;
+    loadYouTubeIframeApi()
+      .then((YT) => {
+        if (cancelled || !targetRef.current) return;
+        playerRef.current = new YT.Player(targetRef.current, {
+          width: '100%',
+          height: '100%',
+          videoId,
+          playerVars: {
+            autoplay: isPlayingRef.current ? 1 : 0,
+            enablejsapi: 1,
+            playsinline: 1,
+            origin: window.location.origin,
+          },
+          events: {
+            onReady: (event) => {
+              if (isPlayingRef.current) event.target.playVideo();
+            },
+            onStateChange: (event) => {
+              const states = window.YT?.PlayerState || {};
+              if (event.data === states.PLAYING) {
+                endedRef.current = false;
+                handlersRef.current.onPlaybackStateChange?.(true);
+              } else if (event.data === states.PAUSED) {
+                handlersRef.current.onPlaybackStateChange?.(false);
+              } else if (event.data === states.ENDED && !endedRef.current) {
+                endedRef.current = true;
+                handlersRef.current.onPlaybackStateChange?.(false);
+                handlersRef.current.onEnded?.();
+              }
+            },
+          },
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setApiFailed(true);
+      });
+
+    return () => {
+      cancelled = true;
+      playerRef.current?.destroy?.();
+      playerRef.current = null;
+      endedRef.current = false;
+    };
+  }, [videoId]);
+
+  useEffect(() => {
+    const player = playerRef.current;
+    if (!player) return;
+    if (isPlaying) player.playVideo?.();
+    else player.pauseVideo?.();
+  }, [isPlaying]);
+
+  return (
+    <>
+      <div className="embed-frame video-frame">
+        {apiFailed ? (
           <iframe
             title={`YouTube player for ${title}`}
-            src={`${stream.embed_url}${stream.embed_url.includes('?') ? '&' : '?'}enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}`}
+            src={fallbackSrc}
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
             allowFullScreen
           />
-        </div>
-        <p className="video-narrow-note">
-          Video embed hidden at narrow viewport width. Use “Open on YouTube” below to watch there.
-        </p>
-      </>
-    );
-  }
+        ) : (
+          <div ref={targetRef} className="video-player-target" />
+        )}
+      </div>
+      <p className="video-narrow-note">
+        Video embed hidden at narrow viewport width. Use “Open on YouTube” below to watch there.
+      </p>
+    </>
+  );
+}
 
-  if (stream.platform === 'Spotify') {
-    return (
-      <div className="embed-frame spotify-frame">
+function SpotifyPlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChange }) {
+  const title = track?.title || 'Selected track';
+  const targetRef = useRef(null);
+  const controllerRef = useRef(null);
+  const isPlayingRef = useRef(isPlaying);
+  const handlersRef = useRef({ onEnded, onPlaybackStateChange });
+  const lastPositionRef = useRef(0);
+  const endedRef = useRef(false);
+  const hasStartedRef = useRef(false);
+  const [apiFailed, setApiFailed] = useState(false);
+  const spotifyId = stream.external_track_id || track?.external_id || stream.embed_url?.match(/\/track\/([^/?]+)/)?.[1];
+
+  isPlayingRef.current = isPlaying;
+  handlersRef.current = { onEnded, onPlaybackStateChange };
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!spotifyId) {
+      setApiFailed(true);
+      return undefined;
+    }
+
+    loadSpotifyIframeApi()
+      .then((api) => {
+        if (cancelled || !targetRef.current) return;
+        api.createController(
+          targetRef.current,
+          { uri: `spotify:track:${spotifyId}`, width: '100%', height: '152' },
+          (controller) => {
+            if (cancelled) {
+              controller.destroy?.();
+              return;
+            }
+            controllerRef.current = controller;
+            controller.addListener('playback_started', () => {
+              hasStartedRef.current = true;
+              endedRef.current = false;
+              handlersRef.current.onPlaybackStateChange?.(true);
+            });
+            controller.addListener('playback_update', (event) => {
+              const data = event.data || {};
+              const position = Number(data.position) || 0;
+              const duration = Number(data.duration) || 0;
+              const reachedEnd = duration > 0 && (
+                position >= duration - 1200 ||
+                (lastPositionRef.current >= duration - 1500 && position < 1000)
+              );
+
+              if (!data.isPaused) {
+                hasStartedRef.current = true;
+                handlersRef.current.onPlaybackStateChange?.(true);
+              } else if (hasStartedRef.current) {
+                handlersRef.current.onPlaybackStateChange?.(false);
+              }
+              if (data.isPaused && reachedEnd && !endedRef.current) {
+                endedRef.current = true;
+                handlersRef.current.onEnded?.();
+              } else if (!data.isPaused) {
+                endedRef.current = false;
+              }
+              lastPositionRef.current = position;
+            });
+            controller.addListener('ready', () => {
+              if (isPlayingRef.current) controller.resume();
+            });
+          }
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setApiFailed(true);
+      });
+
+    return () => {
+      cancelled = true;
+      controllerRef.current?.destroy?.();
+      controllerRef.current = null;
+      lastPositionRef.current = 0;
+      endedRef.current = false;
+      hasStartedRef.current = false;
+    };
+  }, [spotifyId]);
+
+  useEffect(() => {
+    const controller = controllerRef.current;
+    if (!controller) return;
+    if (isPlaying) controller.resume();
+    else controller.pause();
+  }, [isPlaying]);
+
+  return (
+    <div className="embed-frame spotify-frame">
+      {apiFailed ? (
         <iframe
           title={`Spotify player for ${title}`}
           src={stream.embed_url}
           allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
         />
-      </div>
+      ) : (
+        <div ref={targetRef} className="spotify-player-target" />
+      )}
+    </div>
+  );
+}
+
+function SoundCloudPlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChange }) {
+  const iframeRef = useRef(null);
+  const widgetRef = useRef(null);
+  const isPlayingRef = useRef(isPlaying);
+  const handlersRef = useRef({ onEnded, onPlaybackStateChange });
+  const [apiFailed, setApiFailed] = useState(false);
+
+  isPlayingRef.current = isPlaying;
+  handlersRef.current = { onEnded, onPlaybackStateChange };
+
+  useEffect(() => {
+    let cancelled = false;
+    loadSoundCloudWidgetApi()
+      .then((SC) => {
+        if (cancelled || !iframeRef.current) return;
+        const widget = SC.Widget(iframeRef.current);
+        widgetRef.current = widget;
+        widget.bind(SC.Widget.Events.READY, () => {
+          if (isPlayingRef.current) widget.play();
+        });
+        widget.bind(SC.Widget.Events.PLAY, () => handlersRef.current.onPlaybackStateChange?.(true));
+        widget.bind(SC.Widget.Events.PAUSE, () => handlersRef.current.onPlaybackStateChange?.(false));
+        widget.bind(SC.Widget.Events.FINISH, () => {
+          handlersRef.current.onPlaybackStateChange?.(false);
+          handlersRef.current.onEnded?.();
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setApiFailed(true);
+      });
+
+    return () => {
+      cancelled = true;
+      const widget = widgetRef.current;
+      if (widget && window.SC?.Widget?.Events) {
+        Object.values(window.SC.Widget.Events).forEach((event) => widget.unbind(event));
+      }
+      widgetRef.current = null;
+    };
+  }, [stream.embed_url]);
+
+  useEffect(() => {
+    const widget = widgetRef.current;
+    if (!widget) return;
+    if (isPlaying) widget.play();
+    else widget.pause();
+  }, [isPlaying]);
+
+  return (
+    <div className="embed-frame soundcloud-frame">
+      <iframe
+        ref={iframeRef}
+        title={`SoundCloud player for ${track?.title || 'Selected track'}`}
+        src={stream.embed_url}
+        allow="autoplay"
+      />
+      {apiFailed && <span className="visually-hidden">SoundCloud transport controls are unavailable.</span>}
+    </div>
+  );
+}
+
+function ProviderEmbed({ track, stream, isPlaying, onEnded, onPlaybackStateChange }) {
+  const valid = Boolean(stream?.embed_url) && stream?.embed_valid !== false;
+  if (!valid) return null;
+
+  if (stream.platform === 'YouTube') {
+    return (
+      <YouTubePlayer
+        track={track}
+        stream={stream}
+        isPlaying={isPlaying}
+        onEnded={onEnded}
+        onPlaybackStateChange={onPlaybackStateChange}
+      />
+    );
+  }
+
+  if (stream.platform === 'Spotify') {
+    return (
+      <SpotifyPlayer
+        track={track}
+        stream={stream}
+        isPlaying={isPlaying}
+        onEnded={onEnded}
+        onPlaybackStateChange={onPlaybackStateChange}
+      />
     );
   }
 
   if (stream.platform === 'SoundCloud') {
     return (
-      <div className="embed-frame soundcloud-frame">
-        <iframe
-          title={`SoundCloud player for ${title}`}
-          src={stream.embed_url}
-          allow="autoplay"
-        />
-      </div>
+      <SoundCloudPlayer
+        track={track}
+        stream={stream}
+        isPlaying={isPlaying}
+        onEnded={onEnded}
+        onPlaybackStateChange={onPlaybackStateChange}
+      />
     );
   }
 
@@ -98,6 +437,7 @@ export default function PersistentPlayerHost({
   localNotice,
   preferredPlatform,
   onUseAutoSource,
+  isPlaying,
   onTrackEnded,
   onPlaybackStateChange,
 }) {
@@ -162,6 +502,7 @@ export default function PersistentPlayerHost({
         localAudioSrc ? (
           <LocalAudio
             src={localAudioSrc}
+            isPlaying={isPlaying}
             onEnded={onTrackEnded}
             onPlaybackStateChange={onPlaybackStateChange}
           />
@@ -171,7 +512,13 @@ export default function PersistentPlayerHost({
           </div>
         )
       ) : hasEmbed ? (
-        <ProviderEmbed track={track} stream={stream} />
+        <ProviderEmbed
+          track={track}
+          stream={stream}
+          isPlaying={isPlaying}
+          onEnded={onTrackEnded}
+          onPlaybackStateChange={onPlaybackStateChange}
+        />
       ) : (
         <UnavailableEmbed track={track} openUrl={openUrl} platform={platform} />
       )}

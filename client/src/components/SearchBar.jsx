@@ -1,6 +1,13 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { searchCatalog } from '../api';
-import { CloseIcon, LibraryIcon, SearchIcon } from './ui/Icons';
+import {
+  CloseIcon,
+  LibraryIcon,
+  ListPlusIcon,
+  PlayIcon,
+  QueueIcon,
+  SearchIcon,
+} from './ui/Icons';
 import ProviderMark from './ui/ProviderMark';
 import { formatDuration, formatMilliseconds } from '../lib/format';
 
@@ -17,6 +24,10 @@ function LocalMark() {
 
 export default function SearchBar({
   onSelectTrack,
+  onPlayNext,
+  onAddToQueue,
+  onRequestAddToPlaylist,
+  onSaveToLibrary,
   onSearchStateChange,
   onOpenFullSearch,
   onBrowseLibrary,
@@ -128,6 +139,12 @@ export default function SearchBar({
 
   function selectItem(item) {
     onSelectTrack(item);
+    setOpen(false);
+    setActiveIdx(-1);
+  }
+
+  function runSuggestionAction(action, item) {
+    action?.(item);
     setOpen(false);
     setActiveIdx(-1);
   }
@@ -288,42 +305,90 @@ export default function SearchBar({
                       Across services
                     </div>
                   )}
-                  <button
-                    id={`omni-search-option-${idx}`}
-                    type="button"
-                    role="option"
-                    aria-selected={idx === activeIdx}
-                    onClick={() => selectItem(item)}
-                    onMouseEnter={() => setActiveIdx(idx)}
-                    className="result-row"
-                  >
-                    {isLive ? (
-                      <ProviderMark platform={item.provider} showLabel={false} />
-                    ) : (
-                      <LocalMark />
-                    )}
-                    <span className="min-w-0">
-                      <span className="result-title block">{item.title}</span>
-                      <span className="result-sub block">
-                        {item.artists || 'Unknown artist'}
-                        {item.genre_name ? ` · ${item.genre_name}` : ''}
-                        {unavailable ? ' · Unavailable' : ''}
-                      </span>
-                    </span>
-                    <span className="flex flex-col items-end gap-1">
-                      <span className="result-meta tabular">{duration !== '0:00' ? duration : ''}</span>
-                      <span className="flex items-center gap-1">
-                        {isScraped && (
-                          <span className="badge badge-demo" title="Metadata parsed from public SoundCloud page">
-                            Scraped
-                          </span>
-                        )}
-                        <span className={`badge ${unavailable ? 'badge-demo' : 'badge-muted'}`}>
-                          {unavailable ? 'Unavailable' : isLive ? item.provider : 'Library'}
+                  <div className="result-option-wrap" role="presentation" onMouseEnter={() => setActiveIdx(idx)}>
+                    <button
+                      id={`omni-search-option-${idx}`}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === activeIdx}
+                      onClick={() => selectItem(item)}
+                      className="result-row"
+                    >
+                      {isLive ? (
+                        <ProviderMark platform={item.provider} showLabel={false} />
+                      ) : (
+                        <LocalMark />
+                      )}
+                      <span className="min-w-0">
+                        <span className="result-title block">{item.title}</span>
+                        <span className="result-sub block">
+                          {item.artists || 'Unknown artist'}
+                          {item.genre_name ? ` · ${item.genre_name}` : ''}
+                          {unavailable ? ' · Unavailable' : ''}
                         </span>
                       </span>
-                    </span>
-                  </button>
+                      <span className="flex flex-col items-end gap-1">
+                        <span className="result-meta tabular">{duration !== '0:00' ? duration : ''}</span>
+                        <span className="flex items-center gap-1">
+                          {isScraped && (
+                            <span className="badge badge-demo" title="Metadata parsed from public SoundCloud page">
+                              Scraped
+                            </span>
+                          )}
+                          <span className={`badge ${unavailable ? 'badge-demo' : 'badge-muted'}`}>
+                            {unavailable ? 'Unavailable' : isLive ? item.provider : 'Library'}
+                          </span>
+                        </span>
+                      </span>
+                    </button>
+                    <div className="result-hover-tile" role="group" aria-label={`Actions for ${item.title}`}>
+                      <button
+                        type="button"
+                        onClick={() => runSuggestionAction(onSelectTrack, item)}
+                        className="icon-btn icon-btn-sm result-action-btn"
+                        aria-label={`Play ${item.title} now`}
+                        title="Play now"
+                      >
+                        <PlayIcon width={13} height={13} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => runSuggestionAction(onPlayNext, item)}
+                        className="icon-btn icon-btn-sm result-action-btn"
+                        aria-label={`Play ${item.title} next`}
+                        title="Play next"
+                      >
+                        <QueueIcon width={14} height={14} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => runSuggestionAction(onAddToQueue, item)}
+                        className="icon-btn icon-btn-sm result-action-btn"
+                        aria-label={`Add ${item.title} to queue`}
+                        title="Add to queue"
+                      >
+                        <ListPlusIcon width={14} height={14} />
+                      </button>
+                      {isLive && <button
+                        type="button"
+                        onClick={() => runSuggestionAction(onSaveToLibrary, item)}
+                        className="icon-btn icon-btn-sm result-action-btn"
+                        aria-label={`Save ${item.title} to library`}
+                        title="Save to library"
+                      >
+                        <LibraryIcon width={14} height={14} />
+                      </button>}
+                      <button
+                        type="button"
+                        onClick={() => runSuggestionAction(onRequestAddToPlaylist, item)}
+                        className="icon-btn icon-btn-sm result-action-btn"
+                        aria-label={`Add ${item.title} to a playlist`}
+                        title="Add to playlist"
+                      >
+                        <ListPlusIcon width={14} height={14} />
+                      </button>
+                    </div>
+                  </div>
                 </Fragment>
               );
             })}

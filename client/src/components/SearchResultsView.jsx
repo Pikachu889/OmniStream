@@ -21,6 +21,7 @@ export default function SearchResultsView({
   onPlayNext,
   onAddToQueue,
   onRequestAddToPlaylist,
+  onSaveToLibrary,
   onFocusSearch,
 }) {
   const [providerTab, setProviderTab] = useState('all');
@@ -47,6 +48,10 @@ export default function SearchResultsView({
         <div className="mb-4 md:hidden">
           <SearchBar
             onSelectTrack={onPlayTrack}
+            onPlayNext={onPlayNext}
+            onAddToQueue={onAddToQueue}
+            onRequestAddToPlaylist={onRequestAddToPlaylist}
+            onSaveToLibrary={onSaveToLibrary}
             onSearchStateChange={onSearchStateChange}
           />
         </div>
@@ -73,6 +78,10 @@ export default function SearchResultsView({
       <div className="mb-4 md:hidden">
         <SearchBar
           onSelectTrack={onPlayTrack}
+          onPlayNext={onPlayNext}
+          onAddToQueue={onAddToQueue}
+          onRequestAddToPlaylist={onRequestAddToPlaylist}
+          onSaveToLibrary={onSaveToLibrary}
           onSearchStateChange={onSearchStateChange}
         />
       </div>
@@ -216,6 +225,12 @@ export default function SearchResultsView({
                             icon: <ListPlusIcon width={14} height={14} />,
                             onSelect: () => onAddToQueue(item),
                           },
+                          ...(isLive ? [{
+                            id: 'save-library',
+                            label: 'Save to library',
+                            icon: <ListPlusIcon width={14} height={14} />,
+                            onSelect: () => onSaveToLibrary?.(item),
+                          }] : []),
                           {
                             id: 'add-playlist',
                             label: 'Add to playlist',

@@ -332,11 +332,12 @@ async function listUserPlaylists(accessToken, cursor = '') {
   return { playlists, nextCursor: data.nextPageToken || null };
 }
 
-async function fetchPlaylistTracksPage(accessToken, playlistId, cursor = '') {
+async function fetchPlaylistTracksPage(accessToken, playlistId, cursor = '', limit = 25) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 25, 1), 50);
   const params = new URLSearchParams({
     part: 'snippet,contentDetails',
     playlistId,
-    maxResults: '25',
+    maxResults: String(safeLimit),
   });
   if (cursor) params.set('pageToken', cursor);
 

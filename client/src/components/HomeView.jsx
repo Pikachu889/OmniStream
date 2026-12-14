@@ -234,7 +234,7 @@ export default function HomeView({
       {apiDown && !tracksLoading && !playlistsLoading && (
         <div className="alert alert-info mt-4 flex flex-wrap items-center justify-between gap-2" role="status">
           <span>
-            Local library &amp; playlist API is offline. Live provider examples and artist discographies below remain interactive.
+            The library or playlist service is offline. Retry to load your account&apos;s saved music.
           </span>
           <button type="button" onClick={onRetryAll} className="btn btn-secondary btn-sm">
             <RefreshIcon width={13} height={13} />
@@ -243,7 +243,7 @@ export default function HomeView({
         </div>
       )}
 
-      {showLive && (
+      {showLive && starterTracks.length > 0 && (
         <section className="section-block" aria-labelledby="home-starters-title">
           <div className="section-head">
             <h2 id="home-starters-title" className="section-title">
