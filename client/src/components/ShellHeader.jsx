@@ -29,6 +29,9 @@ export default function ShellHeader({
   onOpenBlend,
   onOpenUpload,
   onOpenSync,
+  onOpenHistory,
+  onOpenMatchReview,
+  onOpenAccountData,
 }) {
   const username = auth?.user?.username || '';
 
@@ -125,6 +128,11 @@ export default function ShellHeader({
             <SyncIcon width={15} height={15} />
             <span>Sync</span>
           </button>
+          {auth?.user && <>
+            <button type="button" onClick={onOpenHistory} className="header-text-btn" aria-label="Recently played history"><span>History</span></button>
+            <button type="button" onClick={onOpenMatchReview} className="header-text-btn" aria-label="Review possible track matches"><span>Review</span></button>
+            <button type="button" onClick={onOpenAccountData} className="header-text-btn" aria-label="Account data controls"><span>Data</span></button>
+          </>}
         </div>
 
         <span className="header-divider" aria-hidden="true" />

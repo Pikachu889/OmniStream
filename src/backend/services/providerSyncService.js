@@ -3,6 +3,7 @@ const { decryptToken, encryptToken } = require('./tokenCrypto');
 const { getProviderAdapter, ProviderError } = require('../providers');
 const { getSearchTrie } = require('./dsaRegistry');
 const { findBestCandidateMatch } = require('./trackMatcher');
+const { verifyPlatformSourceRow } = require('./playbackResolver');
 const {
   withTokenRefreshLock,
   withRetryBackoff,
@@ -149,21 +150,50 @@ async function importProviderPlaylistPage(
   idempotencyKey = null,
   maxItems = 25
 ) {
+  const previousCounts = { tracks_processed: 0, imported_count: 0, matched_count: 0, duplicate_count: 0, skipped_count: 0, review_queued_count: 0 };
   if (idempotencyKey) {
     const existingJobs = await db.query(
-      `SELECT job_id, checkpoint_cursor, tracks_processed, status
+      `SELECT job_id, checkpoint_cursor, tracks_processed, imported_count, matched_count,
+              duplicate_count, skipped_count, review_queued_count, status
        FROM Import_Jobs
        WHERE idempotency_key = ? AND user_id = ?
        LIMIT 1`,
       [idempotencyKey, userId]
     );
     const existing = existingJobs[0];
+    if (existing) {
+      Object.keys(previousCounts).forEach((key) => {
+        previousCounts[key] = Number(existing[key]) || 0;
+      });
+    }
     if (existing && existing.status === 'Completed') {
       return {
         rate_limited: false,
         idempotent_replay: true,
         status: 'Success',
-        tracks_processed: existing.tracks_processed,
+        tracks_processed: previousCounts.tracks_processed,
+        imported_count: previousCounts.imported_count,
+        matched_count: previousCounts.matched_count,
+        duplicate_count: previousCounts.duplicate_count,
+        skipped_count: previousCounts.skipped_count,
+        review_queued_count: previousCounts.review_queued_count,
+        next_cursor: existing.checkpoint_cursor,
+        items: [],
+      };
+    }
+    const requestCursor = cursor || '0';
+    const checkpointCursor = existing?.checkpoint_cursor || '0';
+    if (existing && requestCursor !== checkpointCursor) {
+      return {
+        rate_limited: false,
+        idempotent_replay: true,
+        status: existing.status === 'Failed' ? 'Partial_Failure' : 'Success',
+        tracks_processed: previousCounts.tracks_processed,
+        imported_count: previousCounts.imported_count,
+        matched_count: previousCounts.matched_count,
+        duplicate_count: previousCounts.duplicate_count,
+        skipped_count: previousCounts.skipped_count,
+        review_queued_count: previousCounts.review_queued_count,
         next_cursor: existing.checkpoint_cursor,
         items: [],
       };
@@ -171,6 +201,15 @@ async function importProviderPlaylistPage(
   }
 
   const { adapter, accessToken } = await getValidAccessToken(userId, platform);
+  if (idempotencyKey) {
+    await db.query(
+      `INSERT INTO Import_Jobs
+         (user_id, platform, external_playlist_id, idempotency_key, checkpoint_cursor, status)
+       VALUES (?, ?, ?, ?, ?, 'Running')
+       ON DUPLICATE KEY UPDATE status = 'Running', last_error = NULL`,
+      [userId, platform, playlistId, idempotencyKey, cursor || null]
+    );
+  }
 
   let page;
   try {
@@ -202,9 +241,21 @@ async function importProviderPlaylistPage(
         status: 'Partial_Failure',
         resume_cursor: cursor || '0',
         retry_after_seconds: err.retryAfterSeconds || 60,
-        tracks_processed: 0,
+        tracks_processed: previousCounts.tracks_processed,
+        imported_count: previousCounts.imported_count,
+        matched_count: previousCounts.matched_count,
+        duplicate_count: previousCounts.duplicate_count,
+        skipped_count: previousCounts.skipped_count,
+        review_queued_count: previousCounts.review_queued_count,
         items: [],
       };
+    }
+    if (idempotencyKey) {
+      await db.query(
+        `UPDATE Import_Jobs SET status = 'Failed', last_error = ?
+         WHERE user_id = ? AND idempotency_key = ?`,
+        [String(err.message || 'Import provider request failed').slice(0, 1000), userId, idempotencyKey]
+      ).catch(() => {});
     }
     throw err;
   }
@@ -264,8 +315,39 @@ async function importProviderPlaylistPage(
 
     const perItemResults = [];
     let processed = 0;
+    let importedCount = 0;
+    let matchedCount = 0;
+    let duplicateCount = 0;
+    let skippedCount = 0;
+    let reviewQueuedCount = 0;
 
     for (const item of page.items) {
+      if (!item.external_id || !item.title || !item.canonical_url) {
+        skippedCount += 1;
+        perItemResults.push({ external_id: item.external_id || null, title: item.title || '', outcome: 'skipped_invalid_source' });
+        continue;
+      }
+      let verification;
+      try {
+        verification = await verifyPlatformSourceRow({
+          platform,
+          external_track_id: item.external_id,
+          stream_uri: item.canonical_url,
+        });
+      } catch (verifyError) {
+        verification = { playable: false, reason: verifyError.message || 'Source verification failed' };
+      }
+      if (!verification?.playable) {
+        skippedCount += 1;
+        perItemResults.push({
+          external_id: item.external_id,
+          title: item.title,
+          outcome: 'skipped_unavailable',
+          reason: verification?.reason || 'Provider source unavailable',
+        });
+        continue;
+      }
+
       const [bySource] = await connection.execute(
         `SELECT ps.master_track_id FROM Platform_Sources ps
          INNER JOIN Master_Tracks mt ON mt.master_track_id = ps.master_track_id
@@ -275,6 +357,13 @@ async function importProviderPlaylistPage(
 
       let masterTrackId = bySource[0]?.master_track_id || null;
       const existingProviderSource = Boolean(bySource.length);
+      if (existingProviderSource) {
+        await connection.execute(
+          `UPDATE Platform_Sources SET is_available = TRUE, last_verified_at = NOW()
+           WHERE platform = ? AND external_track_id = ?`,
+          [platform, item.external_id]
+        );
+      }
       let outcome = 'matched_existing';
 
       if (!masterTrackId && item.isrc) {
@@ -303,19 +392,21 @@ async function importProviderPlaylistPage(
         if (match.outcome === 'ambiguous') {
           await connection.execute(
             `INSERT INTO Match_Review_Queue
-               (user_id, candidate_master_track_id, provider, external_id, title, artists, duration_ms, match_score)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+               (user_id, candidate_master_track_id, provider, external_id, provider_url, title, artists, duration_ms, match_score)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               userId,
               match.master_track_id,
               platform,
               item.external_id,
+              item.canonical_url,
               item.title.slice(0, 255),
               (Array.isArray(item.artists) ? item.artists : [item.artists]).filter(Boolean).join(', ').slice(0, 255),
               Number(item.duration_ms) || 0,
               match.match_score,
             ]
           );
+          reviewQueuedCount += 1;
           perItemResults.push({
             external_id: item.external_id,
             title: item.title,
@@ -367,8 +458,8 @@ async function importProviderPlaylistPage(
             masterTrackId,
             platform,
             item.external_id,
-            item.canonical_url || item.embed_url || `${platform}:${item.external_id}`,
-            item.playable !== false,
+            verification.canonical_url || item.canonical_url,
+            true,
           ]
         );
 
@@ -382,15 +473,22 @@ async function importProviderPlaylistPage(
             platform,
             item.external_id,
             userId,
-            item.canonical_url || null,
+            verification.canonical_url || item.canonical_url,
           ]
         );
       }
 
+      const [savedBefore] = await connection.execute(
+        `SELECT 1 FROM User_Saved_Tracks WHERE user_id = ? AND master_track_id = ? LIMIT 1`,
+        [userId, masterTrackId]
+      );
       await connection.execute(
         `INSERT IGNORE INTO User_Saved_Tracks (user_id, master_track_id) VALUES (?, ?)`,
         [userId, masterTrackId]
       );
+      if (savedBefore.length) duplicateCount += 1;
+      else if (outcome === 'imported_new') importedCount += 1;
+      else matchedCount += 1;
       await connection.execute(
         `INSERT IGNORE INTO User_Import_Entries
            (user_id, master_track_id, provider, source_type, external_playlist_id,
@@ -439,13 +537,34 @@ async function importProviderPlaylistPage(
     if (idempotencyKey) {
       await connection.execute(
         `INSERT INTO Import_Jobs
-           (user_id, platform, external_playlist_id, idempotency_key, checkpoint_cursor, tracks_processed, status)
-         VALUES (?, ?, ?, ?, ?, ?, 'Completed')
+           (user_id, platform, external_playlist_id, idempotency_key, checkpoint_cursor,
+            tracks_processed, imported_count, matched_count, duplicate_count, skipped_count,
+            review_queued_count, status, last_error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
          ON DUPLICATE KEY UPDATE
            checkpoint_cursor = VALUES(checkpoint_cursor),
-           tracks_processed = VALUES(tracks_processed),
-           status = 'Completed'`,
-        [userId, platform, playlistId, idempotencyKey, page.nextCursor || null, processed]
+           tracks_processed = tracks_processed + VALUES(tracks_processed),
+           imported_count = imported_count + VALUES(imported_count),
+           matched_count = matched_count + VALUES(matched_count),
+           duplicate_count = duplicate_count + VALUES(duplicate_count),
+           skipped_count = skipped_count + VALUES(skipped_count),
+           review_queued_count = review_queued_count + VALUES(review_queued_count),
+           status = VALUES(status),
+           last_error = NULL`,
+        [
+          userId,
+          platform,
+          playlistId,
+          idempotencyKey,
+          page.nextCursor || null,
+          processed,
+          importedCount,
+          matchedCount,
+          duplicateCount,
+          skippedCount,
+          reviewQueuedCount,
+          page.nextCursor ? 'Running' : 'Completed',
+        ]
       );
     }
 
@@ -465,12 +584,32 @@ async function importProviderPlaylistPage(
       status: 'Success',
       playlist_id: omniPlaylistId,
       tracks_processed: processed,
+      imported_count: importedCount,
+      matched_count: matchedCount,
+      duplicate_count: duplicateCount,
+      skipped_count: skippedCount,
+      review_queued_count: reviewQueuedCount,
+      totals: {
+        tracks_processed: previousCounts.tracks_processed + processed,
+        imported_count: previousCounts.imported_count + importedCount,
+        matched_count: previousCounts.matched_count + matchedCount,
+        duplicate_count: previousCounts.duplicate_count + duplicateCount,
+        skipped_count: previousCounts.skipped_count + skippedCount,
+        review_queued_count: previousCounts.review_queued_count + reviewQueuedCount,
+      },
       next_cursor: page.nextCursor,
       items: perItemResults,
     };
   } catch (err) {
     if (connection) {
       await connection.rollback().catch(() => {});
+    }
+    if (idempotencyKey && err.code !== 'RATE_LIMITED') {
+      await db.query(
+        `UPDATE Import_Jobs SET status = 'Failed', last_error = ?
+         WHERE user_id = ? AND idempotency_key = ?`,
+        [String(err.message || 'Import failed').slice(0, 1000), userId, idempotencyKey]
+      ).catch(() => {});
     }
     throw err;
   } finally {

@@ -261,6 +261,57 @@ router.post('/export', requireAuth, async (req, res, next) => {
   }
 });
 
+router.get('/jobs', requireAuth, async (req, res, next) => {
+  try {
+    const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 100);
+    const jobs = await db.query(
+      `SELECT job_id, platform, external_playlist_id, idempotency_key, checkpoint_cursor,
+              tracks_processed, imported_count, matched_count, duplicate_count, skipped_count,
+              review_queued_count, status, last_error, created_at, updated_at
+       FROM Import_Jobs WHERE user_id = ? ORDER BY updated_at DESC LIMIT ?`,
+      [req.user.user_id, limit]
+    );
+    return res.json({ jobs });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/jobs/:jobId/resume', requireAuth, async (req, res, next) => {
+  try {
+    const jobId = Number(req.params.jobId);
+    if (!Number.isInteger(jobId) || jobId <= 0) {
+      return res.status(400).json({ error: 'Invalid import job id' });
+    }
+    const rows = await db.query(
+      `SELECT job_id, platform, external_playlist_id, idempotency_key, checkpoint_cursor, status
+       FROM Import_Jobs WHERE job_id = ? AND user_id = ? LIMIT 1`,
+      [jobId, req.user.user_id]
+    );
+    const job = rows[0];
+    if (!job) return res.status(404).json({ error: 'Import job not found' });
+    if (job.status === 'Completed') return res.status(409).json({ error: 'Import job is already complete' });
+
+    const { adapter, accessToken } = await getValidAccessToken(req.user.user_id, job.platform);
+    const sourceList = await adapter.listUserPlaylists(accessToken);
+    const source = (sourceList.playlists || []).find(
+      (entry) => String(entry.id) === String(job.external_playlist_id)
+    );
+    const result = await importProviderPlaylistPage(
+      req.user.user_id,
+      job.platform,
+      job.external_playlist_id,
+      source?.title,
+      job.checkpoint_cursor || undefined,
+      job.idempotency_key,
+      50
+    );
+    return res.status(result.rate_limited ? 429 : 200).json({ job_id: jobId, ...result });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/:platform/playlists', requireAuth, async (req, res, next) => {
   try {
     const { platform } = req.params;

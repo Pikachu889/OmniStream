@@ -195,6 +195,89 @@ router.post('/:id/tracks', requireAuth, async (req, res, next) => {
   }
 });
 
+router.post('/:id/tracks/batch', requireAuth, async (req, res, next) => {
+  let connection;
+  try {
+    const playlistId = Number(req.params.id);
+    const rawIds = req.body?.master_track_ids;
+    if (!Number.isInteger(playlistId) || playlistId <= 0 || !Array.isArray(rawIds) || rawIds.length < 1 || rawIds.length > 100) {
+      return res.status(400).json({ error: 'Provide a valid playlist ID and 1–100 master_track_ids' });
+    }
+    const ids = [...new Set(rawIds.map(Number))];
+    if (ids.some((id) => !Number.isInteger(id) || id <= 0)) {
+      return res.status(400).json({ error: 'Every master_track_id must be a positive integer' });
+    }
+
+    connection = await db.getPool().getConnection();
+    await connection.beginTransaction();
+    const [playlists] = await connection.execute(
+      `SELECT playlist_id, owner_id FROM Playlists WHERE playlist_id = ? LIMIT 1`,
+      [playlistId]
+    );
+    const playlist = playlists[0];
+    if (!playlist) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Playlist not found' });
+    }
+    let canEdit = playlist.owner_id === req.user.user_id;
+    if (!canEdit) {
+      const [collaborators] = await connection.execute(
+        `SELECT 1 FROM Playlist_Collaborators
+         WHERE playlist_id = ? AND user_id = ? AND permission_level = 'Editor' LIMIT 1`,
+        [playlistId, req.user.user_id]
+      );
+      canEdit = collaborators.length > 0;
+    }
+    if (!canEdit) {
+      await connection.rollback();
+      return res.status(403).json({ error: 'You do not have permission to edit this playlist' });
+    }
+
+    const placeholders = ids.map(() => '?').join(', ');
+    const [validTracks] = await connection.execute(
+      `SELECT master_track_id FROM Master_Tracks
+       WHERE status = 'Active' AND master_track_id IN (${placeholders})`,
+      ids
+    );
+    if (validTracks.length !== ids.length) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'One or more tracks were not found' });
+    }
+    const [existingRows] = await connection.execute(
+      `SELECT master_track_id FROM Playlist_Tracks
+       WHERE playlist_id = ? AND master_track_id IN (${placeholders})`,
+      [playlistId, ...ids]
+    );
+    const existing = new Set(existingRows.map((row) => Number(row.master_track_id)));
+    const additions = ids.filter((id) => !existing.has(id));
+    const [orderRows] = await connection.execute(
+      `SELECT COALESCE(MAX(order_index), 0) AS max_order FROM Playlist_Tracks WHERE playlist_id = ?`,
+      [playlistId]
+    );
+    let order = Number(orderRows[0]?.max_order || 0);
+    for (const id of additions) {
+      order += 1;
+      await connection.execute(
+        `INSERT INTO Playlist_Tracks (playlist_id, master_track_id, added_by_user_id, order_index)
+         VALUES (?, ?, ?, ?)`,
+        [playlistId, id, req.user.user_id, order]
+      );
+    }
+    await connection.commit();
+    return res.status(201).json({
+      playlist_id: playlistId,
+      added_count: additions.length,
+      duplicate_count: ids.length - additions.length,
+      master_track_ids: ids,
+    });
+  } catch (err) {
+    if (connection) await connection.rollback().catch(() => {});
+    next(err);
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
 router.get('/:id/shuffle', optionalAuth, async (req, res, next) => {
   try {
     const playlistId = Number(req.params.id);

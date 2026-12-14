@@ -12,6 +12,7 @@ const playlistRoutes = require('./routes/playlists');
 const syncRoutes = require('./routes/sync');
 const catalogRoutes = require('./routes/catalog');
 const uploadRoutes = require('./routes/uploads');
+const historyRoutes = require('./routes/history');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -82,6 +83,7 @@ app.use('/api/playlists', playlistRoutes);
 app.use('/api/sync', syncRoutes);
 app.use('/api/catalog', catalogRoutes);
 app.use('/api/uploads', uploadRoutes);
+app.use('/api/history', historyRoutes);
 
 app.use((req, res) => {
   res.status(404).json({ error: 'Endpoint not found' });

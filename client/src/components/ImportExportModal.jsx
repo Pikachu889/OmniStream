@@ -4,8 +4,10 @@ import {
   fetchMyConnections,
   fetchProviderPlaylists,
   fetchProviderStatus,
+  fetchImportJobs,
   importProviderPlaylistPage,
   previewProviderPlaylist,
+  resumeImportJob,
   startProviderOAuth,
 } from '../api';
 import Dialog from './ui/Dialog';
@@ -58,6 +60,8 @@ export default function ImportExportModal({
   const [importCursor, setImportCursor] = useState('');
   const [importedItems, setImportedItems] = useState([]);
   const [importedCount, setImportedCount] = useState(0);
+  const [importJobKey, setImportJobKey] = useState('');
+  const [importJobs, setImportJobs] = useState([]);
 
   const [exportPlaylistId, setExportPlaylistId] = useState(playlists[0]?.playlist_id || '');
   const [exportApproved, setExportApproved] = useState(false);
@@ -66,6 +70,20 @@ export default function ImportExportModal({
   const [connecting, setConnecting] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
+
+  function newImportJobKey() {
+    return window.crypto?.randomUUID?.() || `import-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  }
+
+  async function refreshImportJobs() {
+    if (!authToken) return;
+    try {
+      const data = await fetchImportJobs(authToken);
+      setImportJobs(data.jobs || []);
+    } catch (err) {
+      setError(err.message || 'Import jobs could not be loaded.');
+    }
+  }
 
   useEffect(() => {
     if (!open) {
@@ -88,6 +106,11 @@ export default function ImportExportModal({
 
     let cancelled = false;
     setMetaLoading(true);
+    if (authToken) {
+      fetchImportJobs(authToken)
+        .then((data) => { if (!cancelled) setImportJobs(data.jobs || []); })
+        .catch(() => {});
+    }
 
     const statusPromise = fetchProviderStatus()
       .then((data) => {
@@ -186,6 +209,7 @@ export default function ImportExportModal({
       const list = data.playlists || [];
       setProviderPlaylists(list);
       setSelectedProviderPlaylist(list[0]?.id || '');
+      setImportJobKey(list.length ? newImportJobKey() : '');
     } catch (err) {
       setError(err.message || 'Provider playlists could not be loaded.');
     } finally {
@@ -228,12 +252,14 @@ export default function ImportExportModal({
         chosen?.title,
         authToken,
         importCursor,
-        remaining
+        remaining,
+        importJobKey
       );
       setResult(res);
       setImportedCount((count) => count + (Number(res.tracks_processed) || 0));
       setImportedItems((previous) => [...previous, ...(res.items || [])]);
       setImportCursor(res.next_cursor || res.resume_cursor || '');
+      await refreshImportJobs();
       onSynced?.();
     } catch (err) {
       if (err.payload?.resume_cursor) {
@@ -241,6 +267,24 @@ export default function ImportExportModal({
         setResult(err.payload);
       }
       setError(err.message || 'The import did not finish.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleResumeJob(job) {
+    setLoading(true);
+    setError('');
+    try {
+      const res = await resumeImportJob(job.job_id, authToken);
+      setResult(res);
+      setImportedCount((count) => Math.min(50, count + (Number(res.tracks_processed) || 0)));
+      setImportedItems((previous) => [...previous, ...(res.items || [])]);
+      await refreshImportJobs();
+      onSynced?.();
+    } catch (err) {
+      setError(err.message || 'The import job could not be resumed.');
+      await refreshImportJobs();
     } finally {
       setLoading(false);
     }
@@ -283,6 +327,7 @@ export default function ImportExportModal({
     setPlatform(nextPlatform);
     setProviderPlaylists([]);
     setSelectedProviderPlaylist('');
+    setImportJobKey('');
     setPreview(null);
     setImportCursor('');
     setImportedItems([]);
@@ -456,6 +501,7 @@ export default function ImportExportModal({
                       value={selectedProviderPlaylist}
                       onChange={(event) => {
                         setSelectedProviderPlaylist(event.target.value);
+                        setImportJobKey(newImportJobKey());
                         setImportCursor('');
                         setImportedItems([]);
                         setImportedCount(0);
@@ -587,6 +633,32 @@ export default function ImportExportModal({
             </form>
           )}
 
+          {mode === 'import' && authToken && importJobs.length > 0 && (
+            <div className="result-panel mt-3">
+              <div className="result-panel-title">
+                <span>Recent import jobs</span>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={refreshImportJobs}>Refresh</button>
+              </div>
+              <ul className="result-list">
+                {importJobs.filter((job) => job.status !== 'Completed').map((job) => (
+                  <li key={job.job_id} className="items-center gap-2">
+                    <span className="min-w-0">
+                      {job.platform} · {job.external_playlist_id}
+                      <span className="field-hint block">
+                        {job.status.replace(/_/g, ' ')} · {formatCount(job.tracks_processed)} processed · {formatCount(job.imported_count)} imported · {formatCount(job.matched_count)} matched · {formatCount(job.duplicate_count)} duplicates · {formatCount(job.skipped_count)} skipped · {formatCount(job.review_queued_count)} for review
+                      </span>
+                      {job.last_error && <span className="field-hint block text-demo">{job.last_error}</span>}
+                    </span>
+                    <button type="button" className="btn btn-secondary btn-sm" disabled={loading} onClick={() => handleResumeJob(job)}>
+                      Resume
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              {!importJobs.some((job) => job.status !== 'Completed') && <p className="field-hint">No paused or unfinished imports.</p>}
+            </div>
+          )}
+
           {error && (
             <div role="alert" className="alert alert-error mt-3">
               {error}
@@ -601,6 +673,11 @@ export default function ImportExportModal({
                   {formatCount(result.tracks_processed)} tracks processed
                 </span>
               </div>
+              {mode === 'import' && result.imported_count !== undefined && (
+                <p className="field-hint">
+                  Imported {formatCount(result.imported_count)} · matched {formatCount(result.matched_count)} · duplicates {formatCount(result.duplicate_count)} · skipped {formatCount(result.skipped_count)} · queued for review {formatCount(result.review_queued_count)}
+                </p>
+              )}
               {result.error_message && (
                 <p className="field-hint">{result.error_message}</p>
               )}

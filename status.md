@@ -1,7 +1,7 @@
 # OmniStream Project Status
 
 **Last Updated:** 2026-12-14
-**Current Phase:** Phase 14: Account-private library and provider import onboarding — code complete; database/live-provider validation pending
+**Current Phase:** Phase 14: Account library, import recovery, history, match review, and account controls — implementation complete; database/live-provider validation pending
 
 ---
 
@@ -134,12 +134,18 @@
 - `client/src/components/AuthModal.jsx`, `ImportExportModal.jsx`, `App.jsx` — new registrations open a welcome/import step, with a skip option and a route back through Import. Provider sources can be previewed; the welcome import flow caps processing at 50 tracks. Removed fixed demo/live sample titles from the home view; library summaries now derive from the signed-in account’s library.
 - `client/src/components/SearchBar.jsx`, `SearchResultsView.jsx`, `TrackList.jsx` — track actions include Save to library for live provider results and a separate Add to playlist action. Imported library tracks reuse their existing `master_track_id`; saves refresh the library.
 - `db/08_user_import_sources.sql` — adds `User_Import_Entries` to retain provider, source type, playlist ID/title, provider track ID/URL, and import timestamp for each user-owned entry. `scripts/migrate-db.js` includes this migration.
-- **Database migration required:** Yes. Configure the target database in `.env`, back it up, then run `npm run db:migrate` from the repository root. This applies any pending migrations, including `db/08_user_import_sources.sql`. The migration has not been run against a live database in this work session.
-- **Verification:** `npm test` — 32/32 passing; `cd client && npm run build` — clean production bundle; backend syntax checks and `git diff --check` pass. Provider-account end-to-end testing and applying the migration to the target database remain outstanding.
+- `src/backend/services/providerSyncService.js`, `src/backend/routes/sync.js`, `client/src/components/ImportExportModal.jsx` — verify imported provider items before marking sources available, report imported/matched/duplicate/skipped/review counts, list recent jobs, resume paused/failed jobs, and return the committed checkpoint rather than re-importing a stale page on idempotent retry.
+- `src/backend/routes/tracks.js`, `client/src/components/TrackList.jsx`, `client/src/App.jsx` — add saved/all library scope, text/genre/playability filters, sorting, multi-select, saved-track removal, batch playlist additions, source availability display, and source switching.
+- `src/backend/routes/history.js`, `client/src/components/HistoryPanel.jsx`, `client/src/App.jsx` — record authenticated OmniStream listening sessions in `Listening_History` and show recent plays and aggregate stats separately from provider history.
+- `src/backend/routes/catalog.js`, `client/src/components/MatchReviewModal.jsx` — allow the importing user to merge, keep separate, or dismiss ambiguous match reviews; provider sources are verified before resolution.
+- `src/backend/routes/auth.js`, `client/src/components/AccountDataModal.jsx` — add provider disconnect, imported-data removal, and confirmed account deletion with upload-file cleanup and user-scoped cleanup of reviews/jobs/history.
+- `db/09_account_features.sql` — adds detailed import count columns, provider URL and match-review statuses; `scripts/migrate-db.js` includes this migration.
+- **Database migration required:** Yes. Configure the target database in `.env`, take a backup, then run `npm run db:migrate` from the repository root. This applies pending migrations, including `db/08_user_import_sources.sql` and `db/09_account_features.sql` (as well as any earlier unrecorded migrations). These migrations have not been run against the target database in this work session.
+- **Verification:** `npm test` — 33/33 passing, including mocked import-source verification and Phase 14 listening-history ownership/account-deletion checks; `cd client && npm run build` — clean production bundle; backend and updated test syntax checks pass. Live provider-account testing and applying migrations to the target database remain outstanding.
 
 ## Post-Phase Readiness: Recommended Next Work
 
-The roadmap features are implemented, but a code-complete phase is not the same as a live-provider or production acceptance run. Status of the readiness items as of 2026-12-09:
+The roadmap features are implemented, but a code-complete phase is not the same as a live-provider or production acceptance run. Status of the readiness items as of 2026-12-14:
 
 1. ~~**Update Spotify playlist API paths.**~~ **Done.** `spotifyAdapter.js` reads playlist items via `GET /v1/playlists/{id}/items` and writes via `POST /v1/playlists/{id}/items` (the `/tracks` endpoints are no longer referenced anywhere in `src/`).
 2. **Run credential-backed end-to-end checks.** Still open — `npm run verify:live` (`scripts/verify-providers-live.js`) exercises real search + `verifySource` per provider but currently reports `SKIPPED` for all three because `.env` has no `SPOTIFY_*`, `YOUTUBE_*`, or `SOUNDCLOUD_*` credentials. With credentials it covers search/embed/playability only; OAuth connect/refresh/disconnect, playlist preview/import, and export still need a manual or scripted live run against a real account and database.

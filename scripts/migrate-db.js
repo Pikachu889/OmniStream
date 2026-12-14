@@ -10,6 +10,7 @@ const MIGRATIONS = [
   'db/06_local_uploads.sql',
   'db/07_jobs_idempotency_audit.sql',
   'db/08_user_import_sources.sql',
+  'db/09_account_features.sql',
 ];
 
 async function main() {

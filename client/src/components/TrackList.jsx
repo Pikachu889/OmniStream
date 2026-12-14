@@ -62,6 +62,11 @@ export default function TrackList({
   onPlayNext,
   onAddToQueue,
   onRequestAddToPlaylist,
+  playlists = [],
+  scope = 'saved',
+  onScopeChange,
+  onRemoveSaved,
+  onBatchAddToPlaylist,
   onRetry,
   onUpload,
   onImport,
@@ -70,6 +75,10 @@ export default function TrackList({
 }) {
   const [filterMode, setFilterMode] = useState('all');
   const [filterText, setFilterText] = useState('');
+  const [genreFilter, setGenreFilter] = useState('');
+  const [sortMode, setSortMode] = useState('title');
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [bulkPlaylistId, setBulkPlaylistId] = useState('');
 
   const sourceTotal = tracks.reduce(
     (total, track) => total + (Number(track.available_sources) || 0),
@@ -77,17 +86,25 @@ export default function TrackList({
   );
   const fixtureCatalog = tracks.length > 0 && tracks.every((track) => isDbTrue(track.is_demo));
 
+  const genres = useMemo(() => [...new Set(tracks.map((track) => track.genre_name).filter(Boolean))].sort(), [tracks]);
   const filteredTracks = useMemo(() => {
     const q = filterText.trim().toLowerCase();
-    return tracks.filter((track) => {
+    const result = tracks.filter((track) => {
       if (filterMode === 'playable' && (Number(track.available_sources) || 0) <= 0) return false;
       if (filterMode === 'non-demo' && isDbTrue(track.is_demo)) return false;
       if (filterMode === 'demo' && !isDbTrue(track.is_demo)) return false;
+      if (genreFilter && track.genre_name !== genreFilter) return false;
       if (!q) return true;
       const hay = `${track.title || ''} ${track.artists || ''} ${track.album_title || ''} ${track.genre_name || ''}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [tracks, filterMode, filterText]);
+    return result.sort((a, b) => {
+      if (sortMode === 'artist') return String(a.artists || '').localeCompare(String(b.artists || ''));
+      if (sortMode === 'duration') return Number(a.duration_seconds || 0) - Number(b.duration_seconds || 0);
+      if (sortMode === 'recent') return Number(b.master_track_id) - Number(a.master_track_id);
+      return String(a.title || '').localeCompare(String(b.title || ''));
+    });
+  }, [tracks, filterMode, filterText, genreFilter, sortMode]);
 
   return (
     <section id="library" aria-labelledby="library-title" className="center-inner">
@@ -186,33 +203,45 @@ export default function TrackList({
       {!loading && !error && tracks.length > 0 && (
         <>
           <div className="library-toolbar">
-            <div className="chip-row" role="group" aria-label="Filter library tracks">
-              {FILTER_OPTIONS.map((opt) => (
-                <button
-                  key={opt.key}
-                  type="button"
-                  className="chip"
-                  aria-pressed={filterMode === opt.key}
-                  onClick={() => setFilterMode(opt.key)}
-                >
-                  {opt.label}
+            <div className="chip-row" role="group" aria-label="Library scope">
+              {['all', 'saved'].map((value) => (
+                <button key={value} type="button" className="chip" aria-pressed={scope === value}
+                  onClick={() => { setSelectedIds([]); onScopeChange?.(value); }}>
+                  {value === 'all' ? 'All' : 'Saved'}
                 </button>
               ))}
             </div>
-
-            <div>
-              <label htmlFor="library-filter-text" className="visually-hidden">
-                Filter tracks in library
-              </label>
-              <input
-                id="library-filter-text"
-                type="search"
-                value={filterText}
-                onChange={(e) => setFilterText(e.target.value)}
-                placeholder="Filter library…"
-                className="library-filter-input"
-              />
+            <div className="chip-row" role="group" aria-label="Filter library tracks">
+              {FILTER_OPTIONS.map((opt) => (
+                <button key={opt.key} type="button" className="chip" aria-pressed={filterMode === opt.key}
+                  onClick={() => setFilterMode(opt.key)}>{opt.label}</button>
+              ))}
             </div>
+            <div className="flex flex-wrap gap-2">
+              <label className="visually-hidden" htmlFor="library-filter-genre">Filter by genre</label>
+              <select id="library-filter-genre" className="field" value={genreFilter} onChange={(event) => setGenreFilter(event.target.value)}>
+                <option value="">All genres</option>
+                {genres.map((genre) => <option key={genre} value={genre}>{genre}</option>)}
+              </select>
+              <label className="visually-hidden" htmlFor="library-sort">Sort tracks</label>
+              <select id="library-sort" className="field" value={sortMode} onChange={(event) => setSortMode(event.target.value)}>
+                <option value="title">Title</option><option value="artist">Artist</option><option value="duration">Duration</option><option value="recent">Recently added</option>
+              </select>
+              <label className="visually-hidden" htmlFor="library-filter-text">Filter tracks in library</label>
+              <input id="library-filter-text" type="search" value={filterText} onChange={(e) => setFilterText(e.target.value)} placeholder="Filter library…" className="library-filter-input" />
+            </div>
+            {selectedIds.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 w-full">
+                <span className="field-hint">{selectedIds.length} selected</span>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => onRemoveSaved?.(selectedIds)} disabled={!tracks.some((track) => selectedIds.includes(Number(track.master_track_id)) && isDbTrue(track.is_saved))}>Remove saved</button>
+                <select className="field" aria-label="Choose playlist for selected tracks" value={bulkPlaylistId} onChange={(event) => setBulkPlaylistId(event.target.value)}>
+                  <option value="">Choose playlist…</option>
+                  {playlists.map((playlist) => <option key={playlist.playlist_id} value={playlist.playlist_id}>{playlist.title}</option>)}
+                </select>
+                <button type="button" className="btn btn-primary btn-sm" disabled={!bulkPlaylistId} onClick={async () => { await onBatchAddToPlaylist?.(selectedIds, Number(bulkPlaylistId)); setSelectedIds([]); }}>Add selected</button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedIds([])}>Clear selection</button>
+              </div>
+            )}
           </div>
 
           {fixtureCatalog && (
@@ -261,6 +290,14 @@ export default function TrackList({
                     <li key={track.master_track_id}>
                       <div className={`track-row ${isActive ? 'is-active' : ''}`}>
                         <div className="track-index-cell">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${track.title}`}
+                            checked={selectedIds.includes(Number(track.master_track_id))}
+                            onChange={(event) => setSelectedIds((previous) => event.target.checked
+                              ? [...new Set([...previous, Number(track.master_track_id)])]
+                              : previous.filter((id) => id !== Number(track.master_track_id)))}
+                          />
                           {isActive ? (
                             <SignalBars />
                           ) : (

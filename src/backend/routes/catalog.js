@@ -5,6 +5,7 @@ const { getSearchTrie } = require('../services/dsaRegistry');
 const { ADAPTERS } = require('../providers');
 const { optionalAuth, requireAuth } = require('../middleware/auth');
 const { findBestCandidateMatch } = require('../services/trackMatcher');
+const { verifyPlatformSourceRow } = require('../services/playbackResolver');
 
 const router = express.Router();
 
@@ -282,16 +283,158 @@ router.post('/save', requireAuth, async (req, res, next) => {
 router.get('/review-queue', requireAuth, async (req, res, next) => {
   try {
     const rows = await db.query(
-      `SELECT review_id, candidate_master_track_id, provider, external_id,
-              title, artists, duration_ms, match_score, status, created_at
-       FROM Match_Review_Queue
-       WHERE user_id = ? AND status = 'Pending'
-       ORDER BY created_at DESC`,
+      `SELECT mr.review_id, mr.candidate_master_track_id, mt.title AS candidate_title,
+              mr.provider, mr.external_id, mr.provider_url, mr.title, mr.artists,
+              mr.duration_ms, mr.match_score, mr.status, mr.created_at
+       FROM Match_Review_Queue mr
+       INNER JOIN Master_Tracks mt ON mt.master_track_id = mr.candidate_master_track_id
+       WHERE mr.user_id = ? AND mr.status = 'Pending'
+       ORDER BY mr.created_at DESC`,
       [req.user.user_id]
     );
     return res.json({ items: rows });
   } catch (err) {
     next(err);
+  }
+});
+
+router.post('/review-queue/:reviewId/resolve', requireAuth, async (req, res, next) => {
+  let connection;
+  try {
+    const reviewId = Number(req.params.reviewId);
+    const action = String(req.body?.action || '');
+    if (!Number.isInteger(reviewId) || reviewId <= 0 || !['merge', 'separate', 'dismiss'].includes(action)) {
+      return res.status(400).json({ error: 'Use a valid review id and action: merge, separate, or dismiss' });
+    }
+    const [reviewRows] = await db.getPool().execute(
+      `SELECT * FROM Match_Review_Queue WHERE review_id = ? AND user_id = ? AND status = 'Pending' LIMIT 1`,
+      [reviewId, req.user.user_id]
+    );
+    const review = reviewRows[0];
+    if (!review) return res.status(404).json({ error: 'Pending match review not found' });
+
+    connection = await db.getPool().getConnection();
+    await connection.beginTransaction();
+    const [lockedRows] = await connection.execute(
+      `SELECT * FROM Match_Review_Queue
+       WHERE review_id = ? AND user_id = ? AND status = 'Pending' FOR UPDATE`,
+      [reviewId, req.user.user_id]
+    );
+    if (!lockedRows.length) {
+      await connection.rollback();
+      return res.status(409).json({ error: 'This match review was already resolved' });
+    }
+
+    if (action === 'dismiss') {
+      await connection.execute(
+        `UPDATE Match_Review_Queue SET status = 'Rejected' WHERE review_id = ? AND user_id = ?`,
+        [reviewId, req.user.user_id]
+      );
+      await connection.commit();
+      return res.json({ review_id: reviewId, action, resolved: true });
+    }
+
+    const canonicalUrl = review.provider_url || (
+      review.provider === 'Spotify' ? `https://open.spotify.com/track/${encodeURIComponent(review.external_id)}`
+        : review.provider === 'YouTube' ? `https://www.youtube.com/watch?v=${encodeURIComponent(review.external_id)}`
+          : null
+    );
+    if (!canonicalUrl) {
+      await connection.rollback();
+      return res.status(422).json({ error: 'A real provider URL is required before resolving this source' });
+    }
+    const verified = await verifyPlatformSourceRow({
+      platform: review.provider,
+      external_track_id: review.external_id,
+      stream_uri: canonicalUrl,
+    });
+    if (!verified?.playable) {
+      await connection.rollback();
+      return res.status(422).json({ error: verified?.reason || 'Provider source is unavailable' });
+    }
+
+    let masterTrackId;
+    if (action === 'separate') {
+      const [genres] = await connection.execute(`SELECT genre_id FROM Genres WHERE genre_name = 'Electronic' LIMIT 1`);
+      let genreId = genres[0]?.genre_id;
+      if (!genreId) {
+        const [genreResult] = await connection.execute(`INSERT INTO Genres (genre_name) VALUES ('Electronic')`);
+        genreId = genreResult.insertId;
+      }
+      const [created] = await connection.execute(
+        `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, status, is_demo)
+         VALUES (?, ?, ?, 'Active', FALSE)`,
+        [genreId, review.title, Math.max(Math.round((Number(review.duration_ms) || 0) / 1000), 1)]
+      );
+      masterTrackId = created.insertId;
+      await ensureCatalogTrackArtists(connection, masterTrackId, String(review.artists || '').split(',').map((name) => name.trim()).filter(Boolean));
+    } else {
+      masterTrackId = Number(req.body?.master_track_id) || Number(review.candidate_master_track_id);
+      const [targets] = await connection.execute(
+        `SELECT master_track_id FROM Master_Tracks
+         WHERE master_track_id = ? AND status = 'Active' AND is_demo = FALSE LIMIT 1`,
+        [masterTrackId]
+      );
+      if (!targets.length) {
+        await connection.rollback();
+        return res.status(404).json({ error: 'Merge target not found or is a demo track' });
+      }
+    }
+
+    const [sourceRows] = await connection.execute(
+      `SELECT source_id, master_track_id FROM Platform_Sources
+       WHERE platform = ? AND external_track_id = ? LIMIT 1`,
+      [review.provider, review.external_id]
+    );
+    let sourceId = sourceRows[0]?.source_id;
+    if (sourceId) {
+      if (action === 'separate' && Number(sourceRows[0].master_track_id) !== masterTrackId) {
+        await connection.rollback();
+        return res.status(409).json({ error: 'This provider ID is already linked to another catalog track; merge it instead' });
+      }
+      if (action === 'merge') masterTrackId = Number(sourceRows[0].master_track_id);
+      await connection.execute(
+        `UPDATE Platform_Sources SET is_available = TRUE, last_verified_at = NOW()
+         WHERE source_id = ?`,
+        [sourceId]
+      );
+    } else {
+      const [sourceResult] = await connection.execute(
+        `INSERT INTO Platform_Sources (master_track_id, platform, external_track_id, stream_uri, is_available)
+         VALUES (?, ?, ?, ?, TRUE)`,
+        [masterTrackId, review.provider, review.external_id, verified.canonical_url || canonicalUrl]
+      );
+      sourceId = sourceResult.insertId;
+      await connection.execute(
+        `INSERT INTO Source_Provenance
+           (source_id, master_track_id, provider, external_id, origin_type, imported_by_user_id, rights_attribution_url)
+         VALUES (?, ?, ?, ?, 'user_import', ?, ?)`,
+        [sourceId, masterTrackId, review.provider, review.external_id, req.user.user_id, verified.canonical_url || canonicalUrl]
+      );
+    }
+    await connection.execute(
+      `INSERT IGNORE INTO User_Saved_Tracks (user_id, master_track_id) VALUES (?, ?)`,
+      [req.user.user_id, masterTrackId]
+    );
+    await connection.execute(
+      `INSERT IGNORE INTO User_Import_Entries
+         (user_id, master_track_id, provider, source_type, external_track_id, provider_url)
+       VALUES (?, ?, ?, 'match_review', ?, ?)`,
+      [req.user.user_id, masterTrackId, review.provider, review.external_id, verified.canonical_url || canonicalUrl]
+    );
+    await connection.execute(
+      `UPDATE Match_Review_Queue SET status = ?, candidate_master_track_id = ?
+       WHERE review_id = ? AND user_id = ?`,
+      [action === 'separate' ? 'Kept_Separate' : 'Merged', masterTrackId, reviewId, req.user.user_id]
+    );
+    await connection.commit();
+    getSearchTrie(true).catch(() => {});
+    return res.json({ review_id: reviewId, action, master_track_id: masterTrackId, resolved: true });
+  } catch (err) {
+    if (connection) await connection.rollback().catch(() => {});
+    next(err);
+  } finally {
+    if (connection) connection.release();
   }
 });
 

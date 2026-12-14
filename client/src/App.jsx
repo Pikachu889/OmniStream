@@ -3,7 +3,11 @@ import {
   fetchPlaylistDetail,
   fetchPlaylists,
   fetchSmartShuffle,
-  fetchTracks,
+  fetchSavedTracks,
+  fetchTrackSources,
+  removeSavedTrack,
+  addTracksToPlaylistBatch,
+  recordListeningHistory,
   addTrackToPlaylist,
   fetchTrackStream,
   fetchUsers,
@@ -23,6 +27,9 @@ import ImportExportModal from './components/ImportExportModal';
 import BlendDialog from './components/BlendDialog';
 import UploadModal from './components/UploadModal';
 import AuthModal from './components/AuthModal';
+import HistoryPanel from './components/HistoryPanel';
+import MatchReviewModal from './components/MatchReviewModal';
+import AccountDataModal from './components/AccountDataModal';
 import { HomeIcon, LibraryIcon, SearchIcon, SyncIcon } from './components/ui/Icons';
 import { buildArtistDiscographies } from './lib/artists';
 import { useLocalUploadSrc } from './lib/useLocalUploadSrc';
@@ -49,6 +56,8 @@ function loadStoredAuth() {
 
 export default function App() {
   const [tracks, setTracks] = useState([]);
+  const [libraryScope, setLibraryScope] = useState('saved');
+  const [trackSources, setTrackSources] = useState([]);
   const [tracksLoading, setTracksLoading] = useState(true);
   const [tracksError, setTracksError] = useState('');
 
@@ -109,6 +118,9 @@ export default function App() {
   const [blendTargetUserId, setBlendTargetUserId] = useState('');
   const [uploadOpen, setUploadOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [matchReviewOpen, setMatchReviewOpen] = useState(false);
+  const [accountDataOpen, setAccountDataOpen] = useState(false);
   const [playlistTrack, setPlaylistTrack] = useState(null);
 
   const { localAudioSrc, localNotice } = useLocalUploadSrc(activeTrack, stream, authToken);
@@ -147,7 +159,7 @@ export default function App() {
     [navIndex]
   );
 
-  const loadLibrary = useCallback(async () => {
+  const loadLibrary = useCallback(async (scope = libraryScope) => {
     setTracksLoading(Boolean(authToken));
     setTracksError('');
     if (!authToken) {
@@ -156,14 +168,14 @@ export default function App() {
       return;
     }
     try {
-      const data = await fetchTracks(100, authToken);
+      const data = await fetchSavedTracks(authToken, scope, 200);
       setTracks(data.tracks || []);
     } catch (err) {
       setTracksError(err.message);
     } finally {
       setTracksLoading(false);
     }
-  }, [authToken]);
+  }, [authToken, libraryScope]);
 
   const loadPlaylists = useCallback(async () => {
     setPlaylistsLoading(Boolean(authToken));
@@ -190,6 +202,22 @@ export default function App() {
       .then((d) => setUsers(d.users || []))
       .catch(() => {});
   }, [loadLibrary, loadPlaylists]);
+
+  useEffect(() => {
+    if (!authToken || !isPlaying || !activeTrack?.master_track_id || !stream?.platform) return undefined;
+    let listenedSeconds = 0;
+    const timer = window.setInterval(() => { listenedSeconds += 5; }, 5000);
+    return () => {
+      window.clearInterval(timer);
+      if (listenedSeconds > 0) {
+        recordListeningHistory({
+          master_track_id: activeTrack.master_track_id,
+          source_used: stream.platform,
+          duration_listened_seconds: listenedSeconds,
+        }, authToken).catch(() => {});
+      }
+    };
+  }, [authToken, isPlaying, activeTrack?.master_track_id, stream?.platform]);
 
   const fetchDetailForId = useCallback(
     async (playlistId) => {
@@ -277,6 +305,7 @@ export default function App() {
   function handleAuthenticated(data, isNewAccount = false) {
     setTracks([]);
     setPlaylists([]);
+    setLibraryScope('saved');
     setAuth(data);
     try {
       localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(data));
@@ -293,6 +322,8 @@ export default function App() {
   function handleSignOut() {
     setTracks([]);
     setPlaylists([]);
+    setLibraryScope('saved');
+    setTrackSources([]);
     setAuth(null);
     setPlaylistTrack(null);
     try {
@@ -310,6 +341,12 @@ export default function App() {
 
       if (track._kind === 'live') {
         setActiveTrack(track);
+        setTrackSources([{
+          platform: track.provider,
+          external_track_id: track.external_id,
+          canonical_url: track.canonical_url,
+          is_available: track.playable !== false,
+        }]);
         setStreamLoading(false);
         setStreamError('');
         setStream({
@@ -328,9 +365,14 @@ export default function App() {
       const platformToUse =
         platformOverride !== undefined ? platformOverride : preferredPlatform;
       setActiveTrack(track);
+      setTrackSources([]);
       setStreamLoading(true);
       setStreamError('');
       try {
+        if (authToken && track.master_track_id) {
+          const sourceData = await fetchTrackSources(track.master_track_id, authToken);
+          setTrackSources(sourceData.sources || []);
+        }
         const resolved = await fetchTrackStream(
           track.master_track_id,
           platformToUse
@@ -347,7 +389,7 @@ export default function App() {
         setStreamLoading(false);
       }
     },
-    [preferredPlatform]
+    [preferredPlatform, authToken]
   );
 
   function handlePlayTrackDirect(track) {
@@ -364,6 +406,28 @@ export default function App() {
     if (next.activeTrack) {
       resolveAndPlay(next.activeTrack);
     }
+  }
+
+  function handleLibraryScopeChange(scope) {
+    setLibraryScope(scope);
+    loadLibrary(scope);
+  }
+
+  async function handleRemoveSavedTracks(trackIds) {
+    const savedIds = trackIds.filter((trackId) => tracks.some(
+      (track) => Number(track.master_track_id) === Number(trackId) && (track.is_saved === true || track.is_saved === 1 || track.is_saved === '1')
+    ));
+    if (!savedIds.length) return;
+    await Promise.all(savedIds.map((trackId) => removeSavedTrack(trackId, authToken)));
+    setTracks((previous) => previous.filter((track) => !savedIds.includes(Number(track.master_track_id))));
+    await loadLibrary(libraryScope);
+  }
+
+  async function handleBatchAddToPlaylist(trackIds, playlistId) {
+    if (!playlistId || !trackIds.length) return;
+    await addTracksToPlaylistBatch(playlistId, trackIds, authToken);
+    await loadPlaylists();
+    if (activeView === 'playlist' && selectedPlaylistId === Number(playlistId)) await fetchDetailForId(selectedPlaylistId);
   }
 
   function handlePlayNext(track) {
@@ -562,6 +626,9 @@ export default function App() {
         }}
         onOpenUpload={() => setUploadOpen(true)}
         onOpenSync={() => openSyncModal('import')}
+        onOpenHistory={() => setHistoryOpen(true)}
+        onOpenMatchReview={() => setMatchReviewOpen(true)}
+        onOpenAccountData={() => setAccountDataOpen(true)}
       />
 
       <div className="shell-body">
@@ -633,6 +700,11 @@ export default function App() {
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
               onRequestAddToPlaylist={requestAddToPlaylist}
+              playlists={playlists.filter((playlist) => ['Owner', 'Editor'].includes(playlist.user_permission))}
+              scope={libraryScope}
+              onScopeChange={handleLibraryScopeChange}
+              onRemoveSaved={handleRemoveSavedTracks}
+              onBatchAddToPlaylist={handleBatchAddToPlaylist}
               onRetry={loadLibrary}
               onUpload={() => setUploadOpen(true)}
               onImport={() => openSyncModal('import')}
@@ -707,6 +779,7 @@ export default function App() {
           localAudioSrc={localAudioSrc}
           localNotice={localNotice}
           preferredPlatform={preferredPlatform}
+          sources={trackSources}
           onChangePlatform={handleChangePlatform}
           onUseAutoSource={() => handleChangePlatform('')}
           queue={queueState.queue}
@@ -830,6 +903,27 @@ export default function App() {
         playlists={playlists.filter((playlist) => ['Owner', 'Editor'].includes(playlist.user_permission))}
         onClose={() => setPlaylistTrack(null)}
         onAddTrack={handleAddTrackToPlaylist}
+      />
+
+      <HistoryPanel
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        token={authToken}
+        onPlayTrack={handlePlayTrackDirect}
+      />
+
+      <MatchReviewModal
+        open={matchReviewOpen}
+        onClose={() => setMatchReviewOpen(false)}
+        token={authToken}
+        onResolved={() => loadLibrary()}
+      />
+
+      <AccountDataModal
+        open={accountDataOpen}
+        onClose={() => setAccountDataOpen(false)}
+        token={authToken}
+        onDeleted={handleSignOut}
       />
 
       <AuthModal

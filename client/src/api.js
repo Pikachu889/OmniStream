@@ -40,6 +40,33 @@ export function fetchTracks(limit = 50, token) {
   });
 }
 
+export function fetchSavedTracks(token, scope = 'saved', limit = 200) {
+  return request(`/api/tracks/saved?scope=${encodeURIComponent(scope)}&limit=${limit}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function removeSavedTrack(trackId, token) {
+  return request(`/api/tracks/saved/${encodeURIComponent(trackId)}`, {
+    method: 'DELETE',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function fetchTrackSources(trackId, token) {
+  return request(`/api/tracks/${encodeURIComponent(trackId)}/sources`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function addTracksToPlaylistBatch(playlistId, trackIds, token) {
+  return request(`/api/playlists/${encodeURIComponent(playlistId)}/tracks/batch`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ master_track_ids: trackIds }),
+  });
+}
+
 export function fetchTrackStream(trackId, platform = '') {
   const qs = platform ? `?platform=${encodeURIComponent(platform)}` : '';
   return request(`/api/tracks/${trackId}/stream${qs}`);
@@ -152,7 +179,7 @@ export function previewProviderPlaylist(platform, playlistId, token, cursor = ''
   });
 }
 
-export function importProviderPlaylistPage(platform, playlistId, title, token, cursor = '', limit = 25) {
+export function importProviderPlaylistPage(platform, playlistId, title, token, cursor = '', limit = 25, idempotencyKey = '') {
   return request(`/api/sync/${encodeURIComponent(platform)}/import-page`, {
     method: 'POST',
     headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -161,7 +188,22 @@ export function importProviderPlaylistPage(platform, playlistId, title, token, c
       title: title || undefined,
       cursor: cursor || undefined,
       limit,
+      idempotency_key: idempotencyKey || undefined,
     }),
+  });
+}
+
+export function fetchImportJobs(token) {
+  return request('/api/sync/jobs?limit=30', {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function resumeImportJob(jobId, token) {
+  return request(`/api/sync/jobs/${encodeURIComponent(jobId)}/resume`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({}),
   });
 }
 
@@ -191,6 +233,57 @@ export async function uploadAudioFile(file, { title, durationSeconds }, token) {
     throw new Error(data.error || `Upload failed (${res.status})`);
   }
   return data;
+}
+
+export function recordListeningHistory(payload, token) {
+  return request('/api/history', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchListeningHistory(token, limit = 30) {
+  return request(`/api/history/recent?limit=${limit}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function fetchMatchReviewQueue(token) {
+  return request('/api/catalog/review-queue', {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function resolveMatchReview(reviewId, action, token, masterTrackId) {
+  return request(`/api/catalog/review-queue/${encodeURIComponent(reviewId)}/resolve`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ action, master_track_id: masterTrackId }),
+  });
+}
+
+export function deleteImportedAccountData(token) {
+  return request('/api/auth/me/imported-data', {
+    method: 'DELETE',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ confirm: true }),
+  });
+}
+
+export function deleteAccount(token) {
+  return request('/api/auth/me', {
+    method: 'DELETE',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ confirm: true }),
+  });
+}
+
+export function disconnectProvider(platform, token) {
+  return request(`/api/auth/${encodeURIComponent(platform)}`, {
+    method: 'DELETE',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
 }
 
 export function createStreamTicket(uploadId, token) {

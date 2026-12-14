@@ -62,6 +62,87 @@ router.get('/', requireAuth, async (req, res, next) => {
   }
 });
 
+router.get('/saved', requireAuth, async (req, res, next) => {
+  try {
+    const scope = req.query.scope === 'all' ? 'all' : 'saved';
+    const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 200);
+    const rows = await db.query(
+      `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.total_plays, mt.is_demo,
+              g.genre_name, al.title AS album_title, al.cover_art_url,
+              GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
+              COUNT(DISTINCT CASE WHEN ps.is_available = TRUE THEN ps.source_id END) AS available_sources,
+              EXISTS(SELECT 1 FROM User_Saved_Tracks saved
+                     WHERE saved.user_id = ? AND saved.master_track_id = mt.master_track_id) AS is_saved,
+              GROUP_CONCAT(DISTINCT CONCAT(ip.provider, ': ', COALESCE(ip.external_playlist_title, ip.source_type))
+                ORDER BY ip.imported_at DESC SEPARATOR ' · ') AS import_origins
+       FROM Master_Tracks mt
+       INNER JOIN Genres g ON g.genre_id = mt.genre_id
+       LEFT JOIN Albums al ON al.album_id = mt.album_id
+       LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
+       LEFT JOIN Artists a ON a.artist_id = ta.artist_id
+       LEFT JOIN Platform_Sources ps ON ps.master_track_id = mt.master_track_id
+       LEFT JOIN User_Import_Entries ip
+         ON ip.user_id = ? AND ip.master_track_id = mt.master_track_id
+       WHERE mt.status = 'Active' AND mt.is_demo = FALSE
+         AND (
+           EXISTS(SELECT 1 FROM User_Saved_Tracks saved
+                  WHERE saved.user_id = ? AND saved.master_track_id = mt.master_track_id)
+           OR (? = 'all' AND EXISTS (
+             SELECT 1 FROM Playlist_Tracks pt
+             INNER JOIN Playlists p ON p.playlist_id = pt.playlist_id
+             LEFT JOIN Playlist_Collaborators pc
+               ON pc.playlist_id = p.playlist_id AND pc.user_id = ?
+             WHERE pt.master_track_id = mt.master_track_id
+               AND (p.owner_id = ? OR pc.user_id IS NOT NULL)
+           ))
+         )
+       GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, mt.total_plays, mt.is_demo,
+                g.genre_name, al.title, al.cover_art_url
+       ORDER BY mt.title ASC
+       LIMIT ?`,
+      [req.user.user_id, req.user.user_id, req.user.user_id, scope, req.user.user_id, req.user.user_id, limit]
+    );
+    return res.json({ tracks: rows, scope });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/saved/:trackId', requireAuth, async (req, res, next) => {
+  try {
+    const trackId = Number(req.params.trackId);
+    if (!Number.isInteger(trackId) || trackId <= 0) {
+      return res.status(400).json({ error: 'Invalid track id' });
+    }
+    const result = await db.query(
+      `DELETE FROM User_Saved_Tracks WHERE user_id = ? AND master_track_id = ?`,
+      [req.user.user_id, trackId]
+    );
+    if (!result.affectedRows) return res.status(404).json({ error: 'Saved track not found' });
+    return res.json({ removed: true, master_track_id: trackId });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:id/sources', requireAuth, async (req, res, next) => {
+  try {
+    const trackId = Number(req.params.id);
+    if (!Number.isInteger(trackId) || trackId <= 0) {
+      return res.status(400).json({ error: 'Invalid track id' });
+    }
+    const rows = await db.query(
+      `SELECT source_id, master_track_id, platform, external_track_id,
+              stream_uri AS canonical_url, is_available, last_verified_at
+       FROM Platform_Sources WHERE master_track_id = ? ORDER BY source_id ASC`,
+      [trackId]
+    );
+    return res.json({ master_track_id: trackId, sources: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/:id/stream', async (req, res, next) => {
   try {
     const trackId = Number(req.params.id);

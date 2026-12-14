@@ -20,6 +20,7 @@ export default function AudioPlayer({
   localAudioSrc,
   localNotice,
   preferredPlatform,
+  sources = [],
   onChangePlatform,
   rightPanelMode,
   stageExpanded,
@@ -40,6 +41,8 @@ export default function AudioPlayer({
     stream?.canonical_url ||
     (stream?.stream_uri?.startsWith('http') ? stream.stream_uri : null);
   const artists = displayArtists(track?.artists);
+  const sourceOptions = [...new Map(sources.map((source) => [source.platform, source])).values()];
+  const sourceIsAvailable = (source) => source?.is_available === true || source?.is_available === 1 || source?.is_available === '1';
 
   let statusText = 'Choose a track to start listening.';
   let statusTone = '';
@@ -139,10 +142,12 @@ export default function AudioPlayer({
             disabled={!track}
           >
             <option value="">Auto source</option>
-            <option value="Spotify">Spotify</option>
-            <option value="YouTube">YouTube</option>
-            <option value="SoundCloud">SoundCloud</option>
-            <option value="Local_Upload">Local upload</option>
+            {sourceOptions.map((source) => (
+              <option key={source.platform} value={source.platform} disabled={!sourceIsAvailable(source)}>
+                {source.platform.replace('_', ' ')}{sourceIsAvailable(source) ? '' : ' · unavailable'}
+              </option>
+            ))}
+            {sourceOptions.length === 0 && <option value={platform} disabled>{platform || 'No source'} · unavailable</option>}
           </select>
 
           <button

@@ -26,7 +26,7 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
         return [[{ max_idx: importedPlaylistTracks.length }], []];
       }
       if (q.includes('FROM Platform_Sources')) {
-        if (params[1] === 'sp_t1') return [[{ master_track_id: 1 }], []];
+        if (params[1] === '1234567890123456789012') return [[{ master_track_id: 1 }], []];
         return [[], []];
       }
       if (q.includes('SELECT master_track_id FROM Master_Tracks WHERE isrc_code')) {
@@ -78,7 +78,7 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
         ];
       }
       if (q.includes('FROM Platform_Sources')) {
-        if (params[1] === 'sp_t1') return [[{ master_track_id: 1 }], []];
+        if (params[1] === '1234567890123456789012') return [[{ master_track_id: 1 }], []];
         return [[], []];
       }
       if (q.includes('SELECT master_track_id FROM Master_Tracks WHERE isrc_code')) {
@@ -118,6 +118,23 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
     const u = String(url);
     if (u.startsWith('http://127.0.0.1:')) return originalFetch(url, opts);
 
+    if (u === 'https://accounts.spotify.com/api/token') {
+      return new Response(JSON.stringify({ access_token: 'sp_app_token', token_type: 'Bearer', expires_in: 3600 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.startsWith('https://api.spotify.com/v1/tracks/')) {
+      const id = u.split('/').pop();
+      return new Response(JSON.stringify({
+        id,
+        is_playable: true,
+        external_urls: { spotify: `https://open.spotify.com/track/${id}` },
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
     if (u.startsWith('https://api.spotify.com/v1/me/playlists')) {
       return new Response(
         JSON.stringify({
@@ -133,7 +150,7 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
           items: [
             {
               item: {
-                id: 'sp_t1',
+                id: '1234567890123456789012',
                 name: 'Neon Boulevard',
                 artists: [{ name: 'Neon Horizon' }],
                 duration_ms: 214000,
@@ -159,7 +176,7 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
           items: [
             {
               track: {
-                id: 'sp_t2',
+                id: 'abcdefghijklmnopqrstuv',
                 name: 'New Imported Song',
                 artists: [{ name: 'Artist X' }],
                 duration_ms: 180000,

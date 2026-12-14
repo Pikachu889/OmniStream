@@ -9,6 +9,7 @@ const {
   requireAuth,
 } = require('../middleware/auth');
 const { encryptToken, decryptToken } = require('../services/tokenCrypto');
+const { deleteMediaFile } = require('../services/mediaStorage');
 const {
   getProviderAdapter,
   getProviderStatusSummary,
@@ -298,6 +299,92 @@ router.post('/:platform/refresh', requireAuth, async (req, res, next) => {
     return res.json({ refreshed: true, platform, expires_in: expiresIn });
   } catch (err) {
     next(err);
+  }
+});
+
+router.delete('/me/imported-data', requireAuth, async (req, res, next) => {
+  let connection;
+  try {
+    if (req.body?.confirm !== true) return res.status(400).json({ error: 'Explicit confirmation is required' });
+    const userId = req.user.user_id;
+    connection = await db.getPool().getConnection();
+    await connection.beginTransaction();
+
+    const [savedResult] = await connection.execute(
+      `DELETE ust FROM User_Saved_Tracks ust
+       INNER JOIN User_Import_Entries entry
+         ON entry.user_id = ust.user_id AND entry.master_track_id = ust.master_track_id
+       WHERE ust.user_id = ?`,
+      [userId]
+    );
+    const [playlistResult] = await connection.execute(
+      `DELETE FROM Playlists WHERE owner_id = ? AND playlist_type = 'Imported'`,
+      [userId]
+    );
+    const [entriesResult] = await connection.execute(`DELETE FROM User_Import_Entries WHERE user_id = ?`, [userId]);
+    const [reviewsResult] = await connection.execute(`DELETE FROM Match_Review_Queue WHERE user_id = ?`, [userId]);
+    const [jobsResult] = await connection.execute(`DELETE FROM Import_Jobs WHERE user_id = ?`, [userId]);
+    const [provenanceResult] = await connection.execute(`DELETE FROM Source_Provenance WHERE imported_by_user_id = ?`, [userId]);
+    await connection.execute(`DELETE FROM Sync_Logs WHERE user_id = ? AND sync_direction = 'Import'`, [userId]);
+    await connection.commit();
+    return res.json({
+      removed: true,
+      saved_tracks_removed: savedResult.affectedRows,
+      imported_playlists_removed: playlistResult.affectedRows,
+      source_entries_removed: entriesResult.affectedRows,
+      reviews_removed: reviewsResult.affectedRows,
+      import_jobs_removed: jobsResult.affectedRows,
+      provenance_rows_removed: provenanceResult.affectedRows,
+    });
+  } catch (err) {
+    if (connection) await connection.rollback().catch(() => {});
+    next(err);
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
+router.delete('/me', requireAuth, async (req, res, next) => {
+  let connection;
+  try {
+    if (req.body?.confirm !== true) return res.status(400).json({ error: 'Explicit confirmation is required' });
+    const userId = req.user.user_id;
+    connection = await db.getPool().getConnection();
+    await connection.beginTransaction();
+
+    const [uploads] = await connection.execute(
+      `SELECT upload_id, source_id, storage_key FROM Local_Uploads WHERE owner_id = ?`,
+      [userId]
+    );
+    const sourceIds = uploads.map((upload) => Number(upload.source_id)).filter((id) => id > 0);
+    await connection.execute(`DELETE FROM Playlist_Tracks WHERE added_by_user_id = ?`, [userId]);
+    await connection.execute(`DELETE FROM Match_Review_Queue WHERE user_id = ?`, [userId]);
+    await connection.execute(`DELETE FROM Import_Jobs WHERE user_id = ?`, [userId]);
+    await connection.execute(`DELETE FROM Sync_Logs WHERE user_id = ?`, [userId]);
+    await connection.execute(`DELETE FROM Local_Uploads WHERE owner_id = ?`, [userId]);
+    if (sourceIds.length) {
+      const placeholders = sourceIds.map(() => '?').join(', ');
+      await connection.execute(
+        `DELETE FROM Platform_Sources WHERE platform = 'Local_Upload' AND source_id IN (${placeholders})`,
+        sourceIds
+      );
+    }
+    await connection.execute(`DELETE FROM Source_Provenance WHERE imported_by_user_id = ?`, [userId]);
+    const [deleted] = await connection.execute(`DELETE FROM Users WHERE user_id = ?`, [userId]);
+    if (!deleted.affectedRows) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Account not found' });
+    }
+    await connection.commit();
+
+    const fileCleanup = await Promise.allSettled(uploads.map((upload) => deleteMediaFile(upload.storage_key)));
+    const cleanupFailures = fileCleanup.filter((result) => result.status === 'rejected').length;
+    return res.json({ account_deleted: true, uploads_removed: uploads.length, storage_cleanup_failures: cleanupFailures });
+  } catch (err) {
+    if (connection) await connection.rollback().catch(() => {});
+    next(err);
+  } finally {
+    if (connection) connection.release();
   }
 });
 
