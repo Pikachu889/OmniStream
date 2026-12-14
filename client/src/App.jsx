@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   fetchPlaylistDetail,
   fetchPlaylists,
@@ -103,6 +103,13 @@ export default function App() {
   const [activeTrack, setActiveTrack] = useState(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [stream, setStream] = useState(null);
+  const playbackIdentity = `${activeTrack?._kind === 'live' ? activeTrack.external_id : activeTrack?.master_track_id || activeTrack?.title || ''}|${stream?.platform || ''}|${stream?.external_track_id || stream?.embed_url || ''}`;
+  const playbackIdentityRef = useRef(playbackIdentity);
+  playbackIdentityRef.current = playbackIdentity;
+  const handleProviderPlaybackState = useCallback((playing, eventIdentity) => {
+    if (eventIdentity !== playbackIdentityRef.current) return;
+    setIsPlaying(playing);
+  }, []);
   const [streamLoading, setStreamLoading] = useState(false);
   const [streamError, setStreamError] = useState('');
   const [preferredPlatform, setPreferredPlatform] = useState('');
@@ -802,8 +809,12 @@ export default function App() {
           onRemoveQueueEntry={handleRemoveQueueEntry}
           onClearQueue={handleClearQueue}
           isPlaying={isPlaying}
-          onTrackEnded={() => handleStepQueue(1, true)}
-          onPlaybackStateChange={setIsPlaying}
+          playbackIdentity={playbackIdentity}
+          onTrackEnded={(eventIdentity) => {
+            if (eventIdentity !== playbackIdentityRef.current) return;
+            handleStepQueue(1, true);
+          }}
+          onPlaybackStateChange={handleProviderPlaybackState}
         />
       </div>
 

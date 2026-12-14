@@ -80,18 +80,18 @@ function loadSoundCloudWidgetApi() {
   return soundCloudApiPromise;
 }
 
-function LocalAudio({ src, isPlaying, onEnded, onPlaybackStateChange }) {
+function LocalAudio({ src, isPlaying, playbackIdentity, onEnded, onPlaybackStateChange }) {
   const audioRef = useRef(null);
 
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
     if (isPlaying) {
-      audio.play().catch(() => onPlaybackStateChange?.(false));
+      audio.play().catch(() => onPlaybackStateChange?.(false, playbackIdentity));
     } else {
       audio.pause();
     }
-  }, [src, isPlaying, onPlaybackStateChange]);
+  }, [src, isPlaying, playbackIdentity, onPlaybackStateChange]);
 
   return (
     <div className="audio-frame">
@@ -100,9 +100,9 @@ function LocalAudio({ src, isPlaying, onEnded, onPlaybackStateChange }) {
         controls
         preload="metadata"
         src={src}
-        onEnded={onEnded}
-        onPlay={() => onPlaybackStateChange?.(true)}
-        onPause={() => onPlaybackStateChange?.(false)}
+        onEnded={() => onEnded?.(playbackIdentity)}
+        onPlay={() => onPlaybackStateChange?.(true, playbackIdentity)}
+        onPause={() => onPlaybackStateChange?.(false, playbackIdentity)}
       >
         Your browser can&apos;t play this audio file.
       </audio>
@@ -110,12 +110,13 @@ function LocalAudio({ src, isPlaying, onEnded, onPlaybackStateChange }) {
   );
 }
 
-function YouTubePlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChange }) {
+function YouTubePlayer({ track, stream, isPlaying, playbackIdentity, onEnded, onPlaybackStateChange }) {
   const title = track?.title || 'Selected track';
   const targetRef = useRef(null);
   const playerRef = useRef(null);
   const isPlayingRef = useRef(isPlaying);
   const endedRef = useRef(false);
+  const hasStartedRef = useRef(false);
   const handlersRef = useRef({ onEnded, onPlaybackStateChange });
   const [apiFailed, setApiFailed] = useState(false);
   const videoId = stream.external_track_id || track?.external_id;
@@ -148,12 +149,13 @@ function YouTubePlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChang
               const states = window.YT?.PlayerState || {};
               if (event.data === states.PLAYING) {
                 endedRef.current = false;
-                handlersRef.current.onPlaybackStateChange?.(true);
-              } else if (event.data === states.PAUSED) {
-                handlersRef.current.onPlaybackStateChange?.(false);
+                hasStartedRef.current = true;
+                handlersRef.current.onPlaybackStateChange?.(true, playbackIdentity);
+              } else if (event.data === states.PAUSED && hasStartedRef.current) {
+                handlersRef.current.onPlaybackStateChange?.(false, playbackIdentity);
               } else if (event.data === states.ENDED && !endedRef.current) {
                 endedRef.current = true;
-                handlersRef.current.onEnded?.();
+                handlersRef.current.onEnded?.(playbackIdentity);
               }
             },
           },
@@ -168,6 +170,7 @@ function YouTubePlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChang
       playerRef.current?.destroy?.();
       playerRef.current = null;
       endedRef.current = false;
+      hasStartedRef.current = false;
     };
   }, [videoId]);
 
@@ -199,7 +202,7 @@ function YouTubePlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChang
   );
 }
 
-function SpotifyPlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChange }) {
+function SpotifyPlayer({ track, stream, isPlaying, playbackIdentity, onEnded, onPlaybackStateChange }) {
   const title = track?.title || 'Selected track';
   const targetRef = useRef(null);
   const controllerRef = useRef(null);
@@ -237,7 +240,7 @@ function SpotifyPlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChang
               if (cancelled) return;
               hasStartedRef.current = true;
               endedRef.current = false;
-              handlersRef.current.onPlaybackStateChange?.(true);
+              handlersRef.current.onPlaybackStateChange?.(true, playbackIdentity);
             });
             controller.addListener('playback_update', (event) => {
               if (cancelled) return;
@@ -258,16 +261,16 @@ function SpotifyPlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChang
 
               if (paused === false) {
                 hasStartedRef.current = true;
-                handlersRef.current.onPlaybackStateChange?.(true);
+                handlersRef.current.onPlaybackStateChange?.(true, playbackIdentity);
               } else if (paused === true && hasStartedRef.current) {
-                handlersRef.current.onPlaybackStateChange?.(false);
+                handlersRef.current.onPlaybackStateChange?.(false, playbackIdentity);
               }
               const reachedEnd = (paused === true && atEnd) || wrappedToStart;
               if (hasStartedRef.current && reachedEnd && !endedRef.current) {
                 endedRef.current = true;
                 // The next-track transition sets playback state to true. Avoid a
                 // trailing false update from the ending player overriding it.
-                handlersRef.current.onEnded?.();
+                handlersRef.current.onEnded?.(playbackIdentity);
               } else if (!paused) {
                 endedRef.current = false;
               }
@@ -315,7 +318,7 @@ function SpotifyPlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChang
   );
 }
 
-function SoundCloudPlayer({ track, stream, isPlaying, onEnded, onPlaybackStateChange }) {
+function SoundCloudPlayer({ track, stream, isPlaying, playbackIdentity, onEnded, onPlaybackStateChange }) {
   const iframeRef = useRef(null);
   const widgetRef = useRef(null);
   const isPlayingRef = useRef(isPlaying);
@@ -336,14 +339,14 @@ function SoundCloudPlayer({ track, stream, isPlaying, onEnded, onPlaybackStateCh
           if (!cancelled && isPlayingRef.current) widget.play();
         });
         widget.bind(SC.Widget.Events.PLAY, () => {
-          if (!cancelled) handlersRef.current.onPlaybackStateChange?.(true);
+          if (!cancelled) handlersRef.current.onPlaybackStateChange?.(true, playbackIdentity);
         });
         widget.bind(SC.Widget.Events.PAUSE, () => {
-          if (!cancelled) handlersRef.current.onPlaybackStateChange?.(false);
+          if (!cancelled) handlersRef.current.onPlaybackStateChange?.(false, playbackIdentity);
         });
         widget.bind(SC.Widget.Events.FINISH, () => {
           if (cancelled) return;
-          handlersRef.current.onEnded?.();
+          handlersRef.current.onEnded?.(playbackIdentity);
         });
       })
       .catch(() => {
@@ -380,7 +383,7 @@ function SoundCloudPlayer({ track, stream, isPlaying, onEnded, onPlaybackStateCh
   );
 }
 
-function ProviderEmbed({ track, stream, isPlaying, onEnded, onPlaybackStateChange }) {
+function ProviderEmbed({ track, stream, isPlaying, playbackIdentity, onEnded, onPlaybackStateChange }) {
   const valid = Boolean(stream?.embed_url) && stream?.embed_valid !== false;
   if (!valid) return null;
 
@@ -390,6 +393,7 @@ function ProviderEmbed({ track, stream, isPlaying, onEnded, onPlaybackStateChang
         track={track}
         stream={stream}
         isPlaying={isPlaying}
+        playbackIdentity={playbackIdentity}
         onEnded={onEnded}
         onPlaybackStateChange={onPlaybackStateChange}
       />
@@ -402,6 +406,7 @@ function ProviderEmbed({ track, stream, isPlaying, onEnded, onPlaybackStateChang
         track={track}
         stream={stream}
         isPlaying={isPlaying}
+        playbackIdentity={playbackIdentity}
         onEnded={onEnded}
         onPlaybackStateChange={onPlaybackStateChange}
       />
@@ -414,6 +419,7 @@ function ProviderEmbed({ track, stream, isPlaying, onEnded, onPlaybackStateChang
         track={track}
         stream={stream}
         isPlaying={isPlaying}
+        playbackIdentity={playbackIdentity}
         onEnded={onEnded}
         onPlaybackStateChange={onPlaybackStateChange}
       />
@@ -454,6 +460,7 @@ export default function PersistentPlayerHost({
   preferredPlatform,
   onUseAutoSource,
   isPlaying,
+  playbackIdentity,
   onTrackEnded,
   onPlaybackStateChange,
 }) {
@@ -519,6 +526,7 @@ export default function PersistentPlayerHost({
           <LocalAudio
             src={localAudioSrc}
             isPlaying={isPlaying}
+            playbackIdentity={playbackIdentity}
             onEnded={onTrackEnded}
             onPlaybackStateChange={onPlaybackStateChange}
           />
@@ -532,6 +540,7 @@ export default function PersistentPlayerHost({
           track={track}
           stream={stream}
           isPlaying={isPlaying}
+          playbackIdentity={playbackIdentity}
           onEnded={onTrackEnded}
           onPlaybackStateChange={onPlaybackStateChange}
         />
