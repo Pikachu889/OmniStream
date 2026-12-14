@@ -1,0 +1,146 @@
+import SearchBar from './SearchBar';
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  BlendIcon,
+  HomeIcon,
+  SignalMark,
+  SyncIcon,
+  UploadIcon,
+} from './ui/Icons';
+
+export default function ShellHeader({
+  activeView,
+  canGoBack,
+  canGoForward,
+  onGoBack,
+  onGoForward,
+  onNavigate,
+  onSelectSearchTrack,
+  onSearchStateChange,
+  onOpenFullSearch,
+  auth,
+  onOpenAuth,
+  onSignOut,
+  onOpenBlend,
+  onOpenUpload,
+  onOpenSync,
+}) {
+  const username = auth?.user?.username || '';
+
+  return (
+    <header className="shell-header">
+      <div className="header-left">
+        <button
+          type="button"
+          className="brand"
+          onClick={() => onNavigate('home')}
+          aria-label="OmniStream Home"
+        >
+          <span className="brand-mark">
+            <SignalMark size={19} />
+          </span>
+          <span className="brand-word">OmniStream</span>
+        </button>
+
+        <div className="history-nav" role="group" aria-label="View history">
+          <button
+            type="button"
+            className="history-circle-btn"
+            disabled={!canGoBack}
+            onClick={onGoBack}
+            aria-label="Go back"
+            title="Go back"
+          >
+            <ArrowLeftIcon />
+          </button>
+          <button
+            type="button"
+            className="history-circle-btn"
+            disabled={!canGoForward}
+            onClick={onGoForward}
+            aria-label="Go forward"
+            title="Go forward"
+          >
+            <ArrowRightIcon />
+          </button>
+        </div>
+      </div>
+
+      <div className="header-center">
+        <button
+          type="button"
+          className="home-circle-btn"
+          aria-current={activeView === 'home' ? 'page' : undefined}
+          onClick={() => onNavigate('home')}
+          aria-label="Home"
+          title="Home"
+        >
+          <HomeIcon width={18} height={18} />
+        </button>
+
+        <SearchBar
+          onSelectTrack={onSelectSearchTrack}
+          onSearchStateChange={onSearchStateChange}
+          onOpenFullSearch={onOpenFullSearch}
+          onBrowseLibrary={() => onNavigate('library')}
+          isLibraryActive={activeView === 'library'}
+        />
+      </div>
+
+      <div className="header-right">
+        <div className="header-links">
+          <button
+            type="button"
+            onClick={onOpenBlend}
+            className="header-text-btn"
+            aria-label="Create a blend playlist"
+          >
+            <BlendIcon width={15} height={15} />
+            <span>Blend</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenUpload}
+            className="header-text-btn"
+            aria-label="Upload audio"
+          >
+            <UploadIcon width={15} height={15} />
+            <span>Upload</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenSync}
+            className="header-text-btn"
+            aria-label="Import or export playlists with a provider"
+          >
+            <SyncIcon width={15} height={15} />
+            <span>Sync</span>
+          </button>
+        </div>
+
+        <span className="header-divider" aria-hidden="true" />
+
+        <div className="account">
+          {auth?.user ? (
+            <>
+              <span className="avatar" aria-hidden="true">
+                {username.slice(0, 2) || 'OS'}
+              </span>
+              <span className="account-name" title={username}>
+                {username}
+              </span>
+              <button type="button" onClick={onSignOut} className="btn btn-ghost btn-sm">
+                Sign out
+              </button>
+            </>
+          ) : (
+            <button type="button" onClick={onOpenAuth} className="btn btn-primary">
+              Sign in
+            </button>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+}

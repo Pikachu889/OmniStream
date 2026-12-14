@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { searchCatalog } from '../api';
-import { CloseIcon, SearchIcon } from './ui/Icons';
+import { CloseIcon, LibraryIcon, SearchIcon } from './ui/Icons';
 import ProviderMark from './ui/ProviderMark';
 import { formatDuration, formatMilliseconds } from '../lib/format';
 
@@ -15,7 +15,13 @@ function LocalMark() {
   );
 }
 
-export default function SearchBar({ onSelectTrack }) {
+export default function SearchBar({
+  onSelectTrack,
+  onSearchStateChange,
+  onOpenFullSearch,
+  onBrowseLibrary,
+  isLibraryActive = false,
+}) {
   const [query, setQuery] = useState('');
   const [suggestions, setSuggestions] = useState([]);
   const [providerStatus, setProviderStatus] = useState({});
@@ -25,6 +31,8 @@ export default function SearchBar({ onSelectTrack }) {
   const [activeIdx, setActiveIdx] = useState(-1);
   const containerRef = useRef(null);
   const inputRef = useRef(null);
+  const stateCbRef = useRef(onSearchStateChange);
+  stateCbRef.current = onSearchStateChange;
 
   useEffect(() => {
     const trimmed = query.trim();
@@ -34,6 +42,14 @@ export default function SearchBar({ onSelectTrack }) {
       setError('');
       setLoading(false);
       setOpen(false);
+      stateCbRef.current?.({
+        query: '',
+        local_results: [],
+        provider_results: [],
+        provider_status: {},
+        loading: false,
+        error: '',
+      });
       return undefined;
     }
 
@@ -42,6 +58,14 @@ export default function SearchBar({ onSelectTrack }) {
       setLoading(true);
       setError('');
       setOpen(true);
+      stateCbRef.current?.({
+        query: trimmed,
+        local_results: [],
+        provider_results: [],
+        provider_status: {},
+        loading: true,
+        error: '',
+      });
       try {
         const data = await searchCatalog(trimmed, controller.signal);
         const local = (data.local_results || []).map((item) => ({
@@ -53,15 +77,33 @@ export default function SearchBar({ onSelectTrack }) {
           _kind: 'live',
           artists: Array.isArray(item.artists) ? item.artists.join(', ') : item.artists,
         }));
+        const status = data.provider_status || {};
         setSuggestions([...local, ...live].slice(0, 10));
-        setProviderStatus(data.provider_status || {});
+        setProviderStatus(status);
         setActiveIdx(-1);
+        stateCbRef.current?.({
+          query: trimmed,
+          local_results: local,
+          provider_results: live,
+          provider_status: status,
+          loading: false,
+          error: '',
+        });
       } catch (err) {
         if (err.name !== 'AbortError') {
-          setError(err.message || 'Search is unavailable right now.');
+          const message = err.message || 'Search is unavailable right now.';
+          setError(message);
           setSuggestions([]);
           setProviderStatus({});
           setOpen(true);
+          stateCbRef.current?.({
+            query: trimmed,
+            local_results: [],
+            provider_results: [],
+            provider_status: {},
+            loading: false,
+            error: message,
+          });
         }
       } finally {
         setLoading(false);
@@ -90,10 +132,22 @@ export default function SearchBar({ onSelectTrack }) {
     setActiveIdx(-1);
   }
 
+  function openFullView() {
+    if (!query.trim()) return;
+    setOpen(false);
+    setActiveIdx(-1);
+    onOpenFullSearch?.();
+  }
+
   function handleKeyDown(e) {
     if (e.key === 'Escape') {
       setOpen(false);
       setActiveIdx(-1);
+      return;
+    }
+    if (e.key === 'Enter' && activeIdx < 0 && query.trim()) {
+      e.preventDefault();
+      openFullView();
       return;
     }
     if (!open || suggestions.length === 0) return;
@@ -154,7 +208,7 @@ export default function SearchBar({ onSelectTrack }) {
           }}
           onFocus={() => suggestions.length > 0 && setOpen(true)}
           onKeyDown={handleKeyDown}
-          placeholder="Search titles or artists"
+          placeholder="What do you want to play?"
           aria-autocomplete="list"
           aria-haspopup="listbox"
           aria-controls="omni-search-results"
@@ -164,10 +218,28 @@ export default function SearchBar({ onSelectTrack }) {
           className="search-input"
         />
         {loading && <span className="spinner text-signal" aria-hidden="true" />}
+        {!query && !loading && (
+          <kbd className="search-kbd" aria-hidden="true">/</kbd>
+        )}
         {query && (
           <button type="button" onClick={clearSearch} className="search-clear" aria-label="Clear search">
             <CloseIcon width={14} height={14} />
           </button>
+        )}
+        {onBrowseLibrary && (
+          <>
+            <span className="search-browse-divider" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={onBrowseLibrary}
+              className="icon-btn icon-btn-sm"
+              aria-pressed={isLibraryActive}
+              aria-label="Browse track library"
+              title="Browse library"
+            >
+              <LibraryIcon width={16} height={16} />
+            </button>
+          </>
         )}
       </div>
 
@@ -195,6 +267,7 @@ export default function SearchBar({ onSelectTrack }) {
             !error &&
             suggestions.map((item, idx) => {
               const isLive = item._kind === 'live';
+              const isScraped = isLive && item.metadata_source === 'scrape';
               const previous = suggestions[idx - 1];
               const showLocalGroup = idx === 0 && !isLive;
               const showLiveGroup = isLive && (!previous || previous._kind !== 'live');
@@ -239,8 +312,15 @@ export default function SearchBar({ onSelectTrack }) {
                     </span>
                     <span className="flex flex-col items-end gap-1">
                       <span className="result-meta tabular">{duration !== '0:00' ? duration : ''}</span>
-                      <span className={`badge ${unavailable ? 'badge-demo' : 'badge-muted'}`}>
-                        {unavailable ? 'Unavailable' : isLive ? item.provider : 'Library'}
+                      <span className="flex items-center gap-1">
+                        {isScraped && (
+                          <span className="badge badge-demo" title="Metadata parsed from public SoundCloud page">
+                            Scraped
+                          </span>
+                        )}
+                        <span className={`badge ${unavailable ? 'badge-demo' : 'badge-muted'}`}>
+                          {unavailable ? 'Unavailable' : isLive ? item.provider : 'Library'}
+                        </span>
                       </span>
                     </span>
                   </button>
@@ -248,7 +328,20 @@ export default function SearchBar({ onSelectTrack }) {
               );
             })}
 
-          {!loading && !error && <p className="result-note">{note}</p>}
+          {!loading && !error && (
+            <div className="result-footer">
+              <span>{note}</span>
+              {suggestions.length > 0 && (
+                <button
+                  type="button"
+                  onClick={openFullView}
+                  className="btn btn-ghost btn-sm"
+                >
+                  Show all results
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

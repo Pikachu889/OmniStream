@@ -1,0 +1,299 @@
+import { useState } from 'react';
+import PersistentPlayerHost from './PersistentPlayerHost';
+import ProviderMark, { providerLabel } from './ui/ProviderMark';
+import TrackArtwork from './ui/TrackArtwork';
+import {
+  CloseIcon,
+  CollapseIcon,
+  ExpandIcon,
+  ExternalIcon,
+  TrashIcon,
+} from './ui/Icons';
+import { displayArtists } from '../lib/format';
+import { getTrackKey } from '../lib/queue';
+
+const SOURCE_PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload'];
+
+export default function NowPlayingPanel({
+  mode,
+  expanded,
+  onChangeMode,
+  onToggleExpand,
+  onClose,
+  track,
+  stream,
+  loading,
+  error,
+  localAudioSrc,
+  localNotice,
+  preferredPlatform,
+  onChangePlatform,
+  onUseAutoSource,
+  queue,
+  queueIndex,
+  onPlayQueueIndex,
+  onRemoveQueueEntry,
+  onClearQueue,
+}) {
+  const [notesOpen, setNotesOpen] = useState(false);
+
+  const isClosed = mode === 'closed' && !expanded;
+  const showNowPlaying = mode === 'now-playing' || expanded;
+  const showQueue = mode === 'queue' && !expanded;
+
+  const platform = stream?.platform || '';
+  const openUrl =
+    stream?.canonical_url ||
+    (stream?.stream_uri?.startsWith('http') ? stream.stream_uri : null);
+  const artists = displayArtists(track?.artists);
+
+  const upcomingCount =
+    queueIndex >= 0 ? Math.max(queue.length - queueIndex - 1, 0) : queue.length;
+
+  return (
+    <aside
+      id="now-playing-panel"
+      aria-label="Now playing and queue"
+      aria-hidden={isClosed}
+      inert={isClosed}
+      className={`right-panel ${isClosed ? 'is-closed' : ''} ${expanded ? 'is-expanded' : ''}`.trim()}
+    >
+      <div className="right-panel-head">
+        <div className="segmented" role="tablist" aria-label="Player panel view">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={showNowPlaying}
+            className="segment"
+            onClick={() => onChangeMode('now-playing')}
+          >
+            Now playing
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={showQueue}
+            className="segment"
+            onClick={() => {
+              if (expanded) onToggleExpand();
+              onChangeMode('queue');
+            }}
+          >
+            Queue ({queue.length})
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1">
+          {track && (
+            <button
+              type="button"
+              onClick={onToggleExpand}
+              className="icon-btn icon-btn-sm"
+              aria-label={expanded ? 'Collapse theater stage' : 'Expand theater stage'}
+              title={expanded ? 'Collapse stage' : 'Expand stage'}
+            >
+              {expanded ? <CollapseIcon /> : <ExpandIcon />}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              if (expanded) onToggleExpand();
+              onClose();
+            }}
+            className="icon-btn icon-btn-sm"
+            aria-label="Close panel"
+            title="Close panel"
+          >
+            <CloseIcon width={15} height={15} />
+          </button>
+        </div>
+      </div>
+
+      <div className="right-panel-scroll">
+        {/* Single persistent player container: hidden via CSS when viewing Queue or closed so iframe/audio never unmounts */}
+        <div
+          className={`np-stage-slot ${showNowPlaying ? '' : 'is-hidden'}`.trim()}
+          aria-hidden={!showNowPlaying}
+          inert={!showNowPlaying}
+        >
+          <PersistentPlayerHost
+            track={track}
+            stream={stream}
+            loading={loading}
+            error={error}
+            localAudioSrc={localAudioSrc}
+            localNotice={localNotice}
+            preferredPlatform={preferredPlatform}
+            onUseAutoSource={onUseAutoSource}
+          />
+        </div>
+
+        {showNowPlaying && track && (
+          <div className="np-track-meta">
+            <div className="flex items-start gap-3">
+              <TrackArtwork
+                src={track._kind === 'live' ? track.artwork_url : track.cover_art_url}
+                title={track.title}
+                artists={artists}
+                size={52}
+                active
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {platform && <ProviderMark platform={platform} />}
+                  {stream?.fallback_triggered && (
+                    <span className="badge badge-demo">Alternate source</span>
+                  )}
+                  {track.is_demo && <span className="badge badge-demo">Demo</span>}
+                </div>
+                <h2 className="np-track-title mt-1.5">{track.title}</h2>
+                <p className="np-track-artist">
+                  {artists}
+                  {track.album_title ? ` · ${track.album_title}` : ''}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 mt-2">
+              <label htmlFor="np-preferred-platform" className="visually-hidden">
+                Preferred source
+              </label>
+              <select
+                id="np-preferred-platform"
+                value={preferredPlatform}
+                onChange={(event) => onChangePlatform?.(event.target.value)}
+                className="field dock-source-select"
+                style={{ width: 'auto' }}
+              >
+                <option value="">Auto source</option>
+                <option value="Spotify">Spotify</option>
+                <option value="YouTube">YouTube</option>
+                <option value="SoundCloud">SoundCloud</option>
+                <option value="Local_Upload">Local upload</option>
+              </select>
+              {openUrl && (
+                <a
+                  href={openUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn btn-secondary btn-sm"
+                >
+                  Open on {providerLabel(platform) || 'provider'}
+                  <ExternalIcon />
+                </a>
+              )}
+            </div>
+          </div>
+        )}
+
+        {showNowPlaying && (
+          <div className="mt-auto pt-2">
+            <button
+              type="button"
+              onClick={() => setNotesOpen((v) => !v)}
+              aria-expanded={notesOpen}
+              className="btn btn-ghost btn-sm"
+            >
+              {notesOpen ? 'Hide playback notes' : 'Playback notes'}
+            </button>
+            {notesOpen && (
+              <div className="np-notes-box mt-2">
+                <p>
+                  Spotify, YouTube, and SoundCloud play inside their own provider player.
+                  Your uploads stream securely from your authenticated library.
+                </p>
+                <div className="np-notes-providers">
+                  {SOURCE_PLATFORMS.map((p) => (
+                    <ProviderMark key={p} platform={p} />
+                  ))}
+                </div>
+                <p>
+                  Some tracks cannot be embedded. When that happens, use the external link to open the track on its provider.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+
+        {showQueue && (
+          <div className="queue-section">
+            <div className="queue-head">
+              <div>
+                <h2 className="text-sm font-semibold text-paper">Up next</h2>
+                <p className="text-xs text-muted">
+                  {upcomingCount} track{upcomingCount === 1 ? '' : 's'} queued
+                </p>
+              </div>
+              {queue.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearQueue}
+                  className="btn btn-ghost btn-sm"
+                >
+                  Clear queue
+                </button>
+              )}
+            </div>
+
+            <p className="np-notes-box">
+              Provider embeds control their own playback. Use Next / Previous in the dock or select a queued track below to advance.
+            </p>
+
+            {queue.length === 0 ? (
+              <div className="state-block">
+                <p className="state-text">
+                  Your queue is empty. Use the menu on any track or click Play all on a playlist to build Up Next.
+                </p>
+              </div>
+            ) : (
+              <ol className="queue-list" aria-label="Playback queue">
+                {queue.map((entry, idx) => {
+                  const isCurrent = idx === queueIndex;
+                  const item = entry.track;
+                  const itemArtists = displayArtists(item.artists);
+                  return (
+                    <li
+                      key={`${entry.uid}-${getTrackKey(item)}`}
+                      className={`queue-row ${isCurrent ? 'is-current' : ''}`}
+                    >
+                      <TrackArtwork
+                        src={item._kind === 'live' ? item.artwork_url : item.cover_art_url}
+                        title={item.title}
+                        artists={itemArtists}
+                        size={34}
+                        active={isCurrent}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => onPlayQueueIndex(idx)}
+                        className="queue-row-btn"
+                        aria-current={isCurrent ? 'true' : undefined}
+                      >
+                        <span className="queue-row-title">
+                          {isCurrent ? `Playing · ${item.title}` : item.title}
+                        </span>
+                        <span className="queue-row-sub">
+                          {itemArtists}
+                          {item._kind === 'live' && item.provider ? ` · ${item.provider}` : ''}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveQueueEntry(entry.uid)}
+                        className="icon-btn icon-btn-sm"
+                        aria-label={`Remove ${item.title} from queue`}
+                        title="Remove from queue"
+                      >
+                        <TrashIcon width={13} height={13} />
+                      </button>
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

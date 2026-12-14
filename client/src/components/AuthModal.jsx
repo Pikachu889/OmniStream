@@ -1,18 +1,22 @@
 import { useEffect, useState } from 'react';
 import { loginUser, registerUser } from '../api';
 import Dialog from './ui/Dialog';
-import { CheckIcon, CloseIcon } from './ui/Icons';
+import { CheckIcon, CloseIcon, EyeIcon } from './ui/Icons';
 
 export default function AuthModal({ open, onClose, onAuthenticated }) {
   const [mode, setMode] = useState('login');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (open) setError('');
+    if (open) {
+      setError('');
+      setShowPassword(false);
+    }
   }, [open]);
 
   async function handleSubmit(event) {
@@ -36,6 +40,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
   function changeMode(nextMode) {
     setMode(nextMode);
     setError('');
+    setShowPassword(false);
   }
 
   return (
@@ -132,16 +137,28 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
               <label htmlFor="auth-password" className="field-label">
                 Password
               </label>
-              <input
-                id="auth-password"
-                type="password"
-                required
-                minLength={6}
-                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                className="field"
-              />
+              <div className="password-field-wrap">
+                <input
+                  id="auth-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  className="field"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((value) => !value)}
+                  className="password-toggle-btn"
+                  aria-pressed={showPassword}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  title={showPassword ? 'Hide password' : 'Show password'}
+                >
+                  <EyeIcon hidden={showPassword} />
+                </button>
+              </div>
               {mode === 'register' && (
                 <p className="field-hint">Use at least six characters.</p>
               )}

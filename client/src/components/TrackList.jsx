@@ -1,9 +1,14 @@
-import ProviderMark from './ui/ProviderMark';
+import { useMemo, useState } from 'react';
+import TrackArtwork from './ui/TrackArtwork';
+import ContextMenu from './ui/ContextMenu';
 import {
   AlertIcon,
+  ListPlusIcon,
   PlayIcon,
+  QueueIcon,
   RefreshIcon,
   SearchIcon,
+  SignalBars,
   SparkIcon,
   UploadIcon,
 } from './ui/Icons';
@@ -27,19 +32,26 @@ function SourceChain({ count }) {
 
 function LibrarySkeleton() {
   return (
-    <div aria-hidden="true">
+    <div className="track-table-wrap" aria-hidden="true">
       {[0, 1, 2, 3, 4, 5].map((row) => (
         <div key={row} className="skeleton-row">
           <span className="skeleton skeleton-line w-4" />
-          <span className="skeleton skeleton-line" style={{ width: `${58 + ((row * 11) % 30)}%` }} />
+          <span className="skeleton skeleton-line" style={{ width: `${55 + ((row * 11) % 30)}%` }} />
           <span className="skeleton skeleton-line w-16" />
           <span className="skeleton skeleton-line w-8" />
-          <span className="skeleton h-8 w-8 rounded-full" />
+          <span className="skeleton h-7 w-7 rounded-full" />
         </div>
       ))}
     </div>
   );
 }
+
+const FILTER_OPTIONS = [
+  { key: 'all', label: 'All' },
+  { key: 'playable', label: 'With sources' },
+  { key: 'non-demo', label: 'Non-demo' },
+  { key: 'demo', label: 'Demo only' },
+];
 
 export default function TrackList({
   tracks,
@@ -47,33 +59,59 @@ export default function TrackList({
   error,
   activeTrackId,
   onPlayTrack,
+  onPlayNext,
+  onAddToQueue,
   onRetry,
   onUpload,
   onImport,
   onSearchFocus,
+  onSelectArtist,
 }) {
+  const [filterMode, setFilterMode] = useState('all');
+  const [filterText, setFilterText] = useState('');
+
   const sourceTotal = tracks.reduce(
     (total, track) => total + (Number(track.available_sources) || 0),
     0
   );
   const fixtureCatalog = tracks.length > 0 && tracks.every((track) => isDbTrue(track.is_demo));
 
+  const filteredTracks = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    return tracks.filter((track) => {
+      if (filterMode === 'playable' && (Number(track.available_sources) || 0) <= 0) return false;
+      if (filterMode === 'non-demo' && isDbTrue(track.is_demo)) return false;
+      if (filterMode === 'demo' && !isDbTrue(track.is_demo)) return false;
+      if (!q) return true;
+      const hay = `${track.title || ''} ${track.artists || ''} ${track.album_title || ''} ${track.genre_name || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [tracks, filterMode, filterText]);
+
   return (
-    <section id="library" aria-labelledby="library-title" className="panel workspace-section">
-      <header className="panel-head">
+    <section id="library" aria-labelledby="library-title" className="center-inner">
+      <header className="view-header">
         <div className="min-w-0">
-          <p className="panel-kicker">{fixtureCatalog ? 'Database sample data' : 'Unified index'}</p>
-          <h2 id="library-title" className="panel-title">
+          <p className="view-kicker">{fixtureCatalog ? 'Database sample data' : 'Unified index'}</p>
+          <h1 id="library-title" className="view-title">
             Library
-            <span className="panel-count">{loading ? '—' : formatCount(tracks.length)}</span>
-          </h2>
+          </h1>
+          <p className="view-sub">
+            {loading
+              ? 'Loading tracks…'
+              : `${formatCount(tracks.length)} track${tracks.length === 1 ? '' : 's'} · ${formatCount(sourceTotal)} linked source${sourceTotal === 1 ? '' : 's'}`}
+          </p>
         </div>
-        <div className="panel-meta">
-          {!loading && !error && (
-            <span>
-              {formatCount(sourceTotal)} linked source{sourceTotal === 1 ? '' : 's'}
-            </span>
-          )}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onUpload}
+            className="btn btn-secondary btn-sm"
+          >
+            <UploadIcon width={14} height={14} />
+            Upload
+          </button>
           <button
             type="button"
             onClick={onRetry}
@@ -88,12 +126,12 @@ export default function TrackList({
       </header>
 
       {loading && (
-        <>
+        <div className="mt-4">
           <p className="visually-hidden" role="status" aria-live="polite">
             Loading the library…
           </p>
           <LibrarySkeleton />
-        </>
+        </div>
       )}
 
       {!loading && error && (
@@ -101,7 +139,7 @@ export default function TrackList({
           <span className="state-icon">
             <AlertIcon />
           </span>
-          <h3 className="state-title">Could not load the library</h3>
+          <h2 className="state-title">Could not load the library</h2>
           <p className="state-text">
             The library request failed. Retry to load your tracks, or search the
             provider catalogs while you wait.
@@ -124,7 +162,7 @@ export default function TrackList({
           <span className="state-icon">
             <SparkIcon />
           </span>
-          <h3 className="state-title">Nothing in the library yet</h3>
+          <h2 className="state-title">Nothing in the library yet</h2>
           <p className="state-text">
             Upload audio you have permission to use, import a playlist, or
             search a connected provider to find your first track.
@@ -146,90 +184,190 @@ export default function TrackList({
 
       {!loading && !error && tracks.length > 0 && (
         <>
+          <div className="library-toolbar">
+            <div className="chip-row" role="group" aria-label="Filter library tracks">
+              {FILTER_OPTIONS.map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  className="chip"
+                  aria-pressed={filterMode === opt.key}
+                  onClick={() => setFilterMode(opt.key)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div>
+              <label htmlFor="library-filter-text" className="visually-hidden">
+                Filter tracks in library
+              </label>
+              <input
+                id="library-filter-text"
+                type="search"
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+                placeholder="Filter library…"
+                className="library-filter-input"
+              />
+            </div>
+          </div>
+
           {fixtureCatalog && (
             <p className="fixture-note">
-              These sample tracks do not have playable provider links. Try a live example above or search a provider catalog.
+              These sample tracks do not have playable provider links. Try a live example on Home or search a provider catalog.
             </p>
           )}
-          <div className="track-columns" aria-hidden="true">
-            <span>#</span>
-            <span>Track</span>
-            <span>Sources</span>
-            <span className="track-col-genre">Genre</span>
-            <span className="text-right">Time</span>
-            <span />
-          </div>
-          <ol aria-label="Unified track library">
-            {tracks.map((track, index) => {
-              const isActive = track.master_track_id === activeTrackId;
-              const artists = track.artists || 'Unknown artist';
-              const sources = Number(track.available_sources) || 0;
-              const playLabel = isActive
-                ? `Play ${track.title} again`
-                : `Play ${track.title} by ${artists}`;
 
-              return (
-                <li key={track.master_track_id}>
-                  <div className={`track-row ${isActive ? 'is-active' : ''}`}>
-                    <span className="track-index" aria-hidden="true">
-                      {index + 1}
-                    </span>
+          {filteredTracks.length === 0 ? (
+            <div className="state-block">
+              <h2 className="state-title">No matching tracks</h2>
+              <p className="state-text">Adjust your library filter or search across live providers.</p>
+              <div className="state-actions">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFilterMode('all');
+                    setFilterText('');
+                  }}
+                  className="btn btn-secondary btn-sm"
+                >
+                  Clear filters
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="track-table-wrap">
+              <div className="track-columns" aria-hidden="true">
+                <span className="text-center">#</span>
+                <span>Track</span>
+                <span>Sources</span>
+                <span className="track-col-genre">Genre</span>
+                <span className="text-right">Time</span>
+                <span />
+              </div>
+              <ol aria-label="Unified track library">
+                {filteredTracks.map((track, index) => {
+                  const isActive = track.master_track_id === activeTrackId;
+                  const artists = track.artists || 'Unknown artist';
+                  const sources = Number(track.available_sources) || 0;
+                  const playLabel = isActive
+                    ? `Play ${track.title} again`
+                    : `Play ${track.title} by ${artists}`;
 
-                    <div className="min-w-0">
-                      <div className="track-title-line">
-                        <button
-                          type="button"
-                          onClick={() => onPlayTrack(track)}
-                          className="track-title-btn"
-                          aria-label={playLabel}
-                        >
-                          {track.title}
-                        </button>
-                        {isActive && <span className="badge badge-signal">In player</span>}
-                        {isDbTrue(track.is_demo) && (
-                          <span className="badge badge-demo" aria-label="Demo track">
-                            Demo
-                          </span>
-                        )}
+                  return (
+                    <li key={track.master_track_id}>
+                      <div className={`track-row ${isActive ? 'is-active' : ''}`}>
+                        <div className="track-index-cell">
+                          {isActive ? (
+                            <SignalBars />
+                          ) : (
+                            <span className="track-index" aria-hidden="true">
+                              {index + 1}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onPlayTrack(track)}
+                            className="track-hover-play"
+                            aria-label={playLabel}
+                            title={isActive ? 'Play again' : 'Play'}
+                          >
+                            <PlayIcon />
+                          </button>
+                        </div>
+
+                        <div className="track-main">
+                          <TrackArtwork
+                            src={track.cover_art_url}
+                            title={track.title}
+                            artists={artists}
+                            size={40}
+                            active={isActive}
+                          />
+                          <div className="min-w-0">
+                            <div className="track-title-line">
+                              <button
+                                type="button"
+                                onClick={() => onPlayTrack(track)}
+                                className="track-title-btn"
+                                aria-label={playLabel}
+                              >
+                                {track.title}
+                              </button>
+                              {isActive && <span className="badge badge-signal">In player</span>}
+                              {isDbTrue(track.is_demo) && (
+                                <span className="badge badge-demo" aria-label="Demo track">
+                                  Demo
+                                </span>
+                              )}
+                            </div>
+                            <p className="track-sub">
+                              {artists !== 'Unknown artist' && onSelectArtist ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectArtist(artists.split(',')[0].trim())}
+                                  className="track-artist-link"
+                                >
+                                  {artists}
+                                </button>
+                              ) : (
+                                artists
+                              )}
+                              {track.album_title ? ` · ${track.album_title}` : ''}
+                              <span className="track-mobile-meta">
+                                {' '}
+                                · {sources} source{sources === 1 ? '' : 's'}
+                              </span>
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="track-sources">
+                          <SourceChain count={sources} />
+                        </div>
+
+                        <div className="track-genre">
+                          {track.genre_name ? (
+                            <span className="badge badge-muted">{track.genre_name}</span>
+                          ) : (
+                            <span className="text-muted">—</span>
+                          )}
+                        </div>
+
+                        <span className="track-time">{formatDuration(track.duration_seconds)}</span>
+
+                        <ContextMenu
+                          label={`Actions for ${track.title}`}
+                          items={[
+                            {
+                              id: 'play',
+                              label: isActive ? 'Play again' : 'Play now',
+                              icon: <PlayIcon width={13} height={13} />,
+                              onSelect: () => onPlayTrack(track),
+                            },
+                            {
+                              id: 'play-next',
+                              label: 'Play next',
+                              icon: <QueueIcon width={14} height={14} />,
+                              onSelect: () => onPlayNext(track),
+                            },
+                            {
+                              id: 'add-queue',
+                              label: 'Add to queue',
+                              icon: <ListPlusIcon width={14} height={14} />,
+                              onSelect: () => onAddToQueue(track),
+                            },
+                          ]}
+                        />
                       </div>
-                      <p className="track-sub">
-                        {artists}
-                        {track.album_title ? ` · ${track.album_title}` : ''}
-                        <span className="track-mobile-meta">
-                          {' '}
-                          · {sources} source{sources === 1 ? '' : 's'}
-                        </span>
-                      </p>
-                    </div>
-
-                    <div className="track-sources">
-                      <SourceChain count={sources} />
-                    </div>
-
-                    <div className="track-genre">
-                      {track.genre_name ? (
-                        <span className="badge badge-muted">{track.genre_name}</span>
-                      ) : (
-                        <span className="text-muted">—</span>
-                      )}
-                    </div>
-
-                    <span className="track-time">{formatDuration(track.duration_seconds)}</span>
-
-                    <button
-                      type="button"
-                      onClick={() => onPlayTrack(track)}
-                      className="play-btn"
-                      aria-label={playLabel}
-                      title={isActive ? 'Play again' : 'Play'}
-                    >
-                      <PlayIcon />
-                    </button>
-                  </div>
-                </li>
-              );
-            })}
-          </ol>
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+          )}
         </>
       )}
     </section>
