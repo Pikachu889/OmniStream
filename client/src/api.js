@@ -112,9 +112,8 @@ export function saveCatalogTrack(item, token) {
   });
 }
 
-export function fetchSmartShuffle(playlistId, userId, token) {
-  const qs = userId ? `?userId=${userId}` : '';
-  return request(`/api/playlists/${playlistId}/shuffle${qs}`, {
+export function fetchSmartShuffle(playlistId, token) {
+  return request(`/api/playlists/${playlistId}/shuffle`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
 }

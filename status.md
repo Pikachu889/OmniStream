@@ -1,6 +1,6 @@
 # OmniStream Project Status
 
-**Last Updated:** 2026-12-14
+**Last Updated:** 2026-12-15
 **Current Phase:** Phase 14: Account library, import recovery, history, match review, and account controls — implementation complete; database/live-provider validation pending
 
 ---
@@ -140,6 +140,7 @@
 - `src/backend/routes/catalog.js`, `client/src/components/MatchReviewModal.jsx` — allow the importing user to merge, keep separate, or dismiss ambiguous match reviews; provider sources are verified before resolution.
 - `src/backend/routes/auth.js`, `client/src/components/AccountDataModal.jsx` — add provider disconnect, imported-data removal, and confirmed account deletion with upload-file cleanup and user-scoped cleanup of reviews/jobs/history.
 - `db/09_account_features.sql` — adds detailed import count columns, provider URL and match-review statuses; `scripts/migrate-db.js` includes this migration.
+- `client/src/App.jsx`, `client/src/api.js`, `src/backend/routes/playlists.js` — direct track selection, queue next/previous, playlist play-all, and source changes now request/preserve playback appropriately; Smart Shuffle rerolls with fresh taste-weighted randomness, updates the active playlist queue while preserving the current track, and uses only the authenticated listener’s history.
 - **Database migration required:** Yes. Configure the target database in `.env`, take a backup, then run `npm run db:migrate` from the repository root. This applies pending migrations, including `db/08_user_import_sources.sql` and `db/09_account_features.sql` (as well as any earlier unrecorded migrations). These migrations have not been run against the target database in this work session.
 - **Verification:** `npm test` — 33/33 passing, including mocked import-source verification and Phase 14 listening-history ownership/account-deletion checks; `cd client && npm run build` — clean production bundle; backend and updated test syntax checks pass. Live provider-account testing and applying migrations to the target database remain outstanding.
 

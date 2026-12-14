@@ -396,7 +396,7 @@ export default function App() {
     if (!track) return;
     setPlayHistory([]);
     setQueueState((prev) => playTrackImmediate(prev, track));
-    resolveAndPlay(track);
+    resolveAndPlay(track, undefined, true);
   }
 
   function handlePlayAll(trackList) {
@@ -404,7 +404,7 @@ export default function App() {
     setPlayHistory([]);
     setQueueState({ queue: next.queue, queueIndex: next.queueIndex });
     if (next.activeTrack) {
-      resolveAndPlay(next.activeTrack);
+      resolveAndPlay(next.activeTrack, undefined, true);
     }
   }
 
@@ -457,10 +457,10 @@ export default function App() {
       }
       return { ...prev, queueIndex: idx };
     });
-    resolveAndPlay(entry.track);
+    resolveAndPlay(entry.track, undefined, true);
   }
 
-  function handleStepQueue(delta, autoplay = false) {
+  function handleStepQueue(delta, autoplay = true) {
     if (delta < 0 && playHistory.length === 0 && queueState.queueIndex <= 0) return;
     if (delta < 0 && playHistory.length > 0) {
       const previousTrack = playHistory[playHistory.length - 1];
@@ -470,7 +470,7 @@ export default function App() {
       );
       setPlayHistory((prev) => prev.slice(0, -1));
       setQueueState({ queue: restored.queue, queueIndex: 0 });
-      resolveAndPlay(previousTrack);
+      resolveAndPlay(previousTrack, undefined, true);
       return;
     }
 
@@ -499,7 +499,8 @@ export default function App() {
   function handleChangePlatform(nextPlatform) {
     setPreferredPlatform(nextPlatform);
     if (activeTrack) {
-      resolveAndPlay(activeTrack, nextPlatform);
+      // Resolve the new source without dropping current playback; keep paused tracks paused.
+      resolveAndPlay(activeTrack, nextPlatform, isPlaying);
     }
   }
 
@@ -508,17 +509,30 @@ export default function App() {
     setPlaylistDetailLoading(true);
     setPlaylistDetailError('');
     try {
-      const data = await fetchSmartShuffle(playlistDetail.playlist_id, currentUserId, authToken);
-      setPlaylistDetail((prev) => {
-        if (!prev) return prev;
-        const known = new Map((prev.tracks || []).map((track) => [track.master_track_id, track]));
-        const nextTracks = (data.tracks || []).map((track) => ({
-          ...(known.get(track.master_track_id) || {}),
-          ...track,
-        }));
-        return { ...prev, tracks: nextTracks };
-      });
+      const data = await fetchSmartShuffle(playlistDetail.playlist_id, authToken);
+      const known = new Map((playlistDetail.tracks || []).map((track) => [Number(track.master_track_id), track]));
+      const nextTracks = (data.tracks || []).map((track) => ({
+        ...(known.get(Number(track.master_track_id)) || {}),
+        ...track,
+      }));
+      setPlaylistDetail((prev) => prev ? { ...prev, tracks: nextTracks } : prev);
       setPlaylistShuffled(true);
+
+      // If this playlist is the active queue, apply the new order there too while
+      // keeping the currently playing track selected.
+      const playlistTrackIds = new Set(nextTracks.map((track) => Number(track.master_track_id)));
+      const queueBelongsToPlaylist = queueState.queue.length > 0 && queueState.queue.every(
+        (entry) => playlistTrackIds.has(Number(entry.track?.master_track_id))
+      );
+      if (activeTrack && playlistTrackIds.has(Number(activeTrack.master_track_id)) && queueBelongsToPlaylist) {
+        const activeIndex = nextTracks.findIndex(
+          (track) => Number(track.master_track_id) === Number(activeTrack.master_track_id)
+        );
+        if (activeIndex >= 0) {
+          const shuffledQueue = replaceQueueWithTracks(nextTracks, activeIndex);
+          setQueueState({ queue: shuffledQueue.queue, queueIndex: shuffledQueue.queueIndex });
+        }
+      }
     } catch (err) {
       setPlaylistDetailError(err.message);
     } finally {

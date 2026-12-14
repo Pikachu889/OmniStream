@@ -293,7 +293,9 @@ router.get('/:id/shuffle', optionalAuth, async (req, res, next) => {
       return res.status(403).json({ error: 'Forbidden: private playlist' });
     }
 
-    const userId = req.query.userId ? Number(req.query.userId) : null;
+    // Personalize only with the authenticated listener's own history. A query
+    // parameter here would let callers request another user's taste profile.
+    const userId = req.user?.user_id || null;
     const rows = await db.query(
       `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.total_plays,
               COALESCE(SUM(CASE WHEN lh.user_id = ? THEN 1 ELSE 0 END), 0) AS user_plays,
@@ -309,18 +311,21 @@ router.get('/:id/shuffle', optionalAuth, async (req, res, next) => {
     const heap = new SmartShuffleHeap();
     for (const row of rows) {
       const affinity = Math.min((Number(row.user_plays) + 1) / 5, 1);
-      const weight = SmartShuffleHeap.computeWeight({
+      const preferenceWeight = SmartShuffleHeap.computeWeight({
         skipRate: 0,
         recencyHours: Number(row.recency_hours) || 24,
         affinity,
       });
+      // Keep listening-taste bias, but add fresh per-request entropy so equal
+      // or near-equal tracks do not fall back to their original playlist order.
+      const shuffleWeight = preferenceWeight * 0.4 + Math.random() * 6;
       heap.push(
         {
           master_track_id: row.master_track_id,
           title: row.title,
           duration_seconds: row.duration_seconds,
         },
-        weight
+        shuffleWeight
       );
     }
 
