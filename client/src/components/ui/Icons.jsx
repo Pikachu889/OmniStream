@@ -22,11 +22,134 @@ export function SignalMark({ size = 24, className = '' }) {
       focusable="false"
       className={className}
     >
-      <path d="M5 19V5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" opacity="0.55" />
-      <path d="M9 16.5a5 5 0 0 1 0-9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-      <path d="M13 19a8 8 0 0 0 0-14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" opacity="0.7" />
+      <path d="M5 19V5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" opacity="0.55" />
+      <path d="M9 16.5a5 5 0 0 1 0-9" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      <path d="M13 19a8 8 0 0 0 0-14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" opacity="0.7" />
       <circle cx="5" cy="19" r="1.6" fill="currentColor" />
       <circle cx="5" cy="5" r="1.1" fill="currentColor" opacity="0.7" />
+    </svg>
+  );
+}
+
+export function HomeIcon(props) {
+  return (
+    <svg {...svgProps} {...props}>
+      <path d="M3.5 10.5 12 3.5l8.5 7v9a1.5 1.5 0 0 1-1.5 1.5h-4.5v-6h-5v6H5a1.5 1.5 0 0 1-1.5-1.5v-9Z" />
+    </svg>
+  );
+}
+
+export function LibraryIcon(props) {
+  return (
+    <svg {...svgProps} {...props}>
+      <path d="M5 5v14M10 5v14M15 5.5l4 13.5" />
+      <path d="M4 19h16" opacity="0.4" />
+    </svg>
+  );
+}
+
+export function SidebarIcon(props) {
+  return (
+    <svg {...svgProps} {...props}>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+      <path d="M9.5 4.5v15" />
+    </svg>
+  );
+}
+
+export function QueueIcon(props) {
+  return (
+    <svg {...svgProps} {...props}>
+      <path d="M4 6h16M4 11h10M4 16h8" />
+      <path d="m16 13.5 5 3-5 3v-6Z" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function ListPlusIcon(props) {
+  return (
+    <svg {...svgProps} {...props}>
+      <path d="M4 6h14M4 11h10M4 16h8" />
+      <path d="M17 13v6M14 16h6" />
+    </svg>
+  );
+}
+
+export function PanelRightIcon(props) {
+  return (
+    <svg {...svgProps} {...props}>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+      <path d="M14.5 4.5v15" />
+    </svg>
+  );
+}
+
+export function ExpandIcon(props) {
+  return (
+    <svg {...svgProps} {...props} width={15} height={15}>
+      <path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6" />
+    </svg>
+  );
+}
+
+export function CollapseIcon(props) {
+  return (
+    <svg {...svgProps} {...props} width={15} height={15}>
+      <path d="M14 10h5V5M10 14H5v5M14 10l6-6M10 14l-6 6" />
+    </svg>
+  );
+}
+
+export function SkipBackIcon(props) {
+  return (
+    <svg {...svgProps} {...props} width={16} height={16}>
+      <path d="M6 5v14" />
+      <path d="M18 5.5 9.5 12 18 18.5V5.5Z" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function SkipForwardIcon(props) {
+  return (
+    <svg {...svgProps} {...props} width={16} height={16}>
+      <path d="M18 5v14" />
+      <path d="M6 5.5 14.5 12 6 18.5V5.5Z" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function MoreIcon(props) {
+  return (
+    <svg {...svgProps} {...props} width={16} height={16}>
+      <circle cx="5.5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <circle cx="18.5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function MusicIcon(props) {
+  return (
+    <svg {...svgProps} {...props}>
+      <path d="M9 18V6l10-2v12" />
+      <circle cx="6.5" cy="18" r="2.5" />
+      <circle cx="16.5" cy="16" r="2.5" />
+    </svg>
+  );
+}
+
+export function TrashIcon(props) {
+  return (
+    <svg {...svgProps} {...props} width={15} height={15}>
+      <path d="M4.5 7h15M9.5 4h5M7 7v12a1.5 1.5 0 0 0 1.5 1.5h7A1.5 1.5 0 0 0 17 19V7" />
+    </svg>
+  );
+}
+
+export function PlusIcon(props) {
+  return (
+    <svg {...svgProps} {...props} width={15} height={15}>
+      <path d="M12 5v14M5 12h14" />
     </svg>
   );
 }
@@ -148,6 +271,32 @@ export function EyeIcon({ hidden = false, ...props }) {
       <path d="M2.5 12S6 5.8 12 5.8 21.5 12 21.5 12 18 18.2 12 18.2 2.5 12 2.5 12Z" />
       <circle cx="12" cy="12" r="2.6" />
       {hidden && <path d="M4 4 20 20" />}
+    </svg>
+  );
+}
+
+export function SignalBars() {
+  return (
+    <span className="signal-bars" aria-hidden="true">
+      <span className="signal-bar" />
+      <span className="signal-bar" />
+      <span className="signal-bar" />
+    </span>
+  );
+}
+
+export function ArrowLeftIcon(props) {
+  return (
+    <svg {...svgProps} {...props} width={16} height={16}>
+      <path d="m15 18-6-6 6-6" />
+    </svg>
+  );
+}
+
+export function ArrowRightIcon(props) {
+  return (
+    <svg {...svgProps} {...props} width={16} height={16}>
+      <path d="m9 6 6 6-6 6" />
     </svg>
   );
 }

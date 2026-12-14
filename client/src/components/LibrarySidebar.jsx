@@ -1,0 +1,216 @@
+import { useMemo, useState } from 'react';
+import {
+  AlertIcon,
+  LibraryIcon,
+  PlusIcon,
+  RefreshIcon,
+  SidebarIcon,
+} from './ui/Icons';
+import TrackArtwork from './ui/TrackArtwork';
+import { formatCount, playlistTypeLabel } from '../lib/format';
+
+const TYPE_FILTERS = [
+  { key: 'all', label: 'All' },
+  { key: 'Standard', label: 'Playlists' },
+  { key: 'Imported', label: 'Imported' },
+  { key: 'Blend', label: 'Blends' },
+];
+
+function SidebarSkeleton() {
+  return (
+    <div className="p-2" aria-hidden="true">
+      {[0, 1, 2, 3].map((row) => (
+        <div key={row} className="flex items-center gap-2 p-2">
+          <span className="skeleton h-10 w-10 shrink-0 rounded-md" />
+          <span className="skeleton h-3 flex-1" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export default function LibrarySidebar({
+  playlists,
+  loading,
+  error,
+  selectedPlaylistId,
+  activeView,
+  currentUserId,
+  collapsed,
+  drawerOpen,
+  onToggleCollapse,
+  onCloseDrawer,
+  onSelectPlaylist,
+  onNavigateLibrary,
+  onRetry,
+  onCreateBlend,
+  onImport,
+}) {
+  const [typeFilter, setTypeFilter] = useState('all');
+
+  const filteredPlaylists = useMemo(() => {
+    if (typeFilter === 'all') return playlists;
+    return playlists.filter((pl) => pl.playlist_type === typeFilter);
+  }, [playlists, typeFilter]);
+
+  return (
+    <aside
+      aria-label="Your Library"
+      className={`library-sidebar ${collapsed ? 'is-collapsed' : ''} ${drawerOpen ? 'is-drawer-open' : ''}`.trim()}
+    >
+      <div className="sidebar-head">
+        <button
+          type="button"
+          className="sidebar-title-btn"
+          onClick={() => {
+            onNavigateLibrary();
+            onCloseDrawer?.();
+          }}
+          title="Open Track Library"
+        >
+          <LibraryIcon width={18} height={18} />
+          <span className="sidebar-label">Your Library</span>
+        </button>
+
+        <div className="sidebar-head-actions">
+          <button
+            type="button"
+            onClick={onCreateBlend}
+            className="icon-btn icon-btn-sm sidebar-label"
+            aria-label="Create a blend playlist"
+            title="Create blend"
+          >
+            <PlusIcon width={16} height={16} />
+          </button>
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            className="icon-btn icon-btn-sm"
+            aria-label={collapsed && !drawerOpen ? 'Expand library sidebar' : 'Collapse library sidebar'}
+            title={collapsed && !drawerOpen ? 'Expand library' : 'Collapse library'}
+          >
+            <SidebarIcon width={15} height={15} />
+          </button>
+        </div>
+      </div>
+
+      {playlists.length > 0 && (
+        <div className="sidebar-filters">
+          {TYPE_FILTERS.map((f) => (
+            <button
+              key={f.key}
+              type="button"
+              className="chip"
+              aria-pressed={typeFilter === f.key}
+              onClick={() => setTypeFilter(f.key)}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="sidebar-scroll">
+        {loading && (
+          <>
+            <p className="visually-hidden" role="status" aria-live="polite">
+              Loading playlists…
+            </p>
+            <SidebarSkeleton />
+          </>
+        )}
+
+        {!loading && error && (
+          <div className="sidebar-callout" role="alert">
+            <div className="flex items-center gap-2 text-xs font-bold text-paper">
+              <AlertIcon width={15} height={15} />
+              <span>Library API offline</span>
+            </div>
+            <p className="sidebar-callout-sub">
+              Start the backend server to load saved playlists, or play live tracks on Home.
+            </p>
+            <div className="flex flex-wrap gap-2 mt-1">
+              <button type="button" onClick={onRetry} className="btn btn-primary btn-sm">
+                <RefreshIcon width={13} height={13} />
+                Retry
+              </button>
+              <button type="button" onClick={onImport} className="btn btn-secondary btn-sm">
+                Import
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!loading && !error && playlists.length === 0 && (
+          <div className="sidebar-callout">
+            <h3 className="sidebar-callout-title">Create your first blend</h3>
+            <p className="sidebar-callout-sub">
+              Combine listening tastes with another listener or import playlists from a service.
+            </p>
+            <div className="flex flex-wrap gap-2 mt-1">
+              <button type="button" onClick={onCreateBlend} className="btn btn-primary btn-sm">
+                Make a blend
+              </button>
+              <button type="button" onClick={onImport} className="btn btn-secondary btn-sm">
+                Import
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!loading && !error && playlists.length > 0 && filteredPlaylists.length === 0 && (
+          <p className="state-text p-3 sidebar-label">No {typeFilter.toLowerCase()} playlists.</p>
+        )}
+
+        {!loading && !error && filteredPlaylists.length > 0 && (
+          <nav aria-label="Saved and shared playlists">
+            {filteredPlaylists.map((pl) => {
+              const isCurrent =
+                activeView === 'playlist' && String(selectedPlaylistId) === String(pl.playlist_id);
+              return (
+                <button
+                  key={pl.playlist_id}
+                  type="button"
+                  className="sidebar-pl-row"
+                  aria-current={isCurrent ? 'page' : undefined}
+                  title={`${pl.title} · ${formatCount(pl.track_count)} tracks`}
+                  onClick={() => {
+                    onSelectPlaylist(pl.playlist_id);
+                    onCloseDrawer?.();
+                  }}
+                >
+                  <TrackArtwork
+                    title={pl.title}
+                    artists={pl.owner_username || pl.playlist_type}
+                    size={42}
+                    active={isCurrent}
+                  />
+                  <span className="sidebar-pl-text min-w-0 flex-1">
+                    <span className="sidebar-pl-title">{pl.title}</span>
+                    <span className="sidebar-pl-meta">
+                      {playlistTypeLabel(pl)} · {formatCount(pl.track_count)} track
+                      {Number(pl.track_count) === 1 ? '' : 's'}
+                      {pl.owner_username && pl.owner_id !== currentUserId
+                        ? ` · ${pl.owner_username}`
+                        : ''}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
+        )}
+      </div>
+
+      <div className="sidebar-foot">
+        <div className="sidebar-foot-links">
+          <span>Spotify</span>
+          <span>YouTube</span>
+          <span>SoundCloud</span>
+          <span>Local uploads</span>
+        </div>
+        <span>Provider playback stays on the owning service.</span>
+      </div>
+    </aside>
+  );
+}

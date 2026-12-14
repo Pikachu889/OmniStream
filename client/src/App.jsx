@@ -1,28 +1,45 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  fetchPlaylistDetail,
   fetchPlaylists,
+  fetchSmartShuffle,
   fetchTracks,
   fetchTrackStream,
   fetchUsers,
 } from './api';
-import SearchBar from './components/SearchBar';
+import ShellHeader from './components/ShellHeader';
+import LibrarySidebar from './components/LibrarySidebar';
+import HomeView from './components/HomeView';
 import TrackList from './components/TrackList';
 import PlaylistView from './components/PlaylistView';
+import ArtistView from './components/ArtistView';
+import SearchResultsView from './components/SearchResultsView';
+import NowPlayingPanel from './components/NowPlayingPanel';
 import AudioPlayer from './components/AudioPlayer';
 import ImportExportModal from './components/ImportExportModal';
 import BlendDialog from './components/BlendDialog';
 import UploadModal from './components/UploadModal';
 import AuthModal from './components/AuthModal';
-import ProviderMark from './components/ui/ProviderMark';
-import { BlendIcon, SignalMark, SyncIcon, UploadIcon } from './components/ui/Icons';
-import { formatCount, formatLongDuration } from './lib/format';
+import { HomeIcon, LibraryIcon, SearchIcon, SyncIcon } from './components/ui/Icons';
+import { buildArtistDiscographies } from './lib/artists';
+import { useLocalUploadSrc } from './lib/useLocalUploadSrc';
+import {
+  clearUpcomingQueue,
+  enqueueLast,
+  enqueueNext,
+  playTrackImmediate,
+  removeQueueEntry,
+  replaceQueueWithTracks,
+  stepQueue,
+} from './lib/queue';
 
 const AUTH_STORAGE_KEY = 'omnistream_auth';
-const SOURCE_PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload'];
+
 const STARTER_TRACKS = [
   {
     title: 'Need 2',
     artists: 'Pinegrove',
+    artwork_url: 'https://i.ytimg.com/vi/ZzdbigKn6Nw/hqdefault.jpg',
     sources: [
       {
         platform: 'Spotify',
@@ -41,6 +58,7 @@ const STARTER_TRACKS = [
   {
     title: 'Get Lucky',
     artists: 'Daft Punk, Pharrell Williams, Nile Rodgers',
+    artwork_url: 'https://i.ytimg.com/vi/5NV6Rdv1a3I/hqdefault.jpg',
     sources: [
       {
         platform: 'Spotify',
@@ -81,16 +99,87 @@ export default function App() {
   const currentUserId = auth?.user?.user_id || null;
   const authToken = auth?.token || '';
 
+  // Navigation & layout history state
+  const [navHistory, setNavHistory] = useState([{ view: 'home', playlistId: null, artistName: '' }]);
+  const [navIndex, setNavIndex] = useState(0);
+  const currentNav = navHistory[navIndex] || { view: 'home', playlistId: null, artistName: '' };
+  const activeView = currentNav.view;
+  const selectedPlaylistId = currentNav.playlistId;
+  const selectedArtistName = currentNav.artistName;
+
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [tabletDrawerOpen, setTabletDrawerOpen] = useState(false);
+  const [rightPanelMode, setRightPanelMode] = useState('closed'); // 'now-playing' | 'queue' | 'closed'
+  const [stageExpanded, setStageExpanded] = useState(false);
+
+  // Selected playlist detail state
+  const [playlistDetail, setPlaylistDetail] = useState(null);
+  const [playlistDetailLoading, setPlaylistDetailLoading] = useState(false);
+  const [playlistDetailError, setPlaylistDetailError] = useState('');
+  const [playlistShuffled, setPlaylistShuffled] = useState(false);
+
+  // Search state synced from SearchBar for SearchResultsView
+  const [searchState, setSearchState] = useState({
+    query: '',
+    local_results: [],
+    provider_results: [],
+    provider_status: {},
+    loading: false,
+    error: '',
+  });
+
+  // Playback & client-side queue state
   const [activeTrack, setActiveTrack] = useState(null);
   const [stream, setStream] = useState(null);
   const [streamLoading, setStreamLoading] = useState(false);
   const [streamError, setStreamError] = useState('');
   const [preferredPlatform, setPreferredPlatform] = useState('');
+  const [queueState, setQueueState] = useState({ queue: [], queueIndex: -1 });
 
+  // Modals
   const [syncOpen, setSyncOpen] = useState(false);
+  const [syncInitialMode, setSyncInitialMode] = useState('import');
+  const [syncExportPlaylistId, setSyncExportPlaylistId] = useState('');
   const [blendOpen, setBlendOpen] = useState(false);
+  const [blendTargetUserId, setBlendTargetUserId] = useState('');
   const [uploadOpen, setUploadOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
+
+  const { localAudioSrc, localNotice } = useLocalUploadSrc(activeTrack, stream, authToken);
+
+  const artistDiscographies = useMemo(
+    () => buildArtistDiscographies(tracks, STARTER_TRACKS),
+    [tracks]
+  );
+
+  const selectedArtist = useMemo(
+    () =>
+      artistDiscographies.find(
+        (a) => a.name.toLowerCase() === String(selectedArtistName || '').toLowerCase()
+      ) || null,
+    [artistDiscographies, selectedArtistName]
+  );
+
+  const navigateTo = useCallback(
+    (nextEntry) => {
+      setNavHistory((prev) => {
+        const sliced = prev.slice(0, navIndex + 1);
+        const top = sliced[sliced.length - 1];
+        if (
+          top &&
+          top.view === nextEntry.view &&
+          top.playlistId === nextEntry.playlistId &&
+          top.artistName === nextEntry.artistName
+        ) {
+          return prev;
+        }
+        const updated = [...sliced, nextEntry];
+        setNavIndex(updated.length - 1);
+        return updated;
+      });
+    },
+    [navIndex]
+  );
 
   const loadLibrary = useCallback(async () => {
     setTracksLoading(true);
@@ -126,6 +215,67 @@ export default function App() {
       .catch(() => {});
   }, [loadLibrary, loadPlaylists]);
 
+  const fetchDetailForId = useCallback(
+    async (playlistId) => {
+      if (!playlistId) return;
+      setPlaylistDetailLoading(true);
+      setPlaylistDetailError('');
+      setPlaylistShuffled(false);
+      try {
+        const detail = await fetchPlaylistDetail(playlistId, authToken);
+        setPlaylistDetail(detail);
+      } catch (err) {
+        setPlaylistDetail(null);
+        setPlaylistDetailError(err.message);
+      } finally {
+        setPlaylistDetailLoading(false);
+      }
+    },
+    [authToken]
+  );
+
+  const loadPlaylistDetail = useCallback(
+    (playlistId) => {
+      if (!playlistId) return;
+      navigateTo({ view: 'playlist', playlistId, artistName: '' });
+      fetchDetailForId(playlistId);
+    },
+    [navigateTo, fetchDetailForId]
+  );
+
+  // Sync playlist detail when navigating history or auth changes
+  useEffect(() => {
+    if (activeView === 'playlist' && selectedPlaylistId) {
+      fetchDetailForId(selectedPlaylistId);
+    }
+  }, [activeView, selectedPlaylistId, authToken, fetchDetailForId]);
+
+  useEffect(() => {
+    function handleKeyDown(event) {
+      if (event.key === 'Escape') {
+        if (stageExpanded) setStageExpanded(false);
+        if (tabletDrawerOpen) setTabletDrawerOpen(false);
+        return;
+      }
+      if (
+        event.key === '/' &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')
+      ) {
+        event.preventDefault();
+        document.getElementById('omni-search')?.focus();
+      }
+    }
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [stageExpanded, tabletDrawerOpen]);
+
+  useEffect(() => {
+    if (!activeTrack) setStageExpanded(false);
+  }, [activeTrack]);
+
   const summary = useMemo(() => {
     const sources = tracks.reduce(
       (total, track) => total + (Number(track.available_sources) || 0),
@@ -158,6 +308,9 @@ export default function App() {
 
   const resolveAndPlay = useCallback(
     async (track, platformOverride) => {
+      if (!track) return;
+      setRightPanelMode((prev) => (prev === 'closed' ? 'now-playing' : prev));
+
       if (track._kind === 'live') {
         setActiveTrack(track);
         setStreamLoading(false);
@@ -200,6 +353,56 @@ export default function App() {
     [preferredPlatform]
   );
 
+  function handlePlayTrackDirect(track) {
+    if (!track) return;
+    setQueueState((prev) => playTrackImmediate(prev, track));
+    resolveAndPlay(track);
+  }
+
+  function handlePlayAll(trackList) {
+    const next = replaceQueueWithTracks(trackList, 0);
+    setQueueState({ queue: next.queue, queueIndex: next.queueIndex });
+    if (next.activeTrack) {
+      resolveAndPlay(next.activeTrack);
+    }
+  }
+
+  function handlePlayNext(track) {
+    setQueueState((prev) => enqueueNext(prev, track));
+    if (rightPanelMode === 'closed') {
+      setRightPanelMode('queue');
+    }
+  }
+
+  function handleAddToQueue(track) {
+    setQueueState((prev) => enqueueLast(prev, track));
+    if (rightPanelMode === 'closed') {
+      setRightPanelMode('queue');
+    }
+  }
+
+  function handlePlayQueueIndex(idx) {
+    const entry = queueState.queue[idx];
+    if (!entry) return;
+    setQueueState((prev) => ({ ...prev, queueIndex: idx }));
+    resolveAndPlay(entry.track);
+  }
+
+  function handleStepQueue(delta) {
+    const target = stepQueue(queueState, delta);
+    if (!target) return;
+    setQueueState((prev) => ({ ...prev, queueIndex: target.queueIndex }));
+    resolveAndPlay(target.track);
+  }
+
+  function handleRemoveQueueEntry(uid) {
+    setQueueState((prev) => removeQueueEntry(prev, uid));
+  }
+
+  function handleClearQueue() {
+    setQueueState((prev) => clearUpcomingQueue(prev));
+  }
+
   function handleChangePlatform(nextPlatform) {
     setPreferredPlatform(nextPlatform);
     if (activeTrack) {
@@ -207,17 +410,48 @@ export default function App() {
     }
   }
 
-  function jumpTo(sectionId, headingId) {
-    const section = document.getElementById(sectionId);
-    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    section?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
-    if (headingId) {
-      const heading = document.getElementById(headingId);
-      if (heading) {
-        heading.setAttribute('tabindex', '-1');
-        heading.focus({ preventScroll: true });
-      }
+  async function handleSmartShuffle() {
+    if (!playlistDetail) return;
+    setPlaylistDetailLoading(true);
+    setPlaylistDetailError('');
+    try {
+      const data = await fetchSmartShuffle(playlistDetail.playlist_id, currentUserId, authToken);
+      setPlaylistDetail((prev) => {
+        if (!prev) return prev;
+        const known = new Map((prev.tracks || []).map((track) => [track.master_track_id, track]));
+        const nextTracks = (data.tracks || []).map((track) => ({
+          ...(known.get(track.master_track_id) || {}),
+          ...track,
+        }));
+        return { ...prev, tracks: nextTracks };
+      });
+      setPlaylistShuffled(true);
+    } catch (err) {
+      setPlaylistDetailError(err.message);
+    } finally {
+      setPlaylistDetailLoading(false);
     }
+  }
+
+  function handleToggleSidebar() {
+    if (window.innerWidth < 1024) {
+      setTabletDrawerOpen((v) => !v);
+    } else {
+      setSidebarCollapsed((v) => !v);
+    }
+  }
+
+  function handleToggleRightPanel(targetMode) {
+    setRightPanelMode((prev) => {
+      if (prev === targetMode) return 'closed';
+      return targetMode;
+    });
+  }
+
+  function openSyncModal(mode = 'import', exportPlaylistId = '') {
+    setSyncInitialMode(mode);
+    setSyncExportPlaylistId(exportPlaylistId ? String(exportPlaylistId) : '');
+    setSyncOpen(true);
   }
 
   function focusSearch() {
@@ -229,261 +463,185 @@ export default function App() {
     setAuthOpen(true);
   }
 
-  const username = auth?.user?.username || '';
+  const canGoPrev = queueState.queue.length > 0 && queueState.queueIndex > 0;
+  const canGoNext =
+    queueState.queue.length > 0 &&
+    (queueState.queueIndex < 0 || queueState.queueIndex < queueState.queue.length - 1);
+
+  const canNavBack = navIndex > 0;
+  const canNavForward = navIndex < navHistory.length - 1;
 
   return (
     <div className="app-shell">
-      <header className="app-header">
-        <div className="shell-width">
-          <div className="station-bar">
-            <button
-              type="button"
-              className="brand"
-              onClick={() => jumpTo('room-top', 'room-title')}
-              aria-label="OmniStream, back to the top of the listening room"
-            >
-              <span className="brand-mark">
-                <SignalMark size={19} />
-              </span>
-              <span className="min-w-0">
-                <span className="brand-word">OmniStream</span>
-                <span className="brand-note">Cross-platform listening</span>
-              </span>
-            </button>
+      <ShellHeader
+        activeView={activeView}
+        canGoBack={canNavBack}
+        canGoForward={canNavForward}
+        onGoBack={() => canNavBack && setNavIndex((i) => Math.max(i - 1, 0))}
+        onGoForward={() => canNavForward && setNavIndex((i) => Math.min(i + 1, navHistory.length - 1))}
+        onNavigate={(view) => navigateTo({ view, playlistId: null, artistName: '' })}
+        onSelectSearchTrack={(t) => handlePlayTrackDirect(t)}
+        onSearchStateChange={setSearchState}
+        onOpenFullSearch={() => navigateTo({ view: 'search', playlistId: null, artistName: '' })}
+        auth={auth}
+        onOpenAuth={() => setAuthOpen(true)}
+        onSignOut={handleSignOut}
+        onOpenBlend={() => {
+          setBlendTargetUserId('');
+          setBlendOpen(true);
+        }}
+        onOpenUpload={() => setUploadOpen(true)}
+        onOpenSync={() => openSyncModal('import')}
+      />
 
-            <div className="search-slot">
-              <SearchBar onSelectTrack={(t) => resolveAndPlay(t)} />
-            </div>
+      <div className="shell-body">
+        <LibrarySidebar
+          playlists={playlists}
+          loading={playlistsLoading}
+          error={playlistsError}
+          selectedPlaylistId={selectedPlaylistId}
+          activeView={activeView}
+          currentUserId={currentUserId}
+          collapsed={sidebarCollapsed}
+          drawerOpen={tabletDrawerOpen}
+          onToggleCollapse={handleToggleSidebar}
+          onCloseDrawer={() => setTabletDrawerOpen(false)}
+          onSelectPlaylist={loadPlaylistDetail}
+          onNavigateLibrary={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
+          onRetry={loadPlaylists}
+          onCreateBlend={() => {
+            setBlendTargetUserId('');
+            setBlendOpen(true);
+          }}
+          onImport={() => openSyncModal('import')}
+        />
 
-            <div className="account">
-              {auth?.user ? (
-                <>
-                  <span className="avatar" aria-hidden="true">
-                    {username.slice(0, 2) || 'OS'}
-                  </span>
-                  <span className="account-name" title={username}>
-                    {username}
-                  </span>
-                  <button type="button" onClick={handleSignOut} className="btn btn-ghost btn-sm">
-                    Sign out
-                  </button>
-                </>
-              ) : (
-                <button type="button" onClick={() => setAuthOpen(true)} className="btn btn-primary btn-sm">
-                  Sign in
-                </button>
-              )}
-            </div>
-          </div>
+        <main className="center-stage">
+          {activeView === 'home' && (
+            <HomeView
+              auth={auth}
+              tracks={tracks}
+              tracksLoading={tracksLoading}
+              tracksError={tracksError}
+              playlists={playlists}
+              playlistsLoading={playlistsLoading}
+              playlistsError={playlistsError}
+              users={users}
+              artists={artistDiscographies}
+              summary={summary}
+              starterTracks={STARTER_TRACKS}
+              activeTrackId={activeTrack?.master_track_id}
+              onPlayTrack={(t) => handlePlayTrackDirect(t)}
+              onPlayNext={handlePlayNext}
+              onAddToQueue={handleAddToQueue}
+              onSelectPlaylist={loadPlaylistDetail}
+              onSelectArtist={(name) =>
+                navigateTo({ view: 'artist', playlistId: null, artistName: name })
+              }
+              onNavigateLibrary={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
+              onOpenAuth={() => setAuthOpen(true)}
+              onOpenUpload={() => setUploadOpen(true)}
+              onOpenSync={() => openSyncModal('import')}
+              onBlendWithUser={(userId) => {
+                setBlendTargetUserId(String(userId));
+                setBlendOpen(true);
+              }}
+              onRetryAll={() => {
+                loadLibrary();
+                loadPlaylists();
+              }}
+            />
+          )}
 
-          <div className="header-sub">
-            <nav className="workspace-nav" aria-label="Workspace sections">
-              <button type="button" className="nav-btn" onClick={() => jumpTo('library', 'library-title')}>
-                Library
-              </button>
-              <button type="button" className="nav-btn" onClick={() => jumpTo('playlists', 'playlists-title')}>
-                Playlists
-              </button>
-              <button type="button" className="nav-btn" onClick={() => jumpTo('signal-guide', 'signal-guide-title')}>
-                Playback notes
-              </button>
-            </nav>
-            <div className="header-actions">
-              <button
-                type="button"
-                onClick={() => setBlendOpen(true)}
-                className="btn btn-secondary btn-sm"
-                aria-label="Create a blend playlist"
-              >
-                <BlendIcon width={14} height={14} />
-                <span>Blend</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setUploadOpen(true)}
-                className="btn btn-secondary btn-sm"
-                aria-label="Upload audio"
-              >
-                <UploadIcon width={14} height={14} />
-                <span>Upload</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setSyncOpen(true)}
-                className="btn btn-secondary btn-sm"
-                aria-label="Import or export playlists with a provider"
-              >
-                <SyncIcon width={14} height={14} />
-                <span className="hidden sm:inline">Import / Export</span>
-                <span className="sm:hidden">Sync</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      </header>
-
-      <div id="app-scroll" className="app-scroll">
-        <main className="shell-width">
-          <section id="room-top" className="masthead" aria-labelledby="room-title">
-            <div>
-              <p className="masthead-kicker">Search and play across providers</p>
-              <h1 id="room-title" className="masthead-title">
-                Library
-              </h1>
-              <p className="masthead-lede">
-                Search the catalog, compare available sources, and listen in the
-                provider&apos;s own player. Your uploads stay in your library.
-              </p>
-              <div className="masthead-actions">
-                <button type="button" onClick={focusSearch} className="btn btn-primary">
-                  Find a track
-                </button>
-                <button type="button" onClick={() => setUploadOpen(true)} className="btn btn-secondary">
-                  <UploadIcon width={15} height={15} />
-                  Upload audio
-                </button>
-              </div>
-            </div>
-
-            <div className="index-panel">
-              <div className="index-label">
-                <span>Track index</span>
-                <span className="tabular">
-                  {tracksError ? 'Unavailable' : tracksLoading ? 'Loading' : 'Loaded'}
-                </span>
-              </div>
-              <dl className="stat-grid">
-                <div>
-                  <dd className="stat-value">{tracksLoading ? '–' : formatCount(tracks.length)}</dd>
-                  <dt className="stat-label">Tracks</dt>
-                </div>
-                <div>
-                  <dd className="stat-value">{tracksLoading ? '–' : formatCount(summary.sources)}</dd>
-                  <dt className="stat-label">Linked sources</dt>
-                </div>
-                <div>
-                  <dd className="stat-value">{playlistsLoading ? '–' : formatCount(playlists.length)}</dd>
-                  <dt className="stat-label">Playlists</dt>
-                </div>
-                <div>
-                  <dd className="stat-value">
-                    {tracksLoading ? '–' : formatLongDuration(summary.duration)}
-                  </dd>
-                  <dt className="stat-label">Library runtime</dt>
-                </div>
-              </dl>
-
-            </div>
-          </section>
-
-          <section className="starter-room" aria-labelledby="starter-title">
-            <div className="starter-heading">
-              <div>
-                <p className="panel-kicker">Live examples</p>
-                <h2 id="starter-title">Play a provider track</h2>
-              </div>
-              <span className="starter-note">Spotify and YouTube</span>
-            </div>
-            <div className="starter-grid">
-              {STARTER_TRACKS.map((item) => (
-                <article className="starter-card" key={item.title}>
-                  <div className="starter-card-top">
-                    <h3 className="starter-title">{item.title}</h3>
-                    <span className="starter-note">{item.sources.length} sources</span>
-                  </div>
-                  <p className="starter-artist">{item.artists}</p>
-                  <div className="starter-sources" aria-label={`Play ${item.title} on a provider`}>
-                    {item.sources.map((source) => (
-                      <button
-                        type="button"
-                        className="starter-source"
-                        key={`${item.title}-${source.platform}`}
-                        onClick={() => resolveAndPlay({
-                          ...item,
-                          ...source,
-                          _kind: 'live',
-                          provider: source.platform,
-                          playable: true,
-                        })}
-                      >
-                        <ProviderMark platform={source.platform} showLabel={false} />
-                        <span>Play on {source.platform}</span>
-                      </button>
-                    ))}
-                  </div>
-                </article>
-              ))}
-            </div>
-          </section>
-
-          <div className="workspace-grid">
+          {activeView === 'library' && (
             <TrackList
               tracks={tracks}
               loading={tracksLoading}
               error={tracksError}
               activeTrackId={activeTrack?.master_track_id}
-              onPlayTrack={(t) => resolveAndPlay(t)}
+              onPlayTrack={(t) => handlePlayTrackDirect(t)}
+              onPlayNext={handlePlayNext}
+              onAddToQueue={handleAddToQueue}
               onRetry={loadLibrary}
               onUpload={() => setUploadOpen(true)}
-              onImport={() => setSyncOpen(true)}
+              onImport={() => openSyncModal('import')}
               onSearchFocus={focusSearch}
+              onSelectArtist={(name) =>
+                navigateTo({ view: 'artist', playlistId: null, artistName: name })
+              }
             />
-            <div className="workspace-side">
-              <PlaylistView
-                playlists={playlists}
-                loading={playlistsLoading}
-                error={playlistsError}
-                currentUserId={currentUserId}
-                authToken={authToken}
-                onPlayTrack={(t) => resolveAndPlay(t)}
-                onRetry={loadPlaylists}
-                onCreateBlend={() => setBlendOpen(true)}
-                onImport={() => setSyncOpen(true)}
-              />
+          )}
 
-              <aside
-                id="signal-guide"
-                className="panel guide-panel workspace-section"
-                aria-labelledby="signal-guide-title"
-              >
-                <div className="panel-head">
-                  <div>
-                    <p className="panel-kicker">Playback behavior</p>
-                    <h2 id="signal-guide-title" className="panel-title">
-                      Playback notes
-                    </h2>
-                  </div>
-                </div>
-                <div className="guide-body">
-                  <p>
-                    When available, Spotify, YouTube, and SoundCloud play in
-                    their provider player. Your uploads stream from your library.
-                  </p>
-                  <div className="provider-line">
-                    {SOURCE_PLATFORMS.map((platform) => (
-                      <ProviderMark key={platform} platform={platform} />
-                    ))}
-                  </div>
-                  <p className="field-hint">
-                    Some tracks cannot be embedded. When that happens, use the
-                    link to open the track on its provider.
-                  </p>
-                </div>
-              </aside>
-            </div>
-          </div>
+          {activeView === 'playlist' && (
+            <PlaylistView
+              playlist={playlistDetail}
+              loading={playlistDetailLoading}
+              error={playlistDetailError}
+              isShuffled={playlistShuffled}
+              activeTrackId={activeTrack?.master_track_id}
+              onPlayTrack={(t) => handlePlayTrackDirect(t)}
+              onPlayAll={handlePlayAll}
+              onPlayNext={handlePlayNext}
+              onAddToQueue={handleAddToQueue}
+              onSmartShuffle={handleSmartShuffle}
+              onRefresh={() => fetchDetailForId(selectedPlaylistId)}
+              onExport={(playlistId) => openSyncModal('export', playlistId)}
+              onSelectArtist={(name) =>
+                navigateTo({ view: 'artist', playlistId: null, artistName: name })
+              }
+              onBackToLibrary={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
+            />
+          )}
 
-          <footer className="room-footer">
-            <span>
-              <strong>OmniStream</strong> · one library for Spotify, YouTube,
-              SoundCloud, and your uploads.
-            </span>
-            <span>
-              Each platform controls its player. Your uploads play from your
-              authenticated library.
-            </span>
-          </footer>
+          {activeView === 'artist' && (
+            <ArtistView
+              artist={selectedArtist}
+              activeTrack={activeTrack}
+              onPlayTrack={(t) => handlePlayTrackDirect(t)}
+              onPlayAll={handlePlayAll}
+              onPlayNext={handlePlayNext}
+              onAddToQueue={handleAddToQueue}
+              onBack={() =>
+                canNavBack
+                  ? setNavIndex((i) => Math.max(i - 1, 0))
+                  : navigateTo({ view: 'home', playlistId: null, artistName: '' })
+              }
+            />
+          )}
+
+          {activeView === 'search' && (
+            <SearchResultsView
+              searchState={searchState}
+              onSearchStateChange={setSearchState}
+              onPlayTrack={(t) => handlePlayTrackDirect(t)}
+              onPlayNext={handlePlayNext}
+              onAddToQueue={handleAddToQueue}
+              onFocusSearch={focusSearch}
+            />
+          )}
         </main>
+
+        <NowPlayingPanel
+          mode={rightPanelMode}
+          expanded={stageExpanded}
+          onChangeMode={(mode) => setRightPanelMode(mode)}
+          onToggleExpand={() => setStageExpanded((v) => !v)}
+          onClose={() => setRightPanelMode('closed')}
+          track={activeTrack}
+          stream={stream}
+          loading={streamLoading}
+          error={streamError}
+          localAudioSrc={localAudioSrc}
+          localNotice={localNotice}
+          preferredPlatform={preferredPlatform}
+          onChangePlatform={handleChangePlatform}
+          onUseAutoSource={() => handleChangePlatform('')}
+          queue={queueState.queue}
+          queueIndex={queueState.queueIndex}
+          onPlayQueueIndex={handlePlayQueueIndex}
+          onRemoveQueueEntry={handleRemoveQueueEntry}
+          onClearQueue={handleClearQueue}
+        />
       </div>
 
       <AudioPlayer
@@ -491,17 +649,73 @@ export default function App() {
         stream={stream}
         loading={streamLoading}
         error={streamError}
+        localAudioSrc={localAudioSrc}
+        localNotice={localNotice}
         preferredPlatform={preferredPlatform}
         onChangePlatform={handleChangePlatform}
-        authToken={authToken}
+        rightPanelMode={rightPanelMode}
+        stageExpanded={stageExpanded}
+        onToggleRightPanel={handleToggleRightPanel}
+        onToggleExpand={() => setStageExpanded((v) => !v)}
+        canGoPrev={canGoPrev}
+        canGoNext={canGoNext}
+        queueCount={queueState.queue.length}
+        onPrev={() => handleStepQueue(-1)}
+        onNext={() => handleStepQueue(1)}
       />
+
+      <nav className="mobile-nav" aria-label="Mobile navigation">
+        <button
+          type="button"
+          className="mobile-nav-btn"
+          aria-current={activeView === 'home' ? 'page' : undefined}
+          onClick={() => navigateTo({ view: 'home', playlistId: null, artistName: '' })}
+        >
+          <HomeIcon width={18} height={18} />
+          <span>Home</span>
+        </button>
+        <button
+          type="button"
+          className="mobile-nav-btn"
+          aria-current={activeView === 'search' ? 'page' : undefined}
+          onClick={() => {
+            navigateTo({ view: 'search', playlistId: null, artistName: '' });
+            setTimeout(focusSearch, 0);
+          }}
+        >
+          <SearchIcon width={18} height={18} />
+          <span>Search</span>
+        </button>
+        <button
+          type="button"
+          className="mobile-nav-btn"
+          aria-current={
+            activeView === 'library' || activeView === 'playlist' || activeView === 'artist'
+              ? 'page'
+              : undefined
+          }
+          onClick={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
+        >
+          <LibraryIcon width={18} height={18} />
+          <span>Library</span>
+        </button>
+        <button
+          type="button"
+          className="mobile-nav-btn"
+          onClick={() => openSyncModal('import')}
+        >
+          <SyncIcon width={18} height={18} />
+          <span>Sync</span>
+        </button>
+      </nav>
 
       <ImportExportModal
         open={syncOpen}
         onClose={() => setSyncOpen(false)}
-        currentUserId={currentUserId}
         playlists={playlists}
         authToken={authToken}
+        initialMode={syncInitialMode}
+        initialExportPlaylistId={syncExportPlaylistId}
         onSynced={() => {
           loadLibrary();
           loadPlaylists();
@@ -515,6 +729,7 @@ export default function App() {
         currentUserId={currentUserId}
         users={users}
         authToken={authToken}
+        initialTargetUserId={blendTargetUserId}
         onCreated={() => loadPlaylists()}
         onRequestSignIn={() => requestSignIn(() => setBlendOpen(false))}
       />

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { createBlendPlaylist } from '../api';
 import Dialog from './ui/Dialog';
 import { BlendIcon, CheckIcon, CloseIcon } from './ui/Icons';
@@ -9,17 +9,41 @@ export default function BlendDialog({
   currentUserId,
   users,
   authToken,
+  initialTargetUserId = '',
   onCreated,
   onRequestSignIn,
 }) {
-  const friends = users.filter((user) => String(user.user_id) !== String(currentUserId));
-  const [otherUserId, setOtherUserId] = useState(friends[0]?.user_id || '');
+  const friends = useMemo(
+    () => users.filter((user) => String(user.user_id) !== String(currentUserId)),
+    [users, currentUserId]
+  );
+
+  const [otherUserId, setOtherUserId] = useState('');
   const [title, setTitle] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [created, setCreated] = useState(null);
 
   const signedIn = Boolean(currentUserId);
+
+  // Sync default listener whenever async users list loads, current user changes, or a specific listener was clicked
+  useEffect(() => {
+    if (!friends.length) {
+      setOtherUserId('');
+      return;
+    }
+    if (
+      initialTargetUserId &&
+      friends.some((u) => String(u.user_id) === String(initialTargetUserId))
+    ) {
+      setOtherUserId(String(initialTargetUserId));
+      return;
+    }
+    const stillValid = friends.some((u) => String(u.user_id) === String(otherUserId));
+    if (!stillValid) {
+      setOtherUserId(String(friends[0].user_id));
+    }
+  }, [friends, otherUserId, initialTargetUserId, open]);
 
   async function handleSubmit(event) {
     event.preventDefault();
@@ -130,21 +154,28 @@ export default function BlendDialog({
           ) : (
             <form onSubmit={handleSubmit} className="form-stack">
               <div className="form-row">
-                <label htmlFor="blend-friend" className="field-label">
+                <span id="blend-friend-label" className="field-label">
                   Blend with
-                </label>
-                <select
-                  id="blend-friend"
-                  value={otherUserId || friends[0]?.user_id || ''}
-                  onChange={(event) => setOtherUserId(event.target.value)}
-                  className="field"
-                >
-                  {friends.map((user) => (
-                    <option key={user.user_id} value={user.user_id}>
-                      {user.username}
-                    </option>
-                  ))}
-                </select>
+                </span>
+                <div className="listener-grid" role="group" aria-labelledby="blend-friend-label">
+                  {friends.map((user) => {
+                    const selected = String(user.user_id) === String(otherUserId);
+                    return (
+                      <button
+                        key={user.user_id}
+                        type="button"
+                        className="listener-card"
+                        aria-pressed={selected}
+                        onClick={() => setOtherUserId(String(user.user_id))}
+                      >
+                        <span className="avatar" aria-hidden="true">
+                          {String(user.username || 'U').slice(0, 2)}
+                        </span>
+                        <span className="listener-name">{user.username}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               <div className="form-row">
@@ -193,7 +224,7 @@ export default function BlendDialog({
                 </button>
                 <button
                   type="submit"
-                  disabled={loading || friends.length === 0}
+                  disabled={loading || !otherUserId}
                   className="btn btn-primary"
                 >
                   {loading && <span className="spinner" aria-hidden="true" />}

@@ -1,0 +1,87 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  clearUpcomingQueue,
+  enqueueLast,
+  enqueueNext,
+  getTrackKey,
+  playTrackImmediate,
+  removeQueueEntry,
+  replaceQueueWithTracks,
+  stepQueue,
+} from '../src/lib/queue.js';
+
+const libTrack = (id, title = `Track ${id}`) => ({ master_track_id: id, title });
+const liveTrack = (provider, external_id, title = 'Live Track') => ({
+  _kind: 'live',
+  provider,
+  external_id,
+  title,
+});
+
+test('getTrackKey distinguishes library and live tracks', () => {
+  assert.equal(getTrackKey(libTrack(7)), 'local:7');
+  assert.equal(getTrackKey(liveTrack('Spotify', 'abc')), 'live:Spotify:abc');
+});
+
+test('replaceQueueWithTracks populates queue for Play All', () => {
+  const tracks = [libTrack(1), liveTrack('YouTube', 'yt1'), libTrack(3)];
+  const res = replaceQueueWithTracks(tracks, 0);
+  assert.equal(res.queue.length, 3);
+  assert.equal(res.queueIndex, 0);
+  assert.equal(res.activeTrack.master_track_id, 1);
+  assert.notEqual(res.queue[0].uid, res.queue[1].uid);
+});
+
+test('enqueueNext inserts immediately after active queueIndex, enqueueLast appends', () => {
+  let state = replaceQueueWithTracks([libTrack(1), libTrack(2)], 0);
+  state = enqueueNext(state, liveTrack('SoundCloud', 'sc1'));
+  state = enqueueLast(state, libTrack(4));
+  assert.deepEqual(
+    state.queue.map((e) => getTrackKey(e.track)),
+    ['local:1', 'live:SoundCloud:sc1', 'local:2', 'local:4']
+  );
+  assert.equal(state.queueIndex, 0);
+});
+
+test('removeQueueEntry adjusts queueIndex accurately', () => {
+  let state = replaceQueueWithTracks([libTrack(1), libTrack(2), libTrack(3)], 1);
+  state = removeQueueEntry(state, state.queue[0].uid);
+  assert.equal(state.queueIndex, 0);
+  assert.equal(state.queue[0].track.master_track_id, 2);
+
+  state = removeQueueEntry(state, state.queue[1].uid);
+  assert.equal(state.queue.length, 1);
+  assert.equal(state.queueIndex, 0);
+});
+
+test('clearUpcomingQueue keeps active track only or empties when idle', () => {
+  const activeState = replaceQueueWithTracks([libTrack(1), libTrack(2), libTrack(3)], 1);
+  const cleared = clearUpcomingQueue(activeState);
+  assert.equal(cleared.queue.length, 1);
+  assert.equal(cleared.queueIndex, 0);
+  assert.equal(cleared.queue[0].track.master_track_id, 2);
+
+  const idleCleared = clearUpcomingQueue({ queue: [activeState.queue[0]], queueIndex: -1 });
+  assert.equal(idleCleared.queue.length, 0);
+  assert.equal(idleCleared.queueIndex, -1);
+});
+
+test('stepQueue navigates prev and next safely across bounds', () => {
+  const state = replaceQueueWithTracks([libTrack(10), liveTrack('Spotify', 'sp1')], 0);
+  assert.equal(stepQueue(state, -1), null);
+  const next = stepQueue(state, 1);
+  assert.equal(next.queueIndex, 1);
+  assert.equal(next.track.external_id, 'sp1');
+  assert.equal(stepQueue({ ...state, queueIndex: 1 }, 1), null);
+});
+
+test('playTrackImmediate advances queueIndex to newly played track while preserving upcoming queue', () => {
+  const initial = replaceQueueWithTracks([libTrack(1), libTrack(2)], 0);
+  const updated = playTrackImmediate(initial, libTrack(99));
+  assert.deepEqual(
+    updated.queue.map((e) => e.track.master_track_id),
+    [1, 99, 2]
+  );
+  assert.equal(updated.queueIndex, 1);
+});

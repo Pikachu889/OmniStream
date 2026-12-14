@@ -10,7 +10,7 @@ import {
 } from '../api';
 import Dialog from './ui/Dialog';
 import ProviderMark from './ui/ProviderMark';
-import { CheckIcon, CloseIcon, ExternalIcon, RefreshIcon, SyncIcon } from './ui/Icons';
+import { CheckIcon, CloseIcon, RefreshIcon, SyncIcon } from './ui/Icons';
 import { formatCount } from '../lib/format';
 
 const PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud'];
@@ -40,6 +40,8 @@ export default function ImportExportModal({
   onClose,
   playlists,
   authToken,
+  initialMode = 'import',
+  initialExportPlaylistId = '',
   onSynced,
   onRequestSignIn,
 }) {
@@ -64,7 +66,23 @@ export default function ImportExportModal({
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open) {
+      setPreview(null);
+      setImportCursor('');
+      setImportedItems([]);
+      setResult(null);
+      setError('');
+      setExportApproved(false);
+      return undefined;
+    }
+
+    if (initialMode) {
+      setMode(initialMode);
+    }
+    if (initialExportPlaylistId) {
+      setExportPlaylistId(String(initialExportPlaylistId));
+    }
+
     let cancelled = false;
     setMetaLoading(true);
 
@@ -89,7 +107,7 @@ export default function ImportExportModal({
     return () => {
       cancelled = true;
     };
-  }, [open, authToken]);
+  }, [open, authToken, initialMode, initialExportPlaylistId]);
 
   useEffect(() => {
     if (!open || !authToken) return undefined;
@@ -157,6 +175,8 @@ export default function ImportExportModal({
     setError('');
     setPreview(null);
     setResult(null);
+    setImportedItems([]);
+    setImportCursor('');
     try {
       const data = await fetchProviderPlaylists(platform, authToken);
       const list = data.playlists || [];
@@ -242,8 +262,12 @@ export default function ImportExportModal({
 
   function changeMode(nextMode) {
     setMode(nextMode);
+    setPreview(null);
+    setImportCursor('');
+    setImportedItems([]);
     setResult(null);
     setError('');
+    setExportApproved(false);
   }
 
   function changePlatform(nextPlatform) {
@@ -252,6 +276,7 @@ export default function ImportExportModal({
     setSelectedProviderPlaylist('');
     setPreview(null);
     setImportCursor('');
+    setImportedItems([]);
     setResult(null);
     setError('');
   }
@@ -418,6 +443,7 @@ export default function ImportExportModal({
                       onChange={(event) => {
                         setSelectedProviderPlaylist(event.target.value);
                         setImportCursor('');
+                        setImportedItems([]);
                         setPreview(null);
                         setResult(null);
                       }}

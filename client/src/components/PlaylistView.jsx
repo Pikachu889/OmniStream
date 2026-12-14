@@ -1,12 +1,13 @@
-import { useState } from 'react';
-import { fetchPlaylistDetail, fetchSmartShuffle } from '../api';
+import { PlaylistMosaic } from './ui/TrackArtwork';
+import TrackArtwork from './ui/TrackArtwork';
+import ContextMenu from './ui/ContextMenu';
 import {
   AlertIcon,
-  BlendIcon,
-  ChevronIcon,
-  CloseIcon,
+  ListPlusIcon,
   PlayIcon,
+  QueueIcon,
   RefreshIcon,
+  SignalBars,
   SparkIcon,
   SyncIcon,
 } from './ui/Icons';
@@ -18,291 +19,256 @@ import {
   playlistTypeLabel,
 } from '../lib/format';
 
-function PlaylistSkeleton() {
-  return (
-    <div aria-hidden="true">
-      {[0, 1, 2, 3].map((row) => (
-        <div key={row} className="skeleton-row" style={{ gridTemplateColumns: '1.6rem minmax(0, 1fr)' }}>
-          <span className="skeleton skeleton-line w-4" />
-          <span className="skeleton skeleton-line" style={{ width: `${48 + ((row * 13) % 34)}%` }} />
-        </div>
-      ))}
-    </div>
-  );
-}
-
 export default function PlaylistView({
-  playlists,
+  playlist,
   loading,
   error,
-  currentUserId,
-  authToken,
+  isShuffled,
+  activeTrackId,
   onPlayTrack,
-  onRetry,
-  onCreateBlend,
-  onImport,
+  onPlayAll,
+  onPlayNext,
+  onAddToQueue,
+  onSmartShuffle,
+  onRefresh,
+  onExport,
+  onSelectArtist,
+  onBackToLibrary,
 }) {
-  const [selected, setSelected] = useState(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState('');
-  const [isShuffled, setIsShuffled] = useState(false);
-
-  async function handleSelectPlaylist(playlistId) {
-    setDetailLoading(true);
-    setDetailError('');
-    setIsShuffled(false);
-    setSelected(null);
-    try {
-      const detail = await fetchPlaylistDetail(playlistId, authToken);
-      setSelected(detail);
-    } catch (err) {
-      setDetailError(err.message);
-    } finally {
-      setDetailLoading(false);
-    }
-  }
-
-  async function handleSmartShuffle() {
-    if (!selected) return;
-    setDetailLoading(true);
-    setDetailError('');
-    try {
-      const data = await fetchSmartShuffle(selected.playlist_id, currentUserId, authToken);
-      setSelected((prev) => {
-        if (!prev) return prev;
-        const known = new Map((prev.tracks || []).map((track) => [track.master_track_id, track]));
-        const nextTracks = (data.tracks || []).map((track) => ({
-          ...(known.get(track.master_track_id) || {}),
-          ...track,
-        }));
-        return { ...prev, tracks: nextTracks };
-      });
-      setIsShuffled(true);
-    } catch (err) {
-      setDetailError(err.message);
-    } finally {
-      setDetailLoading(false);
-    }
-  }
-
-  function closeDetail() {
-    setSelected(null);
-    setDetailError('');
-    setIsShuffled(false);
-  }
-
-  return (
-    <section
-      id="playlists"
-      aria-labelledby="playlists-title"
-      className="panel workspace-section"
-    >
-      <header className="panel-head">
-        <div className="min-w-0">
-          <p className="panel-kicker">Saved and shared</p>
-          <h2 id="playlists-title" className="panel-title">
-            Playlists
-            <span className="panel-count">{loading ? '—' : formatCount(playlists.length)}</span>
-          </h2>
+  if (loading && !playlist) {
+    return (
+      <div className="center-inner">
+        <div className="state-block" role="status" aria-live="polite">
+          <span className="spinner" aria-hidden="true" />
+          <p className="state-text">Loading playlist tracks…</p>
         </div>
-        <div className="panel-actions">
-          <button type="button" onClick={onCreateBlend} className="btn btn-secondary btn-sm">
-            <BlendIcon width={14} height={14} />
-            Blend
-          </button>
-          <button type="button" onClick={onImport} className="btn btn-ghost btn-sm">
-            <SyncIcon width={14} height={14} />
-            Import
-          </button>
-          <button
-            type="button"
-            onClick={onRetry}
-            disabled={loading}
-            className="icon-btn"
-            aria-label="Refresh playlists"
-            title="Refresh playlists"
-          >
-            <RefreshIcon />
-          </button>
-        </div>
-      </header>
+      </div>
+    );
+  }
 
-      {loading && (
-        <>
-          <p className="visually-hidden" role="status" aria-live="polite">
-            Loading playlists…
-          </p>
-          <PlaylistSkeleton />
-        </>
-      )}
-
-      {!loading && error && (
+  if (error) {
+    return (
+      <div className="center-inner">
         <div className="state-block" role="alert">
           <span className="state-icon">
             <AlertIcon />
           </span>
-          <h3 className="state-title">Could not load playlists</h3>
-          <p className="state-text">
-            The playlist request failed. Try again to reload saved and shared
-            playlists.
-          </p>
+          <h1 className="state-title">Could not open playlist</h1>
           <p className="state-error-text">{error}</p>
           <div className="state-actions">
-            <button type="button" onClick={onRetry} className="btn btn-primary">
+            <button type="button" onClick={onRefresh} className="btn btn-primary btn-sm">
               Try again
+            </button>
+            <button type="button" onClick={onBackToLibrary} className="btn btn-secondary btn-sm">
+              Back to library
             </button>
           </div>
         </div>
-      )}
+      </div>
+    );
+  }
 
-      {!loading && !error && playlists.length === 0 && (
+  if (!playlist) {
+    return (
+      <div className="center-inner">
         <div className="state-block">
           <span className="state-icon">
             <SparkIcon />
           </span>
-          <h3 className="state-title">No playlists saved yet</h3>
+          <h1 className="state-title">Select a playlist</h1>
           <p className="state-text">
-            Make a blend with another listener or bring a playlist over from a
-            connected service.
+            Choose a playlist from Your Library to view its tracks, run Smart Shuffle, or play all tracks.
           </p>
-          <div className="state-actions">
-            <button type="button" onClick={onCreateBlend} className="btn btn-primary">
-              <BlendIcon width={15} height={15} />
-              Make a blend
-            </button>
-            <button type="button" onClick={onImport} className="btn btn-secondary">
-              Import a playlist
-            </button>
-          </div>
         </div>
-      )}
+      </div>
+    );
+  }
 
-      {!loading && !error && playlists.length > 0 && (
-        <div className="playlist-list">
-          {playlists.map((pl, index) => {
-            const isSelected = selected?.playlist_id === pl.playlist_id;
-            return (
-              <div key={pl.playlist_id} className="playlist-item">
-                <button
-                  type="button"
-                  onClick={() => (isSelected ? closeDetail() : handleSelectPlaylist(pl.playlist_id))}
-                  className="playlist-row"
-                  aria-current={isSelected ? 'true' : undefined}
-                  aria-expanded={isSelected}
-                  aria-controls={isSelected ? 'playlist-detail' : undefined}
-                >
-                  <span className="playlist-index" aria-hidden="true">
-                    {index + 1}
-                  </span>
-                  <span className="min-w-0">
-                    <span className="playlist-name block">{pl.title}</span>
-                    <span className="playlist-meta block">
-                      {playlistTypeLabel(pl)} · {formatCount(pl.track_count)} track
-                      {Number(pl.track_count) === 1 ? '' : 's'} ·{' '}
-                      {formatLongDuration(pl.total_duration_seconds)}
-                      {pl.owner_username && pl.owner_id !== currentUserId
-                        ? ` · ${pl.owner_username}`
-                        : ''}
-                    </span>
-                  </span>
-                  <ChevronIcon className="playlist-chevron" />
-                </button>
+  const tracks = playlist.tracks || [];
 
-                {isSelected && (
-                  <div id="playlist-detail" className="playlist-detail">
-                    <div className="playlist-detail-head">
-                      <div className="min-w-0">
-                        <h3 className="playlist-detail-title">{selected.title}</h3>
-                        <p className="playlist-detail-meta">
-                          {playlistTypeLabel(selected)}
-                          {selected.owner_username ? ` · ${selected.owner_username}` : ''}
-                          {' · '}
-                          {isShuffled ? 'A fresh order for this listen' : 'Playlist order'}
-                        </p>
-                        {selected.description && (
-                          <p className="playlist-detail-meta">{selected.description}</p>
+  return (
+    <section id="playlist-detail" aria-labelledby="playlist-detail-title" className="center-inner playlist-hero-wash">
+      <div className="playlist-split">
+        <aside className="playlist-split-aside">
+          <PlaylistMosaic
+            tracks={tracks}
+            title={playlist.title}
+            owner={playlist.owner_username || playlist.playlist_type}
+            size={210}
+          />
+
+          <p className="view-kicker mt-4">{playlistTypeLabel(playlist)}</p>
+          <h1 id="playlist-detail-title" className="playlist-split-title">
+            {playlist.title}
+          </h1>
+          {playlist.owner_username && (
+            <p className="text-xs font-semibold text-secondary mt-1">
+              {playlist.owner_username}
+            </p>
+          )}
+          {playlist.description && (
+            <p className="playlist-split-desc">{playlist.description}</p>
+          )}
+          <p className="text-xs text-muted mt-2 tabular">
+            {formatCount(tracks.length || playlist.track_count)} track
+            {Number(tracks.length || playlist.track_count) === 1 ? '' : 's'}
+            {playlist.total_duration_seconds
+              ? ` · ${formatLongDuration(playlist.total_duration_seconds)}`
+              : ''}
+            {' · '}
+            {isShuffled ? 'Smart shuffled' : 'Playlist order'}
+          </p>
+
+          <div className="playlist-split-actions">
+            <button
+              type="button"
+              onClick={() => onPlayAll(tracks)}
+              disabled={loading || tracks.length === 0}
+              className="play-all-circle"
+            >
+              <PlayIcon width={15} height={15} />
+              Play all
+            </button>
+
+            <div className="flex flex-wrap items-center justify-center gap-2 mt-1">
+              <button
+                type="button"
+                onClick={onSmartShuffle}
+                disabled={loading || tracks.length === 0}
+                className="btn btn-secondary btn-sm"
+              >
+                <SparkIcon width={13} height={13} />
+                {isShuffled ? 'Reshuffle' : 'Smart shuffle'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onExport(playlist.playlist_id)}
+                className="btn btn-secondary btn-sm"
+              >
+                <SyncIcon width={13} height={13} />
+                Export
+              </button>
+
+              <button
+                type="button"
+                onClick={onRefresh}
+                disabled={loading}
+                className="icon-btn icon-btn-sm"
+                aria-label="Refresh playlist"
+                title="Refresh playlist"
+              >
+                <RefreshIcon width={14} height={14} />
+              </button>
+            </div>
+          </div>
+        </aside>
+
+        <div className="playlist-split-main">
+          {tracks.length === 0 ? (
+            <div className="state-block">
+              <h2 className="state-title">No tracks yet</h2>
+              <p className="state-text">This playlist doesn&apos;t have any tracks in it yet.</p>
+            </div>
+          ) : (
+            <div className="track-table-wrap">
+              <ol aria-label={`Tracks in ${playlist.title}`}>
+                {tracks.map((track, trackIndex) => {
+                  const isActive = track.master_track_id === activeTrackId;
+                  const artists = displayArtists(track.artists);
+                  const primaryArtist = artists.split(',')[0].trim();
+                  return (
+                    <li
+                      key={`${track.master_track_id}-${track.order_index ?? trackIndex}`}
+                      className={`track-row playlist-split-row ${isActive ? 'is-active' : ''}`}
+                    >
+                      <div className="track-index-cell">
+                        {isActive ? (
+                          <SignalBars />
+                        ) : (
+                          <span className="track-index" aria-hidden="true">
+                            {trackIndex + 1}
+                          </span>
                         )}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          onClick={handleSmartShuffle}
-                          disabled={detailLoading}
-                          className="btn btn-secondary btn-sm"
+                          onClick={() => onPlayTrack(track)}
+                          className="track-hover-play"
+                          aria-label={`Play ${track.title} by ${artists}`}
                         >
-                          <SparkIcon width={13} height={13} />
-                          {isShuffled ? 'Reshuffle' : 'Smart shuffle'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={closeDetail}
-                          className="icon-btn"
-                          aria-label="Close playlist details"
-                        >
-                          <CloseIcon width={15} height={15} />
+                          <PlayIcon />
                         </button>
                       </div>
-                    </div>
 
-                    {detailLoading && (
-                      <div className="stage-loading" role="status" aria-live="polite">
-                        <span className="spinner" aria-hidden="true" />
-                        Loading playlist tracks…
-                      </div>
-                    )}
-
-                    {!detailLoading && detailError && (
-                      <div role="alert" className="alert alert-error mt-3">
-                        {detailError}
-                      </div>
-                    )}
-
-                    {!detailLoading && !detailError && (selected.tracks || []).length === 0 && (
-                      <p className="state-text mt-3 text-left">
-                        This playlist doesn&apos;t have any tracks in it yet.
-                      </p>
-                    )}
-
-                    {!detailLoading && !detailError && (selected.tracks || []).length > 0 && (
-                      <ol className="playlist-tracks" aria-label={`Tracks in ${selected.title}`}>
-                        {(selected.tracks || []).map((track, trackIndex) => (
-                          <li
-                            key={`${track.master_track_id}-${track.order_index ?? trackIndex}`}
-                            className="playlist-track"
-                          >
-                            <span className="playlist-track-index" aria-hidden="true">
-                              {trackIndex + 1}
-                            </span>
-                            <span className="min-w-0">
-                              <span className="playlist-track-title block">{track.title}</span>
-                              <span className="playlist-track-sub block">
-                                {displayArtists(track.artists)}
-                                {track.genre_name ? ` · ${track.genre_name}` : ''}
-                              </span>
-                            </span>
-                            <span className="playlist-track-time">
-                              {formatDuration(track.duration_seconds)}
-                            </span>
+                      <div className="track-main">
+                        <TrackArtwork
+                          src={track.cover_art_url}
+                          title={track.title}
+                          artists={artists}
+                          size={40}
+                          active={isActive}
+                        />
+                        <div className="min-w-0">
+                          <div className="track-title-line">
                             <button
                               type="button"
                               onClick={() => onPlayTrack(track)}
-                              className="playlist-track-play"
-                              aria-label={`Play ${track.title}`}
-                              title="Play"
+                              className="track-title-btn"
                             >
-                              <PlayIcon width={11} height={11} />
+                              {track.title}
                             </button>
-                          </li>
-                        ))}
-                      </ol>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
+                            {isActive && <span className="badge badge-signal">Playing</span>}
+                          </div>
+                          <p className="track-sub">
+                            {primaryArtist !== 'Unknown artist' && onSelectArtist ? (
+                              <button
+                                type="button"
+                                onClick={() => onSelectArtist(primaryArtist)}
+                                className="track-artist-link"
+                              >
+                                {artists}
+                              </button>
+                            ) : (
+                              artists
+                            )}
+                            {track.genre_name ? ` · ${track.genre_name}` : ''}
+                          </p>
+                        </div>
+                      </div>
+
+                      <span className="track-time">{formatDuration(track.duration_seconds)}</span>
+
+                      <ContextMenu
+                        label={`Actions for ${track.title}`}
+                        items={[
+                          {
+                            id: 'play',
+                            label: isActive ? 'Play again' : 'Play now',
+                            icon: <PlayIcon width={13} height={13} />,
+                            onSelect: () => onPlayTrack(track),
+                          },
+                          {
+                            id: 'play-next',
+                            label: 'Play next',
+                            icon: <QueueIcon width={14} height={14} />,
+                            onSelect: () => onPlayNext(track),
+                          },
+                          {
+                            id: 'add-queue',
+                            label: 'Add to queue',
+                            icon: <ListPlusIcon width={14} height={14} />,
+                            onSelect: () => onAddToQueue(track),
+                          },
+                        ]}
+                      />
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+          )}
         </div>
-      )}
+      </div>
     </section>
   );
 }

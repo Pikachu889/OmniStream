@@ -91,13 +91,18 @@ export default function UploadModal({
   }
 
   function closeAndReset() {
-    onClose();
+    setFile(null);
+    setTitle('');
+    setDurationSeconds(1);
+    setRightsConfirmed(false);
     setUploaded(null);
     setError('');
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    onClose();
   }
 
   return (
-    <Dialog open={open} onClose={onClose} labelledBy="upload-modal-title">
+    <Dialog open={open} onClose={closeAndReset} labelledBy="upload-modal-title">
       <div className="dialog-head">
         <div>
           <p className="dialog-kicker">Your uploads</p>
@@ -105,7 +110,7 @@ export default function UploadModal({
             Upload audio
           </h2>
         </div>
-        <button type="button" onClick={onClose} className="icon-btn" aria-label="Close upload dialog">
+        <button type="button" onClick={closeAndReset} className="icon-btn" aria-label="Close upload dialog">
           <CloseIcon width={15} height={15} />
         </button>
       </div>
