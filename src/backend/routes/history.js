@@ -54,7 +54,7 @@ router.get('/recent', requireAuth, async (req, res, next) => {
               lh.duration_listened_seconds, mt.title, mt.duration_seconds,
               g.genre_name,
               GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
-              MAX(al.cover_art_url) AS cover_art_url
+              COALESCE(MAX(al.cover_art_url), MAX(mt.artwork_url)) AS cover_art_url
        FROM Listening_History lh
        INNER JOIN Master_Tracks mt ON mt.master_track_id = lh.master_track_id
        LEFT JOIN Genres g ON g.genre_id = mt.genre_id

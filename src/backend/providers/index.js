@@ -1,7 +1,7 @@
 const spotifyAdapter = require('./spotifyAdapter');
 const youtubeAdapter = require('./youtubeAdapter');
 const soundcloudAdapter = require('./soundcloudAdapter');
-const { ProviderError, normalizeProviderTrack } = require('./baseAdapter');
+const { ProviderError, normalizeProviderTrack, normalizeArtworkUrl } = require('./baseAdapter');
 
 const ADAPTERS = {
   Spotify: spotifyAdapter,
@@ -26,6 +26,7 @@ module.exports = {
   ADAPTERS,
   ProviderError,
   normalizeProviderTrack,
+  normalizeArtworkUrl,
   getProviderAdapter,
   getProviderStatusSummary,
 };

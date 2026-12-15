@@ -35,7 +35,8 @@ router.get('/', requireAuth, async (req, res, next) => {
     const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
     const rows = await db.query(
       `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.total_plays, mt.is_demo,
-              g.genre_name, al.title AS album_title, al.cover_art_url,
+              g.genre_name, al.title AS album_title,
+              COALESCE(al.cover_art_url, MAX(mt.artwork_url)) AS cover_art_url,
               COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.image_url END), MAX(a.image_url)) AS artist_image_url,
               COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.name END), MAX(a.name)) AS primary_artist_name,
               GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
@@ -70,7 +71,8 @@ router.get('/saved', requireAuth, async (req, res, next) => {
     const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 200);
     const rows = await db.query(
       `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.total_plays, mt.is_demo,
-              g.genre_name, al.title AS album_title, al.cover_art_url,
+              g.genre_name, al.title AS album_title,
+              COALESCE(al.cover_art_url, MAX(mt.artwork_url)) AS cover_art_url,
               COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.image_url END), MAX(a.image_url)) AS artist_image_url,
               COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.name END), MAX(a.name)) AS primary_artist_name,
               GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,

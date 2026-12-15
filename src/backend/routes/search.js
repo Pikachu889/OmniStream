@@ -62,7 +62,7 @@ router.get('/', optionalAuth, async (req, res, next) => {
     const likePattern = `%${rawQuery}%`;
     const dbRows = await db.query(
       `SELECT mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name,
-              MAX(al.cover_art_url) AS cover_art_url,
+              COALESCE(MAX(al.cover_art_url), MAX(mt.artwork_url)) AS cover_art_url,
               COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.image_url END), MAX(a.image_url)) AS artist_image_url,
               GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists
        FROM Master_Tracks mt

@@ -20,12 +20,25 @@ function normalizeProviderTrack(raw) {
     artists: Array.isArray(raw.artists) ? raw.artists.map(String) : [],
     duration_ms: Number.isFinite(Number(raw.duration_ms)) ? Number(raw.duration_ms) : 0,
     isrc: raw.isrc ? String(raw.isrc) : null,
-    artwork_url: raw.artwork_url ? String(raw.artwork_url) : null,
+    artwork_url: normalizeArtworkUrl(raw.artwork_url),
     canonical_url: raw.canonical_url ? String(raw.canonical_url) : null,
     embed_url: raw.embed_url ? String(raw.embed_url) : null,
     playable: Boolean(raw.playable),
     checked_at: raw.checked_at || new Date().toISOString(),
   };
+}
+
+function normalizeArtworkUrl(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return trimmed.slice(0, 1024);
+  } catch {
+    return null;
+  }
 }
 
 async function requestProviderJson(url, options = {}, provider = 'Provider') {
@@ -68,5 +81,6 @@ async function requestProviderJson(url, options = {}, provider = 'Provider') {
 module.exports = {
   ProviderError,
   normalizeProviderTrack,
+  normalizeArtworkUrl,
   requestProviderJson,
 };

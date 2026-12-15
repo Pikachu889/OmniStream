@@ -11,6 +11,7 @@ const MIGRATIONS = [
   'db/07_jobs_idempotency_audit.sql',
   'db/08_user_import_sources.sql',
   'db/09_account_features.sql',
+  'db/10_track_artwork.sql',
 ];
 
 async function main() {

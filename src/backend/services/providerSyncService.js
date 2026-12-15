@@ -1,6 +1,6 @@
 const db = require('../config/db');
 const { decryptToken, encryptToken } = require('./tokenCrypto');
-const { getProviderAdapter, ProviderError } = require('../providers');
+const { getProviderAdapter, ProviderError, normalizeArtworkUrl } = require('../providers');
 const { getSearchTrie } = require('./dsaRegistry');
 const { findBestCandidateMatch } = require('./trackMatcher');
 const { verifyPlatformSourceRow } = require('./playbackResolver');
@@ -327,6 +327,7 @@ async function importProviderPlaylistPage(
         perItemResults.push({ external_id: item.external_id || null, title: item.title || '', outcome: 'skipped_invalid_source' });
         continue;
       }
+      const artworkUrl = normalizeArtworkUrl(item.artwork_url);
       let verification;
       try {
         verification = await verifyPlatformSourceRow({
@@ -392,14 +393,15 @@ async function importProviderPlaylistPage(
         if (match.outcome === 'ambiguous') {
           await connection.execute(
             `INSERT INTO Match_Review_Queue
-               (user_id, candidate_master_track_id, provider, external_id, provider_url, title, artists, duration_ms, match_score)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               (user_id, candidate_master_track_id, provider, external_id, provider_url, artwork_url, title, artists, duration_ms, match_score)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               userId,
               match.master_track_id,
               platform,
               item.external_id,
               item.canonical_url,
+              artworkUrl,
               item.title.slice(0, 255),
               (Array.isArray(item.artists) ? item.artists : [item.artists]).filter(Boolean).join(', ').slice(0, 255),
               Number(item.duration_ms) || 0,
@@ -424,13 +426,20 @@ async function importProviderPlaylistPage(
         } else {
           const durationSec = Math.max(Math.round((Number(item.duration_ms) || 0) / 1000), 1);
           const [trackRes] = await connection.execute(
-            `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo)
-             VALUES (?, ?, ?, ?, 'Active', FALSE)`,
-            [importedGenreId, item.title.slice(0, 255), durationSec, item.isrc || null]
+            `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, artwork_url)
+             VALUES (?, ?, ?, ?, 'Active', FALSE, ?)`,
+            [importedGenreId, item.title.slice(0, 255), durationSec, item.isrc || null, artworkUrl]
           );
           masterTrackId = trackRes.insertId;
           outcome = 'imported_new';
         }
+      }
+
+      if (artworkUrl && outcome !== 'imported_new') {
+        await connection.execute(
+          `UPDATE Master_Tracks SET artwork_url = COALESCE(artwork_url, ?) WHERE master_track_id = ?`,
+          [artworkUrl, masterTrackId]
+        );
       }
 
       if (existingProviderSource) {

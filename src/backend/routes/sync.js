@@ -2,6 +2,7 @@ const express = require('express');
 const db = require('../config/db');
 const { getSearchTrie } = require('../services/dsaRegistry');
 const { requireAuth } = require('../middleware/auth');
+const { normalizeArtworkUrl } = require('../providers');
 const {
   getValidAccessToken,
   previewProviderPlaylistPage,
@@ -54,6 +55,7 @@ router.post('/import', requireAuth, async (req, res, next) => {
       const externalId = typeof item.external_track_id === 'string' ? item.external_track_id.trim() : '';
       const streamUri = typeof item.stream_uri === 'string' ? item.stream_uri.trim() : '';
       const genreId = Number(item.genre_id) || 1;
+      const artworkUrl = normalizeArtworkUrl(item.artwork_url || item.cover_art_url);
 
       if (!title || !Number.isInteger(duration) || duration <= 0 || !externalId || !streamUri) {
         errors.push(`Row ${i}: missing or invalid track fields`);
@@ -69,15 +71,21 @@ router.post('/import', requireAuth, async (req, res, next) => {
       let masterTrackId;
       if (existingSource.length) {
         masterTrackId = existingSource[0].master_track_id;
+        if (artworkUrl) {
+          await connection.execute(
+            `UPDATE Master_Tracks SET artwork_url = COALESCE(artwork_url, ?) WHERE master_track_id = ?`,
+            [artworkUrl, masterTrackId]
+          );
+        }
       } else {
         const isrc = typeof item.isrc_code === 'string' && item.isrc_code.trim()
           ? item.isrc_code.trim()
           : null;
 
         const [trackResult] = await connection.execute(
-          `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status)
-           VALUES (?, ?, ?, ?, 'Active')`,
-          [genreId, title, duration, isrc]
+          `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, artwork_url)
+           VALUES (?, ?, ?, ?, 'Active', ?)`,
+          [genreId, title, duration, isrc, artworkUrl]
         );
         masterTrackId = trackResult.insertId;
 

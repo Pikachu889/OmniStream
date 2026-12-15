@@ -87,6 +87,7 @@ Update each provider developer console with your deployed **backend** callback U
 ## 6. Database Migrations, Backups & Rollback Plan
 - **Initial schema:** Run `db/01_schema.sql` and `db/02_triggers_procedures.sql` on the managed MySQL instance (via `mysql` client or `npm run db:reseed` for a full demo reset — do **not** reseed production).
 - **Forward migrations:** Run `npm run db:migrate` (`scripts/migrate-db.js`), which tracks applied files in `Schema_Migrations` and uses the same TLS config as the API.
+- **Provider artwork migration (`db/10_track_artwork.sql`):** Adds `Master_Tracks.artwork_url` and `Match_Review_Queue.artwork_url` so provider artwork metadata from Spotify/YouTube/SoundCloud imports is persisted and used by playlists, search, history, and artist discographies. Existing imported playlists created before this migration have no stored artwork URLs; re-import/re-sync those provider playlists after applying the migration to backfill their artwork. New imports and live-search saves populate it automatically.
 - **Automated Backups:** Enable daily snapshots/PITR in your managed MySQL provider and take a pre-deploy dump:
   ```bash
   mysqldump -h "$DB_HOST" -u "$DB_USER" -p --single-transaction --routines --triggers "$DB_NAME" > backup_pre_deploy.sql

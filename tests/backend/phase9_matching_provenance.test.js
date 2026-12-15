@@ -110,6 +110,7 @@ test('Phase 9: POST /api/catalog/save records Source_Provenance and deduplicates
         artists: ['Rick Astley'],
         duration_ms: 213573,
         isrc: 'GBARL9300135',
+        artwork_url: 'https://i.scdn.co/image/rick-astley.jpg',
         canonical_url: 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC',
         playable: true,
       }),
@@ -122,6 +123,7 @@ test('Phase 9: POST /api/catalog/save records Source_Provenance and deduplicates
     assert.equal(provenanceRows[0][2], 'Spotify');
     assert.equal(savedTracks.length, 1);
     assert.equal(insertedTrackParams[0], 4);
+    assert.equal(insertedTrackParams[4], 'https://i.scdn.co/image/rick-astley.jpg');
     assert.deepEqual(artistLinks, [[300, 500, 'Primary']]);
   } finally {
     await new Promise((resolve) => server.close(resolve));

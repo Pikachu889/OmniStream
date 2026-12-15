@@ -12,6 +12,8 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
   let nextTrackId = 200;
   let nextPlaylistId = 80;
   const importedPlaylistTracks = [];
+  const importedTrackInserts = [];
+  const artworkUpdates = [];
 
   const mockConn = {
     execute: async (sql, params = []) => {
@@ -33,7 +35,12 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
         return [[], []];
       }
       if (q.startsWith('INSERT INTO Master_Tracks')) {
+        importedTrackInserts.push(params);
         return [{ insertId: nextTrackId++ }, []];
+      }
+      if (q.includes('UPDATE Master_Tracks SET artwork_url = COALESCE')) {
+        artworkUpdates.push(params);
+        return [{ affectedRows: 1 }, []];
       }
       if (q.startsWith('INSERT INTO Platform_Sources')) {
         return [{ affectedRows: 1 }, []];
@@ -155,6 +162,7 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
                 artists: [{ name: 'Neon Horizon' }],
                 duration_ms: 214000,
                 is_playable: true,
+                album: { images: [{ url: 'https://i.scdn.co/image/existing-neon.jpg' }] },
               },
             },
           ],
@@ -181,6 +189,7 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
                 artists: [{ name: 'Artist X' }],
                 duration_ms: 180000,
                 is_playable: true,
+                album: { images: [{ url: 'https://i.scdn.co/image/new-imported.jpg' }] },
               },
             },
           ],
@@ -253,6 +262,10 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
     const imp1Body = await imp1Res.json();
     assert.equal(imp1Body.tracks_processed, 1);
     assert.equal(imp1Body.next_cursor, '1');
+    assert.ok(
+      artworkUpdates.some(([url, trackId]) => url === 'https://i.scdn.co/image/existing-neon.jpg' && trackId === 1),
+      're-importing an existing provider track must backfill its artwork'
+    );
 
     // 5. Page 1 hits 429 rate limit -> returns resume_cursor='1', then resumes cleanly
     const imp2Fail = await originalFetch(`${baseUrl}/api/sync/Spotify/import-page`, {
@@ -273,6 +286,10 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
     const imp2OkBody = await imp2Ok.json();
     assert.equal(imp2OkBody.tracks_processed, 1);
     assert.equal(imp2OkBody.items[0].outcome, 'imported_new');
+    assert.ok(
+      importedTrackInserts.some((params) => params.includes('https://i.scdn.co/image/new-imported.jpg')),
+      'new imported tracks must persist provider artwork'
+    );
 
     // 6. Export requires explicit approval and reports unmatched tracks
     const unapprovedRes = await originalFetch(`${baseUrl}/api/sync/Spotify/export-playlist`, {

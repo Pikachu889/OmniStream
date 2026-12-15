@@ -347,7 +347,7 @@ test('Phase 15: playlist and saved-track APIs expose album and artist artwork', 
     assert.equal(listRes.status, 200);
     const listBody = await listRes.json();
     assert.equal(listBody.playlists[0].cover_art_url, 'https://img.example/room.jpg');
-    assert.ok(queries.some((q) => q.includes('FROM Playlists p') && q.includes('SELECT al.cover_art_url')));
+    assert.ok(queries.some((q) => q.includes('FROM Playlists p') && q.includes('COALESCE(al.cover_art_url, mt.artwork_url)')));
 
     const detailRes = await fetch(`${baseUrl}/api/playlists/1`, {
       headers: { Authorization: `Bearer ${token}` },
@@ -357,7 +357,7 @@ test('Phase 15: playlist and saved-track APIs expose album and artist artwork', 
     assert.equal(detailBody.cover_art_url, 'https://img.example/album.jpg');
     assert.equal(detailBody.tracks[0].cover_art_url, 'https://img.example/album.jpg');
     assert.equal(detailBody.tracks[0].album_title, 'Artwork Album');
-    assert.ok(queries.some((q) => q.includes('FROM Playlist_Tracks pt') && q.includes('WHERE pt.playlist_id = ?') && q.includes('MAX(al.cover_art_url)')));
+    assert.ok(queries.some((q) => q.includes('FROM Playlist_Tracks pt') && q.includes('WHERE pt.playlist_id = ?') && q.includes('MAX(al.cover_art_url)') && q.includes('MAX(mt.artwork_url)')));
     assert.ok(queries.some((q) => q.includes('a.image_url') && q.includes('Track_Artists ta')));
 
     const savedRes = await fetch(`${baseUrl}/api/tracks/saved`, {

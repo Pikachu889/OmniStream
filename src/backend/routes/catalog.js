@@ -2,7 +2,7 @@ const express = require('express');
 const db = require('../config/db');
 const { LRUCache } = require('../../dsa');
 const { getSearchTrie } = require('../services/dsaRegistry');
-const { ADAPTERS } = require('../providers');
+const { ADAPTERS, normalizeArtworkUrl } = require('../providers');
 const { optionalAuth, requireAuth } = require('../middleware/auth');
 const { findBestCandidateMatch } = require('../services/trackMatcher');
 const { verifyPlatformSourceRow } = require('../services/playbackResolver');
@@ -47,7 +47,7 @@ async function runLocalSearch(rawQuery, limit, userId) {
   const rows = await db.query(
     `SELECT mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name,
             MAX(al.title) AS album_title,
-            MAX(al.cover_art_url) AS cover_art_url,
+            COALESCE(MAX(al.cover_art_url), MAX(mt.artwork_url)) AS cover_art_url,
             COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.image_url END), MAX(a.image_url)) AS artist_image_url,
             COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.name END), MAX(a.name)) AS primary_artist_name,
             GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
@@ -200,6 +200,7 @@ router.post('/save', requireAuth, async (req, res, next) => {
       embed_url: verified.embed_url || item.embed_url,
       playable: verified.playable,
     };
+    const artworkUrl = normalizeArtworkUrl(verifiedItem.artwork_url);
     const userId = req.user.user_id;
     connection = await db.getPool().getConnection();
     await connection.beginTransaction();
@@ -247,12 +248,19 @@ router.post('/save', requireAuth, async (req, res, next) => {
         }
         const durationSec = Math.max(Math.round((Number(item.duration_ms) || 0) / 1000), 1);
         const [trackRes] = await connection.execute(
-          `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo)
-           VALUES (?, ?, ?, ?, 'Active', FALSE)`,
-          [genreId, title.slice(0, 255), durationSec, item.isrc || null]
+          `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, artwork_url)
+           VALUES (?, ?, ?, ?, 'Active', FALSE, ?)`,
+          [genreId, title.slice(0, 255), durationSec, item.isrc || null, artworkUrl]
         );
         masterTrackId = trackRes.insertId;
       }
+    }
+
+    if (artworkUrl) {
+      await connection.execute(
+        `UPDATE Master_Tracks SET artwork_url = COALESCE(artwork_url, ?) WHERE master_track_id = ?`,
+        [artworkUrl, masterTrackId]
+      );
     }
 
     await ensureCatalogTrackArtists(connection, masterTrackId, verifiedItem.artists);
@@ -306,7 +314,7 @@ router.get('/review-queue', requireAuth, async (req, res, next) => {
   try {
     const rows = await db.query(
       `SELECT mr.review_id, mr.candidate_master_track_id, mt.title AS candidate_title,
-              mr.provider, mr.external_id, mr.provider_url, mr.title, mr.artists,
+              mr.provider, mr.external_id, mr.provider_url, mr.artwork_url, mr.title, mr.artists,
               mr.duration_ms, mr.match_score, mr.status, mr.created_at
        FROM Match_Review_Queue mr
        INNER JOIN Master_Tracks mt ON mt.master_track_id = mr.candidate_master_track_id
@@ -376,6 +384,7 @@ router.post('/review-queue/:reviewId/resolve', requireAuth, async (req, res, nex
     }
 
     let masterTrackId;
+    const reviewArtworkUrl = normalizeArtworkUrl(review.artwork_url);
     if (action === 'separate') {
       const [genres] = await connection.execute(`SELECT genre_id FROM Genres WHERE genre_name = 'Electronic' LIMIT 1`);
       let genreId = genres[0]?.genre_id;
@@ -384,9 +393,14 @@ router.post('/review-queue/:reviewId/resolve', requireAuth, async (req, res, nex
         genreId = genreResult.insertId;
       }
       const [created] = await connection.execute(
-        `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, status, is_demo)
-         VALUES (?, ?, ?, 'Active', FALSE)`,
-        [genreId, review.title, Math.max(Math.round((Number(review.duration_ms) || 0) / 1000), 1)]
+        `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, status, is_demo, artwork_url)
+         VALUES (?, ?, ?, 'Active', FALSE, ?)`,
+        [
+          genreId,
+          review.title,
+          Math.max(Math.round((Number(review.duration_ms) || 0) / 1000), 1),
+          reviewArtworkUrl,
+        ]
       );
       masterTrackId = created.insertId;
       await ensureCatalogTrackArtists(connection, masterTrackId, String(review.artists || '').split(',').map((name) => name.trim()).filter(Boolean));
@@ -400,6 +414,12 @@ router.post('/review-queue/:reviewId/resolve', requireAuth, async (req, res, nex
       if (!targets.length) {
         await connection.rollback();
         return res.status(404).json({ error: 'Merge target not found or is a demo track' });
+      }
+      if (reviewArtworkUrl) {
+        await connection.execute(
+          `UPDATE Master_Tracks SET artwork_url = COALESCE(artwork_url, ?) WHERE master_track_id = ?`,
+          [reviewArtworkUrl, masterTrackId]
+        );
       }
     }
 

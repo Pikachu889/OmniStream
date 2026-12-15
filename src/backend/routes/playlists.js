@@ -43,11 +43,12 @@ router.get('/', optionalAuth, async (req, res, next) => {
               p.title, p.description, p.playlist_type, p.is_public,
               p.track_count, p.total_duration_seconds, p.last_exported_at,
               (
-                SELECT al.cover_art_url
+                SELECT COALESCE(al.cover_art_url, mt.artwork_url)
                 FROM Playlist_Tracks pt
                 INNER JOIN Master_Tracks mt ON mt.master_track_id = pt.master_track_id
                 LEFT JOIN Albums al ON al.album_id = mt.album_id
-                WHERE pt.playlist_id = p.playlist_id AND al.cover_art_url IS NOT NULL
+                WHERE pt.playlist_id = p.playlist_id
+                  AND COALESCE(al.cover_art_url, mt.artwork_url) IS NOT NULL
                 ORDER BY pt.order_index ASC
                 LIMIT 1
               ) AS cover_art_url
@@ -96,7 +97,8 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
 
     const tracks = await db.query(
       `SELECT pt.order_index, mt.master_track_id, mt.title, mt.duration_seconds,
-              g.genre_name, al.title AS album_title, MAX(al.cover_art_url) AS cover_art_url,
+              g.genre_name, al.title AS album_title,
+              COALESCE(MAX(al.cover_art_url), MAX(mt.artwork_url)) AS cover_art_url,
               COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.image_url END), MAX(a.image_url)) AS artist_image_url,
               COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.name END), MAX(a.name)) AS primary_artist_name,
               GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists
