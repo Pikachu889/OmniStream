@@ -30,7 +30,7 @@ import AuthModal from './components/AuthModal';
 import HistoryPanel from './components/HistoryPanel';
 import MatchReviewModal from './components/MatchReviewModal';
 import AccountDataModal from './components/AccountDataModal';
-import { HomeIcon, LibraryIcon, SearchIcon, SyncIcon } from './components/ui/Icons';
+import { DataIcon, HistoryIcon, HomeIcon, LibraryIcon, ReviewIcon, SearchIcon, SyncIcon } from './components/ui/Icons';
 import { buildArtistDiscographies } from './lib/artists';
 import { useLocalUploadSrc } from './lib/useLocalUploadSrc';
 import {
@@ -82,6 +82,7 @@ export default function App() {
   const [tabletDrawerOpen, setTabletDrawerOpen] = useState(false);
   const [rightPanelMode, setRightPanelMode] = useState('closed'); // 'now-playing' | 'queue' | 'closed'
   const [stageExpanded, setStageExpanded] = useState(false);
+  const [pendingSearchFocus, setPendingSearchFocus] = useState(false);
 
   // Selected playlist detail state
   const [playlistDetail, setPlaylistDetail] = useState(null);
@@ -607,8 +608,23 @@ export default function App() {
   }
 
   function focusSearch() {
-    document.getElementById('omni-search')?.focus();
+    for (const id of ['omni-search-mobile', 'omni-search']) {
+      const input = document.getElementById(id);
+      if (input && input.getClientRects().length > 0) {
+        input.focus();
+        return;
+      }
+    }
   }
+
+  useEffect(() => {
+    if (!pendingSearchFocus || activeView !== 'search') return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      focusSearch();
+      setPendingSearchFocus(false);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [pendingSearchFocus, activeView]);
 
   function requestSignIn(close) {
     close?.();
@@ -820,6 +836,7 @@ export default function App() {
               onRequestAddToPlaylist={requestAddToPlaylist}
               onSaveToLibrary={handleSaveToLibrary}
               onFocusSearch={focusSearch}
+              token={authToken}
             />
           )}
         </main>
@@ -892,8 +909,12 @@ export default function App() {
           className="mobile-nav-btn"
           aria-current={activeView === 'search' ? 'page' : undefined}
           onClick={() => {
+            if (activeView === 'search') {
+              focusSearch();
+              return;
+            }
             navigateTo({ view: 'search', playlistId: null, artistName: '' });
-            setTimeout(focusSearch, 0);
+            setPendingSearchFocus(true);
           }}
         >
           <SearchIcon width={18} height={18} />
@@ -920,6 +941,37 @@ export default function App() {
           <SyncIcon width={18} height={18} />
           <span>Sync</span>
         </button>
+        {auth?.user && (
+          <>
+            <button
+              type="button"
+              className="mobile-nav-btn"
+              onClick={() => setHistoryOpen(true)}
+              aria-label="Recently played history"
+            >
+              <HistoryIcon width={18} height={18} />
+              <span>History</span>
+            </button>
+            <button
+              type="button"
+              className="mobile-nav-btn"
+              onClick={() => setMatchReviewOpen(true)}
+              aria-label="Review possible track matches"
+            >
+              <ReviewIcon width={18} height={18} />
+              <span>Review</span>
+            </button>
+            <button
+              type="button"
+              className="mobile-nav-btn"
+              onClick={() => setAccountDataOpen(true)}
+              aria-label="Account data controls"
+            >
+              <DataIcon width={18} height={18} />
+              <span>Data</span>
+            </button>
+          </>
+        )}
       </nav>
 
       <ImportExportModal

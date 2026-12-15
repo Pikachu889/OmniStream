@@ -3,6 +3,10 @@ import { isDbTrue } from './format.js';
 export function buildArtistDiscographies(tracks = [], starterTracks = []) {
   const byName = new Map();
 
+  function isUsableArtwork(url) {
+    return typeof url === 'string' && url.trim() && !url.includes('cdn.omnistream.local');
+  }
+
   function addTrackForArtist(artistName, track) {
     const clean = String(artistName || '').trim();
     if (!clean || clean === 'Unknown artist') return;
@@ -21,8 +25,16 @@ export function buildArtistDiscographies(tracks = [], starterTracks = []) {
     entry.tracks.push(track);
     if (track.album_title) entry.albums.add(track.album_title);
     if (track.genre_name) entry.genres.add(track.genre_name);
-    if (!entry.artwork_url && (track.artwork_url || (track.cover_art_url && !track.cover_art_url.includes('cdn.omnistream.local')))) {
-      entry.artwork_url = track.artwork_url || track.cover_art_url;
+    if (!entry.artwork_url) {
+      const primaryArtist = String(track.primary_artist_name || '').trim().toLowerCase();
+      const artistImageMatches = !primaryArtist || primaryArtist === key;
+      if (artistImageMatches && isUsableArtwork(track.artist_image_url)) {
+        entry.artwork_url = track.artist_image_url;
+      } else if (isUsableArtwork(track.artwork_url)) {
+        entry.artwork_url = track.artwork_url;
+      } else if (isUsableArtwork(track.cover_art_url)) {
+        entry.artwork_url = track.cover_art_url;
+      }
     }
     if (track._kind === 'live' || (Number(track.available_sources) || 0) > 0 || !isDbTrue(track.is_demo)) {
       entry.hasPlayable = true;

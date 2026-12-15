@@ -80,6 +80,7 @@ export function PlaylistMosaic({
   tracks = [],
   title = '',
   owner = '',
+  coverArtUrl = null,
   size = 180,
   className = '',
 }) {
@@ -104,5 +105,13 @@ export function PlaylistMosaic({
       </span>
     );
   }
-  return <TrackArtwork title={title} artists={owner} size={size} className={`shadow-art ${className}`.trim()} />;
+  return (
+    <TrackArtwork
+      src={coverArtUrl || slices[0]?.cover_art_url || slices[0]?.artwork_url}
+      title={title}
+      artists={owner}
+      size={size}
+      className={`shadow-art ${className}`.trim()}
+    />
+  );
 }

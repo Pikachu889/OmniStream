@@ -1,10 +1,22 @@
 const express = require('express');
 const db = require('../config/db');
+const { optionalAuth } = require('../middleware/auth');
 const { getSearchTrie } = require('../services/dsaRegistry');
 
 const router = express.Router();
 
-router.get('/', async (req, res, next) => {
+function canSeeTrieMetadata(metadata, userId) {
+  const ownerId = metadata?.local_upload_owner_id;
+  if (ownerId == null) return true;
+  return Boolean(userId) && Number(ownerId) === Number(userId);
+}
+
+function stripTrieMetadata(metadata = {}) {
+  const { local_upload_owner_id, ...safe } = metadata;
+  return safe;
+}
+
+router.get('/', optionalAuth, async (req, res, next) => {
   try {
     const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (!rawQuery) {
@@ -15,16 +27,19 @@ router.get('/', async (req, res, next) => {
     }
 
     const limit = Math.min(Math.max(Number(req.query.limit) || 10, 1), 25);
+    const userId = req.user?.user_id || 0;
     const trie = await getSearchTrie();
 
     // 1. Trie prefix + fuzzy suggestions (deduplicated by master_track_id)
     const seenIds = new Set();
     const suggestions = [];
     for (const hit of trie.searchPrefix(rawQuery, limit * 2)) {
-      const id = hit.metadata && hit.metadata.master_track_id;
+      const metadata = hit.metadata;
+      const id = metadata && metadata.master_track_id;
+      if (!canSeeTrieMetadata(metadata, userId)) continue;
       if (id != null && !seenIds.has(id)) {
         seenIds.add(id);
-        suggestions.push({ ...hit.metadata, distance: 0 });
+        suggestions.push({ ...stripTrieMetadata(metadata), distance: 0 });
       }
       if (suggestions.length >= limit) break;
     }
@@ -32,10 +47,12 @@ router.get('/', async (req, res, next) => {
     if (suggestions.length < limit) {
       const fuzzyHits = trie.fuzzySearch(rawQuery, 2, limit * 2);
       for (const hit of fuzzyHits) {
-        const id = hit.metadata && hit.metadata.master_track_id;
+        const metadata = hit.metadata;
+        if (!canSeeTrieMetadata(metadata, userId)) continue;
+        const id = metadata && metadata.master_track_id;
         if (id != null && !seenIds.has(id)) {
           seenIds.add(id);
-          suggestions.push({ ...hit.metadata, distance: hit.distance });
+          suggestions.push({ ...stripTrieMetadata(metadata), distance: hit.distance });
         }
         if (suggestions.length >= limit) break;
       }
@@ -45,17 +62,24 @@ router.get('/', async (req, res, next) => {
     const likePattern = `%${rawQuery}%`;
     const dbRows = await db.query(
       `SELECT mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name,
+              MAX(al.cover_art_url) AS cover_art_url,
+              COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.image_url END), MAX(a.image_url)) AS artist_image_url,
               GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists
        FROM Master_Tracks mt
        INNER JOIN Genres g ON g.genre_id = mt.genre_id
+       LEFT JOIN Albums al ON al.album_id = mt.album_id
        LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
        LEFT JOIN Artists a ON a.artist_id = ta.artist_id
        WHERE mt.status = 'Active'
+         AND NOT EXISTS (
+           SELECT 1 FROM Local_Uploads lu
+           WHERE lu.master_track_id = mt.master_track_id AND lu.owner_id <> ?
+         )
          AND (mt.title LIKE ? OR a.name LIKE ?)
        GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name
        ORDER BY mt.total_plays DESC, mt.master_track_id ASC
        LIMIT ?`,
-      [likePattern, likePattern, limit]
+      [userId, likePattern, likePattern, limit]
     );
 
     return res.json({

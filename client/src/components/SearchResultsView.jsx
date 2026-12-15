@@ -23,6 +23,7 @@ export default function SearchResultsView({
   onRequestAddToPlaylist,
   onSaveToLibrary,
   onFocusSearch,
+  token = '',
 }) {
   const [providerTab, setProviderTab] = useState('all');
   const { query, local_results = [], provider_results = [], provider_status = {}, loading, error } = searchState;
@@ -42,19 +43,24 @@ export default function SearchResultsView({
     ([, status]) => status && status.status !== 'ok'
   );
 
-  if (!query) {
-    return (
-      <div className="center-inner">
-        <div className="mb-4 md:hidden">
-          <SearchBar
-            onSelectTrack={onPlayTrack}
-            onPlayNext={onPlayNext}
-            onAddToQueue={onAddToQueue}
-            onRequestAddToPlaylist={onRequestAddToPlaylist}
-            onSaveToLibrary={onSaveToLibrary}
-            onSearchStateChange={onSearchStateChange}
-          />
-        </div>
+  return (
+    <section aria-labelledby={query ? 'search-results-title' : undefined} className="center-inner">
+      <div className="mb-4 md:hidden">
+        <SearchBar
+          onSelectTrack={onPlayTrack}
+          onPlayNext={onPlayNext}
+          onAddToQueue={onAddToQueue}
+          onRequestAddToPlaylist={onRequestAddToPlaylist}
+          onSaveToLibrary={onSaveToLibrary}
+          onSearchStateChange={onSearchStateChange}
+          token={token}
+          inputId="omni-search-mobile"
+          initialQuery={query}
+          inSearchView
+        />
+      </div>
+
+      {!query ? (
         <div className="state-block">
           <span className="state-icon">
             <SearchIcon />
@@ -69,181 +75,176 @@ export default function SearchResultsView({
             </button>
           </div>
         </div>
-      </div>
-    );
-  }
-
-  return (
-    <section aria-labelledby="search-results-title" className="center-inner">
-      <div className="mb-4 md:hidden">
-        <SearchBar
-          onSelectTrack={onPlayTrack}
-          onPlayNext={onPlayNext}
-          onAddToQueue={onAddToQueue}
-          onRequestAddToPlaylist={onRequestAddToPlaylist}
-          onSaveToLibrary={onSaveToLibrary}
-          onSearchStateChange={onSearchStateChange}
-        />
-      </div>
-      <header className="view-header">
-        <div className="min-w-0">
-          <p className="view-kicker">Cross-platform search</p>
-          <h1 id="search-results-title" className="view-title">
-            Results for “{query}”
-          </h1>
-          <p className="view-sub">
-            {loading
-              ? 'Searching local index and live services…'
-              : `${formatCount(local_results.length)} in library · ${formatCount(provider_results.length)} across services`}
-          </p>
-        </div>
-      </header>
-
-      {statusEntries.length > 0 && !loading && (
-        <div className="alert alert-info mt-4" role="status">
-          {statusEntries
-            .map(([name, info]) => {
-              if (info.status === 'disabled') return `${name}: not configured`;
-              if (info.status === 'rate_limited') return `${name}: rate limited`;
-              return `${name}: unavailable`;
-            })
-            .join(' · ')}
-        </div>
-      )}
-
-      {error && (
-        <div role="alert" className="alert alert-error mt-4">
-          {error}
-        </div>
-      )}
-
-      {!loading && !error && (
+      ) : (
         <>
-          <div className="library-toolbar">
-            <div className="chip-row" role="tablist" aria-label="Filter results by source">
-              {TABS.map((tab) => (
-                <button
-                  key={tab.key}
-                  type="button"
-                  role="tab"
-                  aria-selected={providerTab === tab.key}
-                  className="chip"
-                  onClick={() => setProviderTab(tab.key)}
-                >
-                  {tab.label}
-                </button>
-              ))}
+          <header className="view-header">
+            <div className="min-w-0">
+              <p className="view-kicker">Cross-platform search</p>
+              <h1 id="search-results-title" className="view-title">
+                Results for “{query}”
+              </h1>
+              <p className="view-sub">
+                {loading
+                  ? 'Searching local index and live services…'
+                  : `${formatCount(local_results.length)} in library · ${formatCount(provider_results.length)} across services`}
+              </p>
             </div>
-          </div>
+          </header>
 
-          {visibleItems.length === 0 ? (
-            <div className="state-block">
-              <h2 className="state-title">No results in this view</h2>
-              <p className="state-text">Try another source filter or broaden your search query.</p>
+          {statusEntries.length > 0 && !loading && (
+            <div className="alert alert-info mt-4" role="status">
+              {statusEntries
+                .map(([name, info]) => {
+                  if (info.status === 'disabled') return `${name}: not configured`;
+                  if (info.status === 'rate_limited') return `${name}: rate limited`;
+                  return `${name}: unavailable`;
+                })
+                .join(' · ')}
             </div>
-          ) : (
-            <div className="search-result-list">
-              {visibleItems.map((item) => {
-                const isLive = item._kind === 'live';
-                const isScraped = isLive && item.metadata_source === 'scrape';
-                const unavailable = isLive && item.playable === false;
-                const duration = isLive
-                  ? formatMilliseconds(item.duration_ms)
-                  : formatDuration(item.duration_seconds);
-                const key = isLive
-                  ? `${item.provider}:${item.external_id}`
-                  : `local:${item.master_track_id}`;
+          )}
 
-                return (
-                  <div key={key} className="search-result-row">
-                    <TrackArtwork
-                      src={isLive ? item.artwork_url : item.cover_art_url}
-                      title={item.title}
-                      artists={item.artists}
-                      size={42}
-                    />
+          {error && (
+            <div role="alert" className="alert alert-error mt-4">
+              {error}
+            </div>
+          )}
 
-                    <div className="min-w-0">
-                      <div className="track-title-line">
-                        <button
-                          type="button"
-                          onClick={() => onPlayTrack(item)}
-                          className="track-title-btn"
-                        >
-                          {item.title}
-                        </button>
-                        {isScraped && (
-                          <span className="badge badge-demo" title="Metadata parsed from public SoundCloud page">
-                            Scraped
-                          </span>
-                        )}
-                        {unavailable && <span className="badge badge-demo">Unavailable</span>}
+          {!loading && !error && (
+            <>
+              <div className="library-toolbar">
+                <div className="chip-row" role="tablist" aria-label="Filter results by source">
+                  {TABS.map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={providerTab === tab.key}
+                      className="chip"
+                      onClick={() => setProviderTab(tab.key)}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {visibleItems.length === 0 ? (
+                <div className="state-block">
+                  <h2 className="state-title">No results in this view</h2>
+                  <p className="state-text">Try another source filter or broaden your search query.</p>
+                </div>
+              ) : (
+                <div className="search-result-list">
+                  {visibleItems.map((item) => {
+                    const isLive = item._kind === 'live';
+                    const isLocalUpload =
+                      !isLive &&
+                      (item.is_local_upload === true ||
+                        item.is_local_upload === 1 ||
+                        item.source_scope === 'local_upload');
+                    const isScraped = isLive && item.metadata_source === 'scrape';
+                    const unavailable = isLive && item.playable === false;
+                    const duration = isLive
+                      ? formatMilliseconds(item.duration_ms)
+                      : formatDuration(item.duration_seconds);
+                    const key = isLive
+                      ? `${item.provider}:${item.external_id}`
+                      : `local:${item.master_track_id}`;
+
+                    return (
+                      <div key={key} className="search-result-row">
+                        <TrackArtwork
+                          src={isLive ? item.artwork_url : item.cover_art_url}
+                          title={item.title}
+                          artists={item.artists}
+                          size={42}
+                        />
+
+                        <div className="min-w-0">
+                          <div className="track-title-line">
+                            <button
+                              type="button"
+                              onClick={() => onPlayTrack(item)}
+                              className="track-title-btn"
+                            >
+                              {item.title}
+                            </button>
+                            {isScraped && (
+                              <span className="badge badge-demo" title="Metadata parsed from public SoundCloud page">
+                                Scraped
+                              </span>
+                            )}
+                            {unavailable && <span className="badge badge-demo">Unavailable</span>}
+                          </div>
+                          <p className="track-sub">
+                            {item.artists || (isLocalUpload ? 'Local upload' : 'Unknown artist')}
+                            {item.genre_name ? ` · ${item.genre_name}` : ''}
+                            {duration !== '0:00' ? ` · ${duration}` : ''}
+                          </p>
+                        </div>
+
+                        <div className="search-result-provider">
+                          {isLive ? (
+                            <ProviderMark platform={item.provider} />
+                          ) : (
+                            <span className={`badge ${isLocalUpload ? 'badge-signal' : 'badge-muted'}`}>
+                              {isLocalUpload ? 'Local upload' : 'Library'}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => onPlayTrack(item)}
+                            className="icon-btn icon-btn-sm"
+                            aria-label={`Play ${item.title}`}
+                            title="Play"
+                          >
+                            <PlayIcon width={13} height={13} />
+                          </button>
+                          <ContextMenu
+                            label={`Actions for ${item.title}`}
+                            items={[
+                              {
+                                id: 'play',
+                                label: 'Play now',
+                                icon: <PlayIcon width={13} height={13} />,
+                                onSelect: () => onPlayTrack(item),
+                              },
+                              {
+                                id: 'play-next',
+                                label: 'Play next',
+                                icon: <QueueIcon width={14} height={14} />,
+                                onSelect: () => onPlayNext(item),
+                              },
+                              {
+                                id: 'add-queue',
+                                label: 'Add to queue',
+                                icon: <ListPlusIcon width={14} height={14} />,
+                                onSelect: () => onAddToQueue(item),
+                              },
+                              ...(isLive ? [{
+                                id: 'save-library',
+                                label: 'Save to library',
+                                icon: <ListPlusIcon width={14} height={14} />,
+                                onSelect: () => onSaveToLibrary?.(item),
+                              }] : []),
+                              {
+                                id: 'add-playlist',
+                                label: 'Add to playlist',
+                                icon: <ListPlusIcon width={14} height={14} />,
+                                onSelect: () => onRequestAddToPlaylist?.(item),
+                              },
+                            ]}
+                          />
+                        </div>
                       </div>
-                      <p className="track-sub">
-                        {item.artists || 'Unknown artist'}
-                        {item.genre_name ? ` · ${item.genre_name}` : ''}
-                        {duration !== '0:00' ? ` · ${duration}` : ''}
-                      </p>
-                    </div>
-
-                    <div className="search-result-provider">
-                      {isLive ? (
-                        <ProviderMark platform={item.provider} />
-                      ) : (
-                        <span className="badge badge-signal">Library</span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => onPlayTrack(item)}
-                        className="icon-btn icon-btn-sm"
-                        aria-label={`Play ${item.title}`}
-                        title="Play"
-                      >
-                        <PlayIcon width={13} height={13} />
-                      </button>
-                      <ContextMenu
-                        label={`Actions for ${item.title}`}
-                        items={[
-                          {
-                            id: 'play',
-                            label: 'Play now',
-                            icon: <PlayIcon width={13} height={13} />,
-                            onSelect: () => onPlayTrack(item),
-                          },
-                          {
-                            id: 'play-next',
-                            label: 'Play next',
-                            icon: <QueueIcon width={14} height={14} />,
-                            onSelect: () => onPlayNext(item),
-                          },
-                          {
-                            id: 'add-queue',
-                            label: 'Add to queue',
-                            icon: <ListPlusIcon width={14} height={14} />,
-                            onSelect: () => onAddToQueue(item),
-                          },
-                          ...(isLive ? [{
-                            id: 'save-library',
-                            label: 'Save to library',
-                            icon: <ListPlusIcon width={14} height={14} />,
-                            onSelect: () => onSaveToLibrary?.(item),
-                          }] : []),
-                          {
-                            id: 'add-playlist',
-                            label: 'Add to playlist',
-                            icon: <ListPlusIcon width={14} height={14} />,
-                            onSelect: () => onRequestAddToPlaylist?.(item),
-                          },
-                        ]}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
           )}
         </>
       )}

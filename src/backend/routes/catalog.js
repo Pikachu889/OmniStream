@@ -46,20 +46,42 @@ async function runLocalSearch(rawQuery, limit, userId) {
   const likePattern = `%${rawQuery}%`;
   const rows = await db.query(
     `SELECT mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name,
-            GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists
-     FROM User_Saved_Tracks ust
-     INNER JOIN Master_Tracks mt ON mt.master_track_id = ust.master_track_id
+            MAX(al.title) AS album_title,
+            MAX(al.cover_art_url) AS cover_art_url,
+            COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.image_url END), MAX(a.image_url)) AS artist_image_url,
+            COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.name END), MAX(a.name)) AS primary_artist_name,
+            GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
+            MAX(CASE WHEN lu.upload_id IS NOT NULL THEN 1 ELSE 0 END) AS is_local_upload,
+            MAX(lu.upload_id) AS upload_id,
+            MAX(lu.original_filename) AS original_filename,
+            MAX(CASE WHEN ust.user_id IS NOT NULL THEN 1 ELSE 0 END) AS is_saved
+     FROM Master_Tracks mt
      INNER JOIN Genres g ON g.genre_id = mt.genre_id
+     LEFT JOIN Albums al ON al.album_id = mt.album_id
      LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
      LEFT JOIN Artists a ON a.artist_id = ta.artist_id
-     WHERE ust.user_id = ? AND mt.status = 'Active' AND mt.is_demo = FALSE
-       AND (mt.title LIKE ? OR a.name LIKE ?)
+     LEFT JOIN User_Saved_Tracks ust
+       ON ust.master_track_id = mt.master_track_id AND ust.user_id = ?
+     LEFT JOIN Local_Uploads lu
+       ON lu.master_track_id = mt.master_track_id AND lu.owner_id = ?
+     WHERE mt.status = 'Active' AND mt.is_demo = FALSE
+       AND (ust.user_id IS NOT NULL OR lu.upload_id IS NOT NULL)
+       AND (mt.title LIKE ? OR a.name LIKE ? OR lu.original_filename LIKE ?)
      GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name
-     ORDER BY mt.total_plays DESC, ust.saved_at DESC
+     ORDER BY is_local_upload DESC, mt.total_plays DESC, MAX(ust.saved_at) DESC
      LIMIT ?`,
-    [userId, likePattern, likePattern, limit]
+    [userId, userId, likePattern, likePattern, likePattern, limit]
   );
-  return rows.map((row) => ({ ...row, source_scope: 'local', distance: 0 }));
+  return rows.map((row) => {
+    const isLocalUpload = Boolean(Number(row.is_local_upload));
+    return {
+      ...row,
+      is_local_upload: isLocalUpload,
+      is_saved: Boolean(Number(row.is_saved)),
+      source_scope: isLocalUpload ? 'local_upload' : 'local',
+      distance: 0,
+    };
+  });
 }
 
 router.get('/search', optionalAuth, async (req, res, next) => {

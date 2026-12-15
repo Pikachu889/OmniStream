@@ -76,8 +76,11 @@ export function searchTracks(query, signal) {
   return request(`/api/search?q=${encodeURIComponent(query)}&limit=8`, { signal });
 }
 
-export function searchCatalog(query, signal) {
-  return request(`/api/catalog/search?q=${encodeURIComponent(query)}&limit=5`, { signal });
+export function searchCatalog(query, signal, token) {
+  return request(`/api/catalog/search?q=${encodeURIComponent(query)}&limit=5`, {
+    signal,
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
 }
 
 export function fetchUsers() {

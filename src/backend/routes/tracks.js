@@ -36,6 +36,8 @@ router.get('/', requireAuth, async (req, res, next) => {
     const rows = await db.query(
       `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.total_plays, mt.is_demo,
               g.genre_name, al.title AS album_title, al.cover_art_url,
+              COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.image_url END), MAX(a.image_url)) AS artist_image_url,
+              COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.name END), MAX(a.name)) AS primary_artist_name,
               GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
               COUNT(DISTINCT CASE WHEN ps.is_available = TRUE THEN ps.source_id END) AS available_sources,
               GROUP_CONCAT(DISTINCT CONCAT(ip.provider, ': ', COALESCE(ip.external_playlist_title, ip.source_type))
@@ -69,6 +71,8 @@ router.get('/saved', requireAuth, async (req, res, next) => {
     const rows = await db.query(
       `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.total_plays, mt.is_demo,
               g.genre_name, al.title AS album_title, al.cover_art_url,
+              COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.image_url END), MAX(a.image_url)) AS artist_image_url,
+              COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.name END), MAX(a.name)) AS primary_artist_name,
               GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
               COUNT(DISTINCT CASE WHEN ps.is_available = TRUE THEN ps.source_id END) AS available_sources,
               EXISTS(SELECT 1 FROM User_Saved_Tracks saved

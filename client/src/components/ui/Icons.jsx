@@ -227,6 +227,35 @@ export function SyncIcon(props) {
   );
 }
 
+export function HistoryIcon(props) {
+  return (
+    <svg {...svgProps} {...props} width={18} height={18}>
+      <path d="M4 12a8 8 0 1 0 2.4-5.7L4 8.5" />
+      <path d="M4 4.5V8.5H8" />
+      <path d="M12 8v4.2l2.7 1.8" />
+    </svg>
+  );
+}
+
+export function ReviewIcon(props) {
+  return (
+    <svg {...svgProps} {...props} width={18} height={18}>
+      <path d="M12 3.5 5 6.2v5.4c0 4 2.8 7.4 7 8.9 4.2-1.5 7-4.9 7-8.9V6.2L12 3.5Z" />
+      <path d="m8.8 12 2.1 2.1 4.4-4.4" />
+    </svg>
+  );
+}
+
+export function DataIcon(props) {
+  return (
+    <svg {...svgProps} {...props} width={18} height={18}>
+      <ellipse cx="12" cy="6" rx="7" ry="3" />
+      <path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6" />
+      <path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6" />
+    </svg>
+  );
+}
+
 export function ChevronIcon(props) {
   return (
     <svg {...svgProps} {...props} width={14} height={14}>

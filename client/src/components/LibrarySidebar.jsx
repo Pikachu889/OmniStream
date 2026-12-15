@@ -180,6 +180,7 @@ export default function LibrarySidebar({
                   }}
                 >
                   <TrackArtwork
+                    src={pl.cover_art_url}
                     title={pl.title}
                     artists={pl.owner_username || pl.playlist_type}
                     size={42}

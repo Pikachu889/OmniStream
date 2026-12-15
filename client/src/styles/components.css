@@ -429,8 +429,10 @@
   top: calc(100% + 0.5rem);
   left: 0;
   right: 0;
-  max-height: min(68vh, 30rem);
+  max-height: min(60dvh, 30rem);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   border: 1px solid var(--color-line-strong);
   border-radius: 12px;
   background: var(--color-raised);
@@ -1385,5 +1387,11 @@
   }
   .search-result-provider {
     display: none;
+  }
+  .search-input {
+    font-size: 1rem;
+  }
+  .search-results {
+    max-height: min(52dvh, 24rem);
   }
 }

@@ -23,11 +23,13 @@ async function getSearchTrie(forceReload = false) {
   const freshTrie = new TrieSearch();
   const rows = await db.query(
     `SELECT mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name,
-            GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists
+            GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
+            MAX(lu.owner_id) AS local_upload_owner_id
      FROM Master_Tracks mt
      INNER JOIN Genres g ON g.genre_id = mt.genre_id
      LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
      LEFT JOIN Artists a ON a.artist_id = ta.artist_id
+     LEFT JOIN Local_Uploads lu ON lu.master_track_id = mt.master_track_id
      WHERE mt.status = 'Active'
      GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name`
   );
@@ -40,6 +42,7 @@ async function getSearchTrie(forceReload = false) {
       genre_name: row.genre_name,
       artists: row.artists || '',
       match_type: 'track',
+      ...(row.local_upload_owner_id != null ? { local_upload_owner_id: row.local_upload_owner_id } : {}),
     };
     freshTrie.insert(row.title, meta);
     for (const word of row.title.split(/\s+/)) {

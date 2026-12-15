@@ -32,8 +32,12 @@ export default function SearchBar({
   onOpenFullSearch,
   onBrowseLibrary,
   isLibraryActive = false,
+  token = '',
+  inputId = 'omni-search',
+  initialQuery = '',
+  inSearchView = false,
 }) {
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialQuery);
   const [suggestions, setSuggestions] = useState([]);
   const [providerStatus, setProviderStatus] = useState({});
   const [loading, setLoading] = useState(false);
@@ -78,7 +82,7 @@ export default function SearchBar({
         error: '',
       });
       try {
-        const data = await searchCatalog(trimmed, controller.signal);
+        const data = await searchCatalog(trimmed, controller.signal, token);
         const local = (data.local_results || []).map((item) => ({
           ...item,
           _kind: 'local',
@@ -125,7 +129,7 @@ export default function SearchBar({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [query]);
+  }, [query, token]);
 
   useEffect(() => {
     function handleOutside(e) {
@@ -164,7 +168,7 @@ export default function SearchBar({
     }
     if (e.key === 'Enter' && activeIdx < 0 && query.trim()) {
       e.preventDefault();
-      openFullView();
+      if (!inSearchView) openFullView();
       return;
     }
     if (!open || suggestions.length === 0) return;
@@ -206,16 +210,19 @@ export default function SearchBar({
       ? 'Some live services are not configured; library results still work.'
       : 'Library results open in this room. Live results play on the provider.';
 
+  const resultsId = `${inputId}-results`;
+  const optionId = (index) => `${inputId}-option-${index}`;
+
   return (
     <div ref={containerRef} className="search-root">
-      <label htmlFor="omni-search" className="visually-hidden">
+      <label htmlFor={inputId} className="visually-hidden">
         Search tracks, artists and services
       </label>
       <div className="search-field">
         <SearchIcon className="search-icon" width={17} height={17} />
         <input
           ref={inputRef}
-          id="omni-search"
+          id={inputId}
           type="search"
           role="combobox"
           value={query}
@@ -228,10 +235,11 @@ export default function SearchBar({
           placeholder="What do you want to play?"
           aria-autocomplete="list"
           aria-haspopup="listbox"
-          aria-controls="omni-search-results"
+          aria-controls={resultsId}
           aria-expanded={open}
-          aria-activedescendant={open && activeIdx >= 0 ? `omni-search-option-${activeIdx}` : undefined}
+          aria-activedescendant={open && activeIdx >= 0 ? optionId(activeIdx) : undefined}
           autoComplete="off"
+          enterKeyHint="search"
           className="search-input"
         />
         {loading && <span className="spinner text-signal" aria-hidden="true" />}
@@ -261,7 +269,7 @@ export default function SearchBar({
       </div>
 
       {open && (
-        <div id="omni-search-results" role="listbox" className="search-results">
+        <div id={resultsId} role="listbox" className="search-results">
           {loading && (
             <div role="status" aria-live="polite" className="search-status">
               Searching catalogs…
@@ -284,10 +292,24 @@ export default function SearchBar({
             !error &&
             suggestions.map((item, idx) => {
               const isLive = item._kind === 'live';
+              const isLocalUpload =
+                !isLive &&
+                (item.is_local_upload === true ||
+                  item.is_local_upload === 1 ||
+                  item.source_scope === 'local_upload');
               const isScraped = isLive && item.metadata_source === 'scrape';
               const previous = suggestions[idx - 1];
-              const showLocalGroup = idx === 0 && !isLive;
-              const showLiveGroup = isLive && (!previous || previous._kind !== 'live');
+              const groupKey = isLive ? 'live' : isLocalUpload ? 'uploads' : 'library';
+              const previousGroupKey = previous
+                ? previous._kind === 'live'
+                  ? 'live'
+                  : previous.is_local_upload === true ||
+                      previous.is_local_upload === 1 ||
+                      previous.source_scope === 'local_upload'
+                    ? 'uploads'
+                    : 'library'
+                : null;
+              const showGroup = groupKey !== previousGroupKey;
               const duration = isLive
                 ? formatMilliseconds(item.duration_ms)
                 : formatDuration(item.duration_seconds);
@@ -295,19 +317,18 @@ export default function SearchBar({
 
               return (
                 <Fragment key={isLive ? `${item.provider}:${item.external_id}` : `local:${item.master_track_id}`}>
-                  {showLocalGroup && (
+                  {showGroup && (
                     <div className="result-group" role="presentation" aria-hidden="true">
-                      In your library
-                    </div>
-                  )}
-                  {showLiveGroup && (
-                    <div className="result-group" role="presentation" aria-hidden="true">
-                      Across services
+                      {groupKey === 'uploads'
+                        ? 'Your uploads'
+                        : groupKey === 'live'
+                          ? 'Across services'
+                          : 'In your library'}
                     </div>
                   )}
                   <div className="result-option-wrap" role="presentation" onMouseEnter={() => setActiveIdx(idx)}>
                     <button
-                      id={`omni-search-option-${idx}`}
+                      id={optionId(idx)}
                       type="button"
                       role="option"
                       aria-selected={idx === activeIdx}
@@ -322,7 +343,7 @@ export default function SearchBar({
                       <span className="min-w-0">
                         <span className="result-title block">{item.title}</span>
                         <span className="result-sub block">
-                          {item.artists || 'Unknown artist'}
+                          {item.artists || (isLocalUpload ? 'Local upload' : 'Unknown artist')}
                           {item.genre_name ? ` · ${item.genre_name}` : ''}
                           {unavailable ? ' · Unavailable' : ''}
                         </span>
@@ -335,8 +356,14 @@ export default function SearchBar({
                               Scraped
                             </span>
                           )}
-                          <span className={`badge ${unavailable ? 'badge-demo' : 'badge-muted'}`}>
-                            {unavailable ? 'Unavailable' : isLive ? item.provider : 'Library'}
+                          <span className={`badge ${unavailable ? 'badge-demo' : isLocalUpload ? 'badge-signal' : 'badge-muted'}`}>
+                            {unavailable
+                              ? 'Unavailable'
+                              : isLive
+                                ? item.provider
+                                : isLocalUpload
+                                  ? 'Local upload'
+                                  : 'Library'}
                           </span>
                         </span>
                       </span>

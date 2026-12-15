@@ -41,7 +41,16 @@ router.get('/', optionalAuth, async (req, res, next) => {
                    WHEN pc.permission_level = 'Editor' THEN 'Editor'
                    ELSE 'Viewer' END AS user_permission,
               p.title, p.description, p.playlist_type, p.is_public,
-              p.track_count, p.total_duration_seconds, p.last_exported_at
+              p.track_count, p.total_duration_seconds, p.last_exported_at,
+              (
+                SELECT al.cover_art_url
+                FROM Playlist_Tracks pt
+                INNER JOIN Master_Tracks mt ON mt.master_track_id = pt.master_track_id
+                LEFT JOIN Albums al ON al.album_id = mt.album_id
+                WHERE pt.playlist_id = p.playlist_id AND al.cover_art_url IS NOT NULL
+                ORDER BY pt.order_index ASC
+                LIMIT 1
+              ) AS cover_art_url
        FROM Playlists p
        INNER JOIN Users u ON u.user_id = p.owner_id
        LEFT JOIN Playlist_Collaborators pc ON pc.playlist_id = p.playlist_id AND pc.user_id = ?
@@ -87,20 +96,28 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
 
     const tracks = await db.query(
       `SELECT pt.order_index, mt.master_track_id, mt.title, mt.duration_seconds,
-              g.genre_name,
+              g.genre_name, al.title AS album_title, MAX(al.cover_art_url) AS cover_art_url,
+              COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.image_url END), MAX(a.image_url)) AS artist_image_url,
+              COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.name END), MAX(a.name)) AS primary_artist_name,
               GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists
        FROM Playlist_Tracks pt
        INNER JOIN Master_Tracks mt ON mt.master_track_id = pt.master_track_id
        INNER JOIN Genres g ON g.genre_id = mt.genre_id
+       LEFT JOIN Albums al ON al.album_id = mt.album_id
        LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
        LEFT JOIN Artists a ON a.artist_id = ta.artist_id
        WHERE pt.playlist_id = ?
-       GROUP BY pt.order_index, mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name
+       GROUP BY pt.order_index, mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name, al.title
        ORDER BY pt.order_index ASC`,
       [playlistId]
     );
 
-    return res.json({ ...playlists[0], tracks });
+    const coverArtUrl =
+      tracks.find((track) => track.cover_art_url)?.cover_art_url ||
+      tracks.find((track) => track.artist_image_url)?.artist_image_url ||
+      null;
+
+    return res.json({ ...playlists[0], cover_art_url: coverArtUrl, tracks });
   } catch (err) {
     next(err);
   }

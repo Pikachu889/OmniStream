@@ -94,6 +94,7 @@ export default function PlaylistView({
             tracks={tracks}
             title={playlist.title}
             owner={playlist.owner_username || playlist.playlist_type}
+            coverArtUrl={playlist.cover_art_url}
             size={210}
           />
 

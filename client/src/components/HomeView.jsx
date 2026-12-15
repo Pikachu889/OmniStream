@@ -79,7 +79,7 @@ export default function HomeView({
         key: `pl-${pl.playlist_id}`,
         title: pl.title,
         subtitle: playlistTypeLabel(pl),
-        artwork: null,
+        artwork: pl.cover_art_url,
         onClick: () => onSelectPlaylist(pl.playlist_id),
       });
     }
@@ -397,6 +397,7 @@ export default function HomeView({
               >
                 <div className="media-card-art">
                   <TrackArtwork
+                    src={pl.cover_art_url}
                     title={pl.title}
                     artists={pl.owner_username || pl.playlist_type}
                     size={160}

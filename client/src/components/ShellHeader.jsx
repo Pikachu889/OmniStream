@@ -96,6 +96,7 @@ export default function ShellHeader({
           onOpenFullSearch={onOpenFullSearch}
           onBrowseLibrary={() => onNavigate('library')}
           isLibraryActive={activeView === 'library'}
+          token={auth?.token || ''}
         />
       </div>
 
