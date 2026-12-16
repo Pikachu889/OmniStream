@@ -142,7 +142,7 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (u.startsWith('https://api.spotify.com/v1/me/playlists')) {
+    if (u.startsWith('https://api.spotify.com/v1/me/playlists') && (opts?.method || 'GET').toUpperCase() === 'GET') {
       return new Response(
         JSON.stringify({
           items: [{ id: 'pl_sp_1', name: 'Synth Favorites', tracks: { total: 2 } }],
@@ -204,7 +204,7 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (u === 'https://api.spotify.com/v1/users/sp_user_7/playlists') {
+    if (u === 'https://api.spotify.com/v1/me/playlists') {
       return new Response(JSON.stringify({ id: 'sp_exported_pl_99' }), {
         status: 201,
         headers: { 'Content-Type': 'application/json' },

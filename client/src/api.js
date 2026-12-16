@@ -15,6 +15,13 @@ async function request(url, options = {}) {
     const err = new Error(data.error || data.error_message || `Request failed (${res.status})`);
     err.status = res.status;
     err.payload = data;
+    err.code = data.code || '';
+    err.recovery = data.recovery || '';
+    err.provider = data.provider || '';
+    err.operation = data.operation || '';
+    err.requestId = data.request_id || '';
+    err.upstreamStatus = data.upstream_status;
+    err.durationMs = data.duration_ms;
     throw err;
   }
   return data;

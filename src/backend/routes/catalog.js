@@ -12,6 +12,14 @@ const router = express.Router();
 // Ephemeral in-memory cache (60s TTL) to avoid redundant quota hits (especially YouTube search.list)
 const catalogSearchCache = new LRUCache(100);
 const CACHE_TTL_MS = 60 * 1000;
+const DEFAULT_PROVIDER_SEARCH_DEADLINE_MS = 12_000;
+
+function getProviderSearchDeadlineMs() {
+  const configured = Number(process.env.PROVIDER_SEARCH_TIMEOUT_MS);
+  return Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_PROVIDER_SEARCH_DEADLINE_MS;
+}
 
 async function ensureCatalogTrackArtists(connection, masterTrackId, artists = []) {
   const names = [...new Map(
@@ -124,7 +132,9 @@ router.get('/search', optionalAuth, async (req, res, next) => {
       }
       providerTasks.push({
         providerName,
-        promise: adapter.searchTracks(rawQuery, limit, { signal: AbortSignal.timeout(4500) }),
+        promise: adapter.searchTracks(rawQuery, limit, {
+          signal: AbortSignal.timeout(getProviderSearchDeadlineMs()),
+        }),
       });
     }
 
@@ -145,12 +155,23 @@ router.get('/search', optionalAuth, async (req, res, next) => {
         }
       } else {
         const err = outcome.reason;
-        const isRateLimited = err?.code === 'RATE_LIMITED';
+        const errorCode = err?.code || 'UPSTREAM_ERROR';
+        let status = 'error';
+        if (errorCode === 'RATE_LIMITED') status = 'rate_limited';
+        else if (errorCode === 'QUOTA_EXCEEDED') status = 'quota_exceeded';
+        else if (errorCode === 'TIMEOUT') status = 'timeout';
+        else if (['ACCESS_DENIED', 'ACCOUNT_NOT_ALLOWED', 'MISSING_SCOPE', 'PROVIDER_NOT_ENABLED'].includes(errorCode)) {
+          status = 'forbidden';
+        }
         providerStatus[providerName] = {
-          status: isRateLimited ? 'rate_limited' : 'error',
+          status,
           count: 0,
-          retry_after_seconds: err?.retryAfterSeconds || null,
+          retry_after_seconds: err?.retryAfterSeconds ?? null,
           error: err?.message || 'Provider search failed',
+          code: errorCode,
+          recovery: err?.recovery || '',
+          operation: err?.operation || null,
+          request_id: err?.requestId || null,
         };
       }
     }

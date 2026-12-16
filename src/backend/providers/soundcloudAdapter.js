@@ -7,6 +7,12 @@ const {
 const PROVIDER = 'SoundCloud';
 const SOUNDCLOUD_UA =
   'OmniStream/1.0 (+https://omnistream.local; personal music catalog aggregator)';
+const OAUTH_TIMEOUT_MS = 12_000;
+const PROFILE_TIMEOUT_MS = 8_000;
+const SEARCH_TIMEOUT_MS = 8_000;
+const LIST_TIMEOUT_MS = 12_000;
+const VERIFY_TIMEOUT_MS = 6_000;
+const WRITE_TIMEOUT_MS = 15_000;
 let appTokenCache = { token: null, expiresAt: 0 };
 
 function getConfig() {
@@ -64,12 +70,22 @@ async function exchangeCode(code, options = {}) {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
+      timeoutMs: OAUTH_TIMEOUT_MS,
+      retry: false,
+      operation: 'soundcloud.oauth.token_exchange',
     },
     PROVIDER
   );
 
   if (!data.access_token) {
-    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'SoundCloud did not return an access_token');
+    throw new ProviderError(
+      502,
+      PROVIDER,
+      'INVALID_RESPONSE',
+      'SoundCloud did not return an access_token during oauth.token_exchange.',
+      null,
+      { recovery: 'Try connecting SoundCloud again.' }
+    );
   }
 
   return {
@@ -95,12 +111,22 @@ async function refreshAccessToken(refreshToken) {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
+      timeoutMs: OAUTH_TIMEOUT_MS,
+      retry: false,
+      operation: 'soundcloud.oauth.token_refresh',
     },
     PROVIDER
   );
 
   if (!data.access_token) {
-    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'SoundCloud refresh did not return an access_token');
+    throw new ProviderError(
+      502,
+      PROVIDER,
+      'INVALID_RESPONSE',
+      'SoundCloud refresh did not return an access_token during oauth.token_refresh.',
+      null,
+      { recovery: 'Reconnect SoundCloud to refresh authorization.' }
+    );
   }
 
   return {
@@ -115,11 +141,20 @@ async function fetchUserProfile(accessToken) {
     'https://api.soundcloud.com/me',
     {
       headers: { Authorization: `OAuth ${accessToken}` },
+      timeoutMs: PROFILE_TIMEOUT_MS,
+      operation: 'soundcloud.profile.get',
     },
     PROVIDER
   );
   if (data.id == null) {
-    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'SoundCloud profile missing id');
+    throw new ProviderError(
+      502,
+      PROVIDER,
+      'INVALID_RESPONSE',
+      'SoundCloud profile response was missing an id.',
+      null,
+      { recovery: 'Try connecting SoundCloud again.' }
+    );
   }
   return { external_user_id: String(data.id) };
 }
@@ -146,12 +181,22 @@ async function getAppAccessToken() {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
+      timeoutMs: OAUTH_TIMEOUT_MS,
+      retry: false,
+      operation: 'soundcloud.oauth.client_credentials',
     },
     PROVIDER
   );
 
   if (!data.access_token) {
-    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'SoundCloud app token unavailable');
+    throw new ProviderError(
+      502,
+      PROVIDER,
+      'INVALID_RESPONSE',
+      'SoundCloud app token response was missing an access_token.',
+      null,
+      { recovery: 'Check the SoundCloud client credentials configuration.' }
+    );
   }
   const ttlMs = Math.max((Number(data.expires_in) || 3600) - 60, 60) * 1000;
   appTokenCache = { token: data.access_token, expiresAt: Date.now() + ttlMs };
@@ -344,6 +389,8 @@ async function searchTracks(query, limit = 5, options = {}) {
     {
       headers: { Authorization: `OAuth ${token}` },
       signal: options.signal,
+      timeoutMs: SEARCH_TIMEOUT_MS,
+      operation: 'soundcloud.search',
     },
     PROVIDER
   );
@@ -429,6 +476,8 @@ async function verifySource(externalTrackId, streamUri, options = {}) {
     {
       headers: { Authorization: `OAuth ${token}` },
       signal: options.signal,
+      timeoutMs: VERIFY_TIMEOUT_MS,
+      operation: 'soundcloud.track.get',
     },
     PROVIDER
   );
@@ -446,7 +495,11 @@ async function verifySource(externalTrackId, streamUri, options = {}) {
 async function listUserPlaylists(accessToken) {
   const data = await requestProviderJson(
     'https://api.soundcloud.com/me/playlists?limit=20',
-    { headers: { Authorization: `OAuth ${accessToken}` } },
+    {
+      headers: { Authorization: `OAuth ${accessToken}` },
+      timeoutMs: LIST_TIMEOUT_MS,
+      operation: 'soundcloud.playlists.list',
+    },
     PROVIDER
   );
   const items = Array.isArray(data) ? data : data.collection || [];
@@ -461,7 +514,11 @@ async function listUserPlaylists(accessToken) {
 async function fetchPlaylistTracksPage(accessToken, playlistId) {
   const data = await requestProviderJson(
     `https://api.soundcloud.com/playlists/${encodeURIComponent(playlistId)}`,
-    { headers: { Authorization: `OAuth ${accessToken}` } },
+    {
+      headers: { Authorization: `OAuth ${accessToken}` },
+      timeoutMs: LIST_TIMEOUT_MS,
+      operation: 'soundcloud.playlist.get',
+    },
     PROVIDER
   );
   const items = (data.tracks || []).map((t) => {
@@ -500,6 +557,9 @@ async function exportPlaylistTracks(accessToken, title, externalTrackIds) {
           tracks: externalTrackIds.map((id) => ({ id: Number(id) || id })),
         },
       }),
+      timeoutMs: WRITE_TIMEOUT_MS,
+      retry: false,
+      operation: 'soundcloud.playlists.create',
     },
     PROVIDER
   );

@@ -6,6 +6,12 @@ const {
 
 const PROVIDER = 'Spotify';
 const SCOPES = 'user-library-read playlist-read-private playlist-modify-private';
+const OAUTH_TIMEOUT_MS = 12_000;
+const PROFILE_TIMEOUT_MS = 8_000;
+const SEARCH_TIMEOUT_MS = 8_000;
+const LIST_TIMEOUT_MS = 12_000;
+const VERIFY_TIMEOUT_MS = 6_000;
+const WRITE_TIMEOUT_MS = 15_000;
 let appTokenCache = { token: null, expiresAt: 0 };
 
 function getConfig() {
@@ -32,7 +38,7 @@ function getAuthorizationUrl(state, options = {}) {
   const { clientId, redirectUri } = getConfig();
   const scope =
     options.action === 'export'
-      ? 'playlist-read-private playlist-modify-private playlist-modify-public'
+      ? 'playlist-modify-private playlist-modify-public'
       : 'user-library-read user-read-recently-played playlist-read-private';
   const params = new URLSearchParams({
     client_id: clientId,
@@ -70,12 +76,22 @@ async function exchangeCode(code, options = {}) {
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body: body.toString(),
+      timeoutMs: OAUTH_TIMEOUT_MS,
+      retry: false,
+      operation: 'spotify.oauth.token_exchange',
     },
     PROVIDER
   );
 
   if (!data.access_token) {
-    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'Spotify did not return an access_token');
+    throw new ProviderError(
+      502,
+      PROVIDER,
+      'INVALID_RESPONSE',
+      'Spotify did not return an access_token during oauth.token_exchange.',
+      null,
+      { recovery: 'Try connecting Spotify again.' }
+    );
   }
 
   return {
@@ -103,12 +119,22 @@ async function refreshAccessToken(refreshToken) {
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body: body.toString(),
+      timeoutMs: OAUTH_TIMEOUT_MS,
+      retry: false,
+      operation: 'spotify.oauth.token_refresh',
     },
     PROVIDER
   );
 
   if (!data.access_token) {
-    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'Spotify refresh did not return an access_token');
+    throw new ProviderError(
+      502,
+      PROVIDER,
+      'INVALID_RESPONSE',
+      'Spotify refresh did not return an access_token during oauth.token_refresh.',
+      null,
+      { recovery: 'Reconnect Spotify to refresh authorization.' }
+    );
   }
 
   return {
@@ -123,13 +149,23 @@ async function fetchUserProfile(accessToken) {
     'https://api.spotify.com/v1/me',
     {
       headers: { Authorization: `Bearer ${accessToken}` },
+      timeoutMs: PROFILE_TIMEOUT_MS,
+      operation: 'spotify.profile.get',
     },
     PROVIDER
   );
-  if (!data.id) {
-    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'Spotify profile missing id');
+  const stableId = data.account_id || data.id;
+  if (!stableId) {
+    throw new ProviderError(
+      502,
+      PROVIDER,
+      'INVALID_RESPONSE',
+      'Spotify profile response was missing an account identifier.',
+      null,
+      { recovery: 'Try connecting Spotify again.' }
+    );
   }
-  return { external_user_id: String(data.id) };
+  return { external_user_id: String(stableId) };
 }
 
 async function revokeToken() {
@@ -154,12 +190,22 @@ async function getAppAccessToken() {
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body: body.toString(),
+      timeoutMs: OAUTH_TIMEOUT_MS,
+      retry: false,
+      operation: 'spotify.oauth.client_credentials',
     },
     PROVIDER
   );
 
   if (!data.access_token) {
-    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'Spotify app token unavailable');
+    throw new ProviderError(
+      502,
+      PROVIDER,
+      'INVALID_RESPONSE',
+      'Spotify app token response was missing an access_token.',
+      null,
+      { recovery: 'Check the Spotify client credentials configuration.' }
+    );
   }
   const ttlMs = Math.max((Number(data.expires_in) || 3600) - 60, 60) * 1000;
   appTokenCache = { token: data.access_token, expiresAt: Date.now() + ttlMs };
@@ -181,6 +227,8 @@ async function searchTracks(query, limit = 5, options = {}) {
     {
       headers: { Authorization: `Bearer ${token}` },
       signal: options.signal,
+      timeoutMs: SEARCH_TIMEOUT_MS,
+      operation: 'spotify.search',
     },
     PROVIDER
   );
@@ -247,6 +295,8 @@ async function verifySource(externalTrackId, streamUri, options = {}) {
     {
       headers: { Authorization: `Bearer ${token}` },
       signal: options.signal,
+      timeoutMs: VERIFY_TIMEOUT_MS,
+      operation: 'spotify.track.get',
     },
     PROVIDER
   );
@@ -265,13 +315,17 @@ async function listUserPlaylists(accessToken, cursor = '0') {
   const offset = Math.max(Number(cursor) || 0, 0);
   const data = await requestProviderJson(
     `https://api.spotify.com/v1/me/playlists?limit=20&offset=${offset}`,
-    { headers: { Authorization: `Bearer ${accessToken}` } },
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      timeoutMs: LIST_TIMEOUT_MS,
+      operation: 'spotify.playlists.list',
+    },
     PROVIDER
   );
   const playlists = (data.items || []).map((p) => ({
     id: p.id,
     title: p.name,
-    track_count: p.tracks?.total ?? p.tracks?.items?.total ?? p.total_tracks ?? p.items?.total ?? 0,
+    track_count: p.items?.total ?? p.tracks?.items?.total ?? p.tracks?.total ?? p.total_tracks ?? 0,
   }));
   if (offset === 0) {
     playlists.unshift(
@@ -304,7 +358,11 @@ async function fetchSavedTracksPage(accessToken, cursor = '0', limit = 25) {
   const safeLimit = Math.min(Math.max(Number(limit) || 25, 1), 50);
   const data = await requestProviderJson(
     `https://api.spotify.com/v1/me/tracks?limit=${safeLimit}&offset=${offset}`,
-    { headers: { Authorization: `Bearer ${accessToken}` } },
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      timeoutMs: LIST_TIMEOUT_MS,
+      operation: 'spotify.saved_tracks.list',
+    },
     PROVIDER
   );
   const items = (data.items || []).map((entry) => entry.track).filter((track) => track?.id).map(normalizeSpotifyTrack);
@@ -317,7 +375,11 @@ async function fetchRecentlyPlayedPage(accessToken, cursor = '', limit = 25) {
   if (cursor) params.set('before', cursor);
   const data = await requestProviderJson(
     `https://api.spotify.com/v1/me/player/recently-played?${params.toString()}`,
-    { headers: { Authorization: `Bearer ${accessToken}` } },
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      timeoutMs: LIST_TIMEOUT_MS,
+      operation: 'spotify.recently_played.list',
+    },
     PROVIDER
   );
   const entries = data.items || [];
@@ -335,7 +397,11 @@ async function fetchPlaylistTracksPage(accessToken, playlistId, cursor = '0', li
   const safeLimit = Math.min(Math.max(Number(limit) || 25, 1), 50);
   const data = await requestProviderJson(
     `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/items?limit=${safeLimit}&offset=${offset}`,
-    { headers: { Authorization: `Bearer ${accessToken}` } },
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      timeoutMs: LIST_TIMEOUT_MS,
+      operation: 'spotify.playlist_items.list',
+    },
     PROVIDER
   );
   const items = (data.items || [])
@@ -360,9 +426,8 @@ async function fetchPlaylistTracksPage(accessToken, playlistId, cursor = '0', li
 }
 
 async function exportPlaylistTracks(accessToken, title, externalTrackIds) {
-  const profile = await fetchUserProfile(accessToken);
   const created = await requestProviderJson(
-    `https://api.spotify.com/v1/users/${encodeURIComponent(profile.external_user_id)}/playlists`,
+    'https://api.spotify.com/v1/me/playlists',
     {
       method: 'POST',
       headers: {
@@ -370,6 +435,9 @@ async function exportPlaylistTracks(accessToken, title, externalTrackIds) {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ name: title, public: false }),
+      timeoutMs: WRITE_TIMEOUT_MS,
+      retry: false,
+      operation: 'spotify.playlists.create',
     },
     PROVIDER
   );
@@ -385,6 +453,9 @@ async function exportPlaylistTracks(accessToken, title, externalTrackIds) {
         body: JSON.stringify({
           uris: externalTrackIds.map((id) => `spotify:track:${id}`),
         }),
+        timeoutMs: WRITE_TIMEOUT_MS,
+        retry: false,
+        operation: 'spotify.playlist_items.add',
       },
       PROVIDER
     );

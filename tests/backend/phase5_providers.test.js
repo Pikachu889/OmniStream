@@ -41,10 +41,52 @@ test('Phase 5: normalizeProviderTrack enforces common provider result shape', ()
 
 test('Phase 5: real OAuth callback, token encryption at rest, refresh, and disconnect', async () => {
   const savedConnections = new Map();
+  const pkceStates = new Map();
 
   db.setPool({
     execute: async (sql, params = []) => {
       const q = sql.replace(/\s+/g, ' ').trim();
+      if (q.startsWith('DELETE FROM OAuth_PKCE_States WHERE expires_at')) {
+        return [{ affectedRows: 0 }, []];
+      }
+      if (q.startsWith('INSERT INTO OAuth_PKCE_States')) {
+        const [nonce, userId, platform, action, encryptedVerifier, expiresAt] = params;
+        pkceStates.set(nonce, {
+          nonce,
+          userId,
+          platform,
+          action,
+          encryptedVerifier,
+          expiresAt,
+          consumed: false,
+        });
+        return [{ affectedRows: 1 }, []];
+      }
+      if (q.startsWith('UPDATE OAuth_PKCE_States')) {
+        const [nonce, userId, platform, action] = params;
+        const state = pkceStates.get(nonce);
+        const valid = state &&
+          state.userId === userId &&
+          state.platform === platform &&
+          state.action === action &&
+          !state.consumed &&
+          new Date(state.expiresAt).getTime() > Date.now();
+        if (!valid) return [{ affectedRows: 0 }, []];
+        state.consumed = true;
+        return [{ affectedRows: 1 }, []];
+      }
+      if (q.startsWith('SELECT code_verifier_encrypted FROM OAuth_PKCE_States')) {
+        const [nonce, userId, platform, action] = params;
+        const state = pkceStates.get(nonce);
+        if (!state || state.userId !== userId || state.platform !== platform || state.action !== action) {
+          return [[], []];
+        }
+        return [[{ code_verifier_encrypted: state.encryptedVerifier }], []];
+      }
+      if (q.startsWith('DELETE FROM OAuth_PKCE_States WHERE nonce = ?')) {
+        pkceStates.delete(params[0]);
+        return [{ affectedRows: 1 }, []];
+      }
       if (q.startsWith('INSERT INTO Connected_Accounts')) {
         const [userId, platform, extId, encAccess, encRefresh] = params;
         savedConnections.set(`${userId}:${platform}`, {

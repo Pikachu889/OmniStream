@@ -92,11 +92,27 @@ app.use((req, res) => {
 // Safe error handler without leaking internal stack traces
 app.use((err, req, res, _next) => {
   if (err.name === 'ProviderError') {
+    console.warn('[provider-error]', JSON.stringify({
+      provider: err.provider,
+      code: err.code,
+      operation: err.operation || null,
+      upstream_status: err.upstreamStatus ?? null,
+      request_id: err.requestId || null,
+      duration_ms: err.durationMs ?? null,
+      status: err.statusCode,
+      method: req.method,
+      path: req.path,
+    }));
     return res.status(err.statusCode).json({
       error: err.message,
       code: err.code,
       provider: err.provider,
-      ...(err.retryAfterSeconds ? { retry_after_seconds: err.retryAfterSeconds } : {}),
+      ...(err.retryAfterSeconds != null ? { retry_after_seconds: err.retryAfterSeconds } : {}),
+      ...(err.recovery ? { recovery: err.recovery } : {}),
+      ...(err.operation ? { operation: err.operation } : {}),
+      ...(err.upstreamStatus != null ? { upstream_status: err.upstreamStatus } : {}),
+      ...(err.requestId ? { request_id: err.requestId } : {}),
+      ...(err.durationMs != null ? { duration_ms: err.durationMs } : {}),
     });
   }
   const status = err.statusCode || 500;

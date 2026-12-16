@@ -1,11 +1,27 @@
+const crypto = require('crypto');
+
+const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_RETRY = {
+  maxRetries: 2,
+  baseDelayMs: 200,
+  jitterMs: 50,
+  maxRetryWaitMs: 2_000,
+};
+
 class ProviderError extends Error {
-  constructor(statusCode, provider, code, message, retryAfterSeconds = null) {
+  constructor(statusCode, provider, code, message, retryAfterSeconds = null, details = {}) {
     super(message);
     this.name = 'ProviderError';
     this.statusCode = statusCode;
     this.provider = provider;
     this.code = code;
     this.retryAfterSeconds = retryAfterSeconds;
+    if (details.operation) this.operation = details.operation;
+    if (details.upstreamStatus != null) this.upstreamStatus = details.upstreamStatus;
+    if (details.recovery) this.recovery = details.recovery;
+    if (details.requestId) this.requestId = details.requestId;
+    if (details.durationMs != null) this.durationMs = details.durationMs;
+    if (details.reason) this.reason = details.reason;
   }
 }
 
@@ -41,41 +57,467 @@ function normalizeArtworkUrl(value) {
   }
 }
 
-async function requestProviderJson(url, options = {}, provider = 'Provider') {
-  const signal = options.signal || AbortSignal.timeout(8000);
-  let res;
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function combineSignals(signalA, signalB) {
+  if (!signalA) return signalB;
+  if (!signalB) return signalA;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([signalA, signalB]);
+  }
+  const controller = new AbortController();
+  const forward = (source) => {
+    if (source.aborted) controller.abort(source.reason);
+    else source.addEventListener('abort', () => controller.abort(source.reason), { once: true });
+  };
+  forward(signalA);
+  forward(signalB);
+  return controller.signal;
+}
+
+function parseRetryAfter(headers) {
+  const raw = headers?.get?.('retry-after');
+  if (!raw) return null;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds);
+  const dateMs = Date.parse(raw);
+  if (!Number.isNaN(dateMs)) return Math.max(0, Math.ceil((dateMs - Date.now()) / 1000));
+  return null;
+}
+
+function deriveOperation(provider, url, method) {
+  const normalizedProvider = String(provider || 'provider').toLowerCase();
+  const upperMethod = method.toUpperCase();
+  let pathname = '';
   try {
-    res = await fetch(url, { ...options, signal });
-  } catch (err) {
-    if (err.name === 'TimeoutError' || err.name === 'AbortError') {
-      throw new ProviderError(504, provider, 'TIMEOUT', `${provider} request timed out`);
-    }
-    throw new ProviderError(502, provider, 'NETWORK_ERROR', `${provider} upstream unreachable`);
+    pathname = new URL(url).pathname;
+  } catch {
+    pathname = '';
   }
 
-  if (res.status === 429) {
-    const retryAfter = Number(res.headers.get('retry-after')) || 60;
-    throw new ProviderError(
+  if (normalizedProvider === 'spotify') {
+    if (/^\/api\/token$/.test(pathname)) return 'spotify.oauth.token';
+    if (pathname === '/v1/search') return 'spotify.search';
+    if (pathname === '/v1/me') return 'spotify.profile.get';
+    if (pathname === '/v1/me/playlists') {
+      return upperMethod === 'POST' ? 'spotify.playlists.create' : 'spotify.playlists.list';
+    }
+    if (pathname === '/v1/me/tracks') return 'spotify.saved_tracks.list';
+    if (pathname === '/v1/me/player/recently-played') return 'spotify.recently_played.list';
+    if (/^\/v1\/playlists\/[^/]+\/items$/.test(pathname)) {
+      return upperMethod === 'POST' ? 'spotify.playlist_items.add' : 'spotify.playlist_items.list';
+    }
+    if (/^\/v1\/tracks\/[^/]+$/.test(pathname)) return 'spotify.track.get';
+  }
+
+  if (normalizedProvider === 'youtube') {
+    if (pathname === '/token') return 'youtube.oauth.token';
+    if (pathname === '/youtube/v3/search') return 'youtube.search.list';
+    if (pathname === '/youtube/v3/videos') return 'youtube.videos.list';
+    if (pathname === '/youtube/v3/channels') return 'youtube.channels.list';
+    if (pathname === '/youtube/v3/playlists') {
+      return upperMethod === 'POST' ? 'youtube.playlists.create' : 'youtube.playlists.list';
+    }
+    if (pathname === '/youtube/v3/playlistItems') {
+      return upperMethod === 'POST' ? 'youtube.playlist_items.add' : 'youtube.playlist_items.list';
+    }
+  }
+
+  if (normalizedProvider === 'soundcloud') {
+    if (pathname === '/oauth/token') return 'soundcloud.oauth.token';
+    if (pathname === '/me') return 'soundcloud.profile.get';
+    if (pathname === '/tracks') return 'soundcloud.search';
+    if (pathname === '/me/playlists') return 'soundcloud.playlists.list';
+    if (/^\/playlists\/[^/]+$/.test(pathname)) return 'soundcloud.playlist.get';
+  }
+
+  return `${normalizedProvider}.${upperMethod.toLowerCase()}`;
+}
+
+function oauthErrorCode(data) {
+  if (typeof data?.error === 'string') return data.error;
+  if (typeof data?.error?.reason === 'string') return data.error.reason;
+  return null;
+}
+
+function isQuotaResponse(data, rawLower) {
+  if (String(data?.error?.reason || '') === 'QUOTA_EXCEEDED') return true;
+  const googleReason = String(data?.error?.errors?.[0]?.reason || '');
+  if (/^(quotaExceeded|dailyLimitExceeded|rateLimitExceeded)$/i.test(googleReason)) return true;
+  if (String(data?.error?.status || '') === 'RESOURCE_EXHAUSTED') return true;
+  return /quota exceeded|daily limit exceeded/.test(rawLower);
+}
+
+function classifyOAuthFailure(provider, status, data, stage, meta) {
+  const oauthCode = oauthErrorCode(data);
+  const safeCode = typeof oauthCode === 'string' ? oauthCode.slice(0, 60) : '';
+  if (safeCode === 'invalid_client') {
+    return new ProviderError(
+      502,
+      provider,
+      'OAUTH_ERROR',
+      `${provider} rejected the app credentials during ${stage}. Check the provider client ID and secret configured on the server.`,
+      null,
+      {
+        ...meta,
+        reason: 'invalid_client',
+        recovery: `Update ${provider} client credentials in the backend environment and reconnect.`,
+      }
+    );
+  }
+  if (safeCode === 'invalid_grant') {
+    return new ProviderError(
+      502,
+      provider,
+      'OAUTH_ERROR',
+      `${provider} authorization code or refresh token is invalid or expired. Reconnect the ${provider} account.`,
+      null,
+      {
+        ...meta,
+        reason: 'invalid_grant',
+        recovery: `Start the ${provider} connection again to get a fresh authorization code.`,
+      }
+    );
+  }
+  if (safeCode === 'redirect_uri_mismatch') {
+    return new ProviderError(
+      502,
+      provider,
+      'OAUTH_ERROR',
+      `${provider} redirect URI does not match the provider dashboard. Use the exact callback URL configured for ${provider}.`,
+      null,
+      {
+        ...meta,
+        reason: 'redirect_uri_mismatch',
+        recovery: `Register ${provider === 'Spotify' ? 'the HTTPS backend callback URL' : 'the exact backend callback URL'} in the provider console and retry.`,
+      }
+    );
+  }
+  return new ProviderError(
+    502,
+    provider,
+    'OAUTH_ERROR',
+    `${provider} rejected the OAuth request${safeCode ? ` (${safeCode})` : ''} during ${stage}.`,
+    null,
+    {
+      ...meta,
+      ...(safeCode ? { reason: safeCode } : {}),
+      recovery: `Verify the ${provider} callback URL, requested scopes, and client configuration, then reconnect.`,
+    }
+  );
+}
+
+function classifyHttpFailure(provider, res, data, rawText, stage, meta) {
+  const status = res.status;
+  const retryAfter = parseRetryAfter(res.headers);
+  const rawLower = String(rawText || '').slice(0, 4096).toLowerCase();
+  const errorMessage = typeof data?.error?.message === 'string' ? data.error.message : '';
+  const messageLower = errorMessage.toLowerCase();
+  const combinedLower = `${rawLower} ${messageLower}`;
+  const providerLower = String(provider || '').toLowerCase();
+  const oauthCode = oauthErrorCode(data);
+  const isOAuthStage = stage.includes('.oauth.');
+  const baseMeta = { ...meta, upstreamStatus: status };
+
+  if (status === 429) {
+    if (isQuotaResponse(data, rawLower)) {
+      return new ProviderError(
+        429,
+        provider,
+        'QUOTA_EXCEEDED',
+        `${provider} quota exceeded during ${stage}. This feature is temporarily unavailable until the provider quota resets.`,
+        retryAfter,
+        {
+          ...baseMeta,
+          recovery: retryAfter != null
+            ? `Wait for the quota window to reset (provider suggested about ${retryAfter}s), then try again.`
+            : 'Wait for the provider quota window to reset before trying again.',
+        }
+      );
+    }
+    return new ProviderError(
       429,
       provider,
       'RATE_LIMITED',
-      `${provider} rate limit exceeded; retry after ${retryAfter}s`,
-      retryAfter
+      `${provider} rate limit exceeded during ${stage}${retryAfter != null ? `; retry after ${retryAfter}s` : ''}.`,
+      retryAfter == null ? 60 : retryAfter,
+      {
+        ...baseMeta,
+        recovery: retryAfter != null
+          ? `Wait ${retryAfter}s before trying again.`
+          : 'Wait for the provider rate-limit window to reset before trying again.',
+      }
     );
   }
 
-  const data = await res.json().catch(() => ({}));
-
-  if (res.status === 401) {
-    throw new ProviderError(401, provider, 'TOKEN_EXPIRED', `${provider} access token expired or invalid`);
+  if (status === 403) {
+    if (providerLower === 'spotify' && /check settings on https:\/\/developer\.spotify\.com\/dashboard|may not be registered|not on the allowlist/.test(combinedLower)) {
+      return new ProviderError(
+        502,
+        provider,
+        'ACCOUNT_NOT_ALLOWED',
+        `Spotify account is not allowed to use this app. Add the user in the Spotify Developer Dashboard under User Management (Personal tier allows the owner plus up to five users) and ensure the app owner has Spotify Premium, then reconnect.`,
+        null,
+        {
+          ...baseMeta,
+          reason: 'allowlist_or_premium',
+          recovery: 'Add this Spotify account in Developer Dashboard → User Management (up to 5 users) and confirm the app owner has Spotify Premium, then reconnect Spotify.',
+        }
+      );
+    }
+    if (providerLower === 'spotify' && /insufficient.*scope|scope.*required|missing.*scope/.test(combinedLower)) {
+      return new ProviderError(
+        502,
+        provider,
+        'MISSING_SCOPE',
+        `Spotify denied ${stage} because a required permission was not granted. Reconnect Spotify and approve all requested scopes.`,
+        null,
+        {
+          ...baseMeta,
+          reason: 'missing_scope',
+          recovery: 'Reconnect Spotify and approve the requested permissions before retrying.',
+        }
+      );
+    }
+    if (isQuotaResponse(data, rawLower)) {
+      return new ProviderError(
+        429,
+        provider,
+        'QUOTA_EXCEEDED',
+        `${provider} quota exceeded during ${stage}. This feature is temporarily unavailable until the provider quota resets.`,
+        retryAfter,
+        {
+          ...baseMeta,
+          recovery: retryAfter != null
+            ? `Wait for the quota window to reset (provider suggested about ${retryAfter}s), then try again.`
+            : 'Wait for the provider quota window to reset before trying again.',
+        }
+      );
+    }
+    if (/accessnotconfigured|has not been used in project|api.*not enabled/.test(combinedLower)) {
+      return new ProviderError(
+        502,
+        provider,
+        'PROVIDER_NOT_ENABLED',
+        `${provider} API is not enabled for the configured Google Cloud project. Enable YouTube Data API v3 in Google Cloud Console and retry.`,
+        null,
+        {
+          ...baseMeta,
+          reason: 'api_not_enabled',
+          recovery: 'Enable YouTube Data API v3 for the Google Cloud project used by these credentials, then try again.',
+        }
+      );
+    }
+    return new ProviderError(
+      502,
+      provider,
+      'ACCESS_DENIED',
+      `${provider} denied the request during ${stage} (HTTP 403). Check the connected account permissions and provider app configuration.`,
+      null,
+      {
+        ...baseMeta,
+        recovery: `Verify the ${provider} account, app tier/allowlist, requested scopes, and API enablement; reconnect if permissions changed.`,
+      }
+    );
   }
 
-  if (!res.ok) {
-    const detail = data.error_description || data.error?.message || data.error || `HTTP ${res.status}`;
-    throw new ProviderError(502, provider, 'UPSTREAM_ERROR', `${provider} error: ${detail}`);
+  if (isOAuthStage && status < 500) {
+    return classifyOAuthFailure(provider, status, data, stage, baseMeta);
   }
 
-  return data;
+  if (status === 400 && oauthCode) {
+    return classifyOAuthFailure(provider, status, data, stage, baseMeta);
+  }
+
+  if (status === 401) {
+    return new ProviderError(
+      502,
+      provider,
+      'TOKEN_EXPIRED',
+      `${provider} authorization is missing or expired during ${stage}. Reconnect the ${provider} account.`,
+      null,
+      {
+        ...baseMeta,
+        recovery: `Reconnect the ${provider} account to refresh the access token.`,
+      }
+    );
+  }
+
+  if (status === 404) {
+    return new ProviderError(
+      502,
+      provider,
+      'NOT_FOUND',
+      `${provider} could not find the requested resource during ${stage}.`,
+      null,
+      {
+        ...baseMeta,
+        recovery: 'Check that the selected playlist or track still exists and is accessible, then try again.',
+      }
+    );
+  }
+
+  if (status >= 500) {
+    return new ProviderError(
+      502,
+      provider,
+      'UPSTREAM_ERROR',
+      `${provider} returned an upstream error (HTTP ${status}) during ${stage}. Try again shortly.`,
+      null,
+      {
+        ...baseMeta,
+        recovery: 'This is usually temporary. Wait a moment and retry.',
+      }
+    );
+  }
+
+  return new ProviderError(
+    502,
+    provider,
+    'UPSTREAM_ERROR',
+    `${provider} returned HTTP ${status} during ${stage}.`,
+    null,
+    {
+      ...baseMeta,
+      recovery: `Check the ${provider} request configuration and account permissions, then try again.`,
+    }
+  );
+}
+
+function shouldRetryError(err, settings, attempt) {
+  if (attempt >= settings.maxRetries) return false;
+  if (err.code === 'TIMEOUT' || err.code === 'NETWORK_ERROR') return true;
+  if (err.code === 'RATE_LIMITED') {
+    if (err.retryAfterSeconds == null) return true;
+    return err.retryAfterSeconds * 1000 <= settings.maxRetryWaitMs;
+  }
+  if (err.code === 'UPSTREAM_ERROR') {
+    return err.upstreamStatus == null || err.upstreamStatus >= 500;
+  }
+  return false;
+}
+
+function retryDelayMs(err, attempt, settings) {
+  if (err.code === 'RATE_LIMITED' && err.retryAfterSeconds != null) {
+    return err.retryAfterSeconds * 1000;
+  }
+  return settings.baseDelayMs * (2 ** attempt) + Math.floor(Math.random() * (settings.jitterMs || 0));
+}
+
+async function requestProviderJson(url, options = {}, provider = 'Provider') {
+  const {
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    operation,
+    retry,
+    signal: callerSignal,
+    ...fetchOptions
+  } = options;
+  const method = String(fetchOptions.method || 'GET').toUpperCase();
+  const stage = operation || deriveOperation(provider, url, method);
+  const retrySettings = {
+    ...DEFAULT_RETRY,
+    ...(typeof retry === 'object' && retry ? retry : {}),
+  };
+  const retryEnabled = retry === false
+    ? false
+    : typeof retry === 'object' && retry !== null
+      ? true
+      : retry === true || method === 'GET';
+
+  for (let attempt = 0; ; attempt += 1) {
+    const requestId = crypto.randomBytes(6).toString('hex');
+    const startedAt = Date.now();
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = callerSignal ? combineSignals(callerSignal, timeoutSignal) : timeoutSignal;
+    let res;
+    try {
+      res = await fetch(url, { ...fetchOptions, signal });
+    } catch (err) {
+      const durationMs = Date.now() - startedAt;
+      const timedOut =
+        err?.name === 'TimeoutError' ||
+        err?.name === 'AbortError' ||
+        timeoutSignal.aborted;
+      const providerErr = timedOut
+        ? new ProviderError(
+          504,
+          provider,
+          'TIMEOUT',
+          `${provider} request timed out during ${stage}.`,
+          null,
+          {
+            operation: stage,
+            requestId,
+            durationMs,
+            recovery: `The provider did not respond in time during ${stage}. Try again; if it persists, check provider status, quota, and server outbound latency.`,
+          }
+        )
+        : new ProviderError(
+          502,
+          provider,
+          'NETWORK_ERROR',
+          `${provider} could not be reached during ${stage}.`,
+          null,
+          {
+            operation: stage,
+            requestId,
+            durationMs,
+            recovery: `Check server connectivity to ${provider} and try again.`,
+          }
+        );
+
+      if (retryEnabled && !callerSignal?.aborted && shouldRetryError(providerErr, retrySettings, attempt)) {
+        await sleep(retryDelayMs(providerErr, attempt, retrySettings));
+        continue;
+      }
+      throw providerErr;
+    }
+
+    const durationMs = Date.now() - startedAt;
+    const rawText = await res.text().catch(() => '');
+    let data = null;
+    if (rawText.trim()) {
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        data = null;
+      }
+    }
+
+    if (!res.ok) {
+      const providerErr = classifyHttpFailure(provider, res, data, rawText, stage, {
+        operation: stage,
+        requestId,
+        durationMs,
+      });
+      if (retryEnabled && !callerSignal?.aborted && shouldRetryError(providerErr, retrySettings, attempt)) {
+        await sleep(retryDelayMs(providerErr, attempt, retrySettings));
+        continue;
+      }
+      throw providerErr;
+    }
+
+    if (rawText.trim() && data === null) {
+      throw new ProviderError(
+        502,
+        provider,
+        'INVALID_RESPONSE',
+        `${provider} returned an unreadable response during ${stage}. Try again later.`,
+        null,
+        {
+          operation: stage,
+          requestId,
+          durationMs,
+          upstreamStatus: res.status,
+          recovery: 'The provider returned an unexpected response. Try again later.',
+        }
+      );
+    }
+
+    return data ?? {};
+  }
 }
 
 module.exports = {

@@ -11,27 +11,15 @@ const {
 const { encryptToken, decryptToken } = require('../services/tokenCrypto');
 const { deleteMediaFile } = require('../services/mediaStorage');
 const {
+  storePkceVerifier,
+  consumePkceVerifier,
+} = require('../services/oauthStateStore');
+const {
   getProviderAdapter,
   getProviderStatusSummary,
 } = require('../providers');
 
 const router = express.Router();
-const pkceStore = new Map(); // nonce -> { codeVerifier, expiresAt }
-
-function storePkceVerifier(nonce, codeVerifier, ttlMs = 600_000) {
-  const now = Date.now();
-  for (const [k, v] of pkceStore.entries()) {
-    if (now >= v.expiresAt) pkceStore.delete(k);
-  }
-  pkceStore.set(nonce, { codeVerifier, expiresAt: now + ttlMs });
-}
-
-function consumePkceVerifier(nonce) {
-  const entry = pkceStore.get(nonce);
-  pkceStore.delete(nonce);
-  if (!entry || Date.now() >= entry.expiresAt) return null;
-  return entry.codeVerifier;
-}
 
 router.post('/register', async (req, res, next) => {
   try {
@@ -131,7 +119,7 @@ router.get('/connections/me', requireAuth, async (req, res, next) => {
   }
 });
 
-router.get('/:platform', requireAuth, (req, res, next) => {
+router.get('/:platform', requireAuth, async (req, res, next) => {
   try {
     const { platform } = req.params;
     const action = req.query.action === 'export' ? 'export' : 'import';
@@ -141,6 +129,12 @@ router.get('/:platform', requireAuth, (req, res, next) => {
     }
     adapter.assertConfigured();
 
+    const rawFrontendOrigin = req.query.frontend_origin;
+    const frontendOrigin = getAllowedFrontendOrigin(rawFrontendOrigin);
+    if (rawFrontendOrigin && !frontendOrigin) {
+      return res.status(400).json({ error: 'frontend_origin is not allowed by ALLOWED_ORIGINS' });
+    }
+
     const nonce = crypto.randomBytes(16).toString('hex');
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
     const codeChallenge = crypto
@@ -148,8 +142,15 @@ router.get('/:platform', requireAuth, (req, res, next) => {
       .update(codeVerifier)
       .digest('base64url');
 
-    // Keep code_verifier server-side only; state carries only the opaque nonce
-    storePkceVerifier(nonce, codeVerifier, 600_000);
+    // Keep code_verifier server-side only; persist encrypted so it survives restarts/multi-instance.
+    await storePkceVerifier({
+      nonce,
+      userId: req.user.user_id,
+      platform,
+      action,
+      codeVerifier,
+      ttlMs: 600_000,
+    });
 
     const state = signToken(
       {
@@ -158,7 +159,7 @@ router.get('/:platform', requireAuth, (req, res, next) => {
         platform,
         action,
         nonce,
-        frontend_origin: getAllowedFrontendOrigin(req.query.frontend_origin),
+        frontend_origin: frontendOrigin,
       },
       600
     );
@@ -178,33 +179,192 @@ router.get('/:platform', requireAuth, (req, res, next) => {
   }
 });
 
-router.get('/:platform/callback', async (req, res, next) => {
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function publicOAuthError(err, platform) {
+  if (err?.name === 'ProviderError') {
+    return {
+      statusCode: err.statusCode || 502,
+      code: err.code || 'OAUTH_ERROR',
+      message: err.message,
+      recovery: err.recovery || `Return to OmniStream and try connecting ${platform} again.`,
+      operation: err.operation || null,
+      upstreamStatus: err.upstreamStatus || null,
+      requestId: err.requestId || null,
+      durationMs: err.durationMs ?? null,
+    };
+  }
+  return {
+    statusCode: 502,
+    code: 'OAUTH_ERROR',
+    message: `${platform} connection could not be completed.`,
+    recovery: `Return to OmniStream and try connecting ${platform} again. If it persists, check the provider configuration.`,
+    operation: null,
+    upstreamStatus: null,
+    requestId: null,
+    durationMs: null,
+  };
+}
+
+function sendOAuthCallbackResult(res, {
+  success,
+  platform,
+  frontendOrigin,
+  externalUserId = null,
+  userId = null,
+  error = null,
+}) {
+  if (success && !frontendOrigin) {
+    return res.json({
+      connected: true,
+      platform,
+      user_id: userId,
+      external_user_id: externalUserId,
+    });
+  }
+
+  const safePlatform = escapeHtml(platform);
+  const statusCode = success ? 200 : (error?.statusCode || 400);
+  if (!frontendOrigin) {
+    const heading = success ? `${safePlatform} connected` : `${safePlatform} connection failed`;
+    const message = success
+      ? 'Your account is connected. You can close this window.'
+      : escapeHtml(error?.message || `${platform} connection failed.`);
+    const recovery = !success && error?.recovery
+      ? `<p>${escapeHtml(error.recovery)}</p>`
+      : '';
+    res.status(statusCode);
+    res.set('Content-Type', 'text/html; charset=utf-8');
+    res.set('Cache-Control', 'no-store');
+    return res.send(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(heading)}</title></head><body><h1>${escapeHtml(heading)}</h1><p>${message}</p>${recovery}</body></html>`);
+  }
+
+  const payload = success
+    ? { type: 'omnistream:provider-connected', platform }
+    : {
+      type: 'omnistream:provider-error',
+      platform,
+      code: error?.code || 'OAUTH_ERROR',
+      message: error?.message || `${platform} connection failed.`,
+      recovery: error?.recovery || 'Return to OmniStream and try again.',
+      ...(error?.operation ? { operation: error.operation } : {}),
+      ...(error?.requestId ? { request_id: error.requestId } : {}),
+    };
+  const safePayload = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const safeOrigin = JSON.stringify(frontendOrigin).replace(/</g, '\\u003c');
+  const heading = success ? `${safePlatform} connected` : `${safePlatform} connection failed`;
+  const message = success
+    ? `Your ${safePlatform} account is connected. You can close this window.`
+    : escapeHtml(payload.message);
+  const recovery = !success && payload.recovery
+    ? `<p>${escapeHtml(payload.recovery)}</p>`
+    : '';
+  const script = `<script>(function(){var message=${safePayload};if(window.opener){window.opener.postMessage(message,${safeOrigin});setTimeout(function(){window.close();},250);}})();</script>`;
+  res.status(statusCode);
+  res.set('Content-Type', 'text/html; charset=utf-8');
+  res.set('Cache-Control', 'no-store');
+  return res.send(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(heading)}</title></head><body><h1>${escapeHtml(heading)}</h1><p>${message}</p>${recovery}<p><a href="${escapeHtml(frontendOrigin)}">Return to OmniStream</a></p>${script}</body></html>`);
+}
+
+router.get('/:platform/callback', async (req, res) => {
+  const { platform } = req.params;
+  const { code, state, error: providerError } = req.query;
+  const adapter = getProviderAdapter(platform);
+  if (!adapter) {
+    return sendOAuthCallbackResult(res, {
+      success: false,
+      platform: String(platform || 'Provider'),
+      frontendOrigin: null,
+      error: {
+        statusCode: 400,
+        code: 'UNSUPPORTED_PLATFORM',
+        message: 'Unsupported OAuth platform.',
+        recovery: 'Return to OmniStream and choose a supported provider.',
+      },
+    });
+  }
+
+  const decodedState = typeof state === 'string' && state ? verifyToken(state) : null;
+  const isValidState = Boolean(
+    decodedState &&
+    decodedState.purpose === 'oauth_state' &&
+    decodedState.platform === platform
+  );
+  const verifiedState = isValidState ? decodedState : null;
+  const frontendOrigin = verifiedState
+    ? getAllowedFrontendOrigin(verifiedState.frontend_origin)
+    : null;
+
+  if (providerError) {
+    const safeProviderError = String(providerError).replace(/[^a-z0-9_]/gi, '').slice(0, 60) || 'access_denied';
+    return sendOAuthCallbackResult(res, {
+      success: false,
+      platform,
+      frontendOrigin,
+      error: {
+        statusCode: 400,
+        code: 'OAUTH_DENIED',
+        message: `${platform} sign-in was cancelled or denied (${safeProviderError}).`,
+        recovery: `Start the ${platform} connection again from OmniStream and approve the requested permissions.`,
+      },
+    });
+  }
+
+  if (!code || !state) {
+    return sendOAuthCallbackResult(res, {
+      success: false,
+      platform,
+      frontendOrigin,
+      error: {
+        statusCode: 400,
+        code: 'INVALID_CALLBACK',
+        message: 'Missing OAuth code or state.',
+        recovery: `Start the ${platform} connection again from OmniStream.`,
+      },
+    });
+  }
+
+  if (!verifiedState) {
+    return sendOAuthCallbackResult(res, {
+      success: false,
+      platform,
+      frontendOrigin: null,
+      error: {
+        statusCode: 401,
+        code: 'INVALID_STATE',
+        message: 'Invalid or expired OAuth state.',
+        recovery: `Start the ${platform} connection again from OmniStream.`,
+      },
+    });
+  }
+
   try {
-    const { platform } = req.params;
-    const { code, state } = req.query;
-
-    const adapter = getProviderAdapter(platform);
-    if (!adapter) {
-      return res.status(400).json({ error: 'Unsupported OAuth platform' });
-    }
     adapter.assertConfigured();
-
-    if (!code || !state) {
-      return res.status(400).json({ error: 'Missing OAuth code or state' });
-    }
-
-    const decodedState = verifyToken(String(state));
-    if (
-      !decodedState ||
-      decodedState.purpose !== 'oauth_state' ||
-      decodedState.platform !== platform
-    ) {
-      return res.status(401).json({ error: 'Invalid or expired OAuth state' });
-    }
-
-    const codeVerifier = consumePkceVerifier(decodedState.nonce);
+    const codeVerifier = await consumePkceVerifier({
+      nonce: verifiedState.nonce,
+      userId: verifiedState.user_id,
+      platform,
+      action: verifiedState.action,
+    });
     if (!codeVerifier) {
-      return res.status(401).json({ error: 'PKCE verifier expired or already consumed' });
+      return sendOAuthCallbackResult(res, {
+        success: false,
+        platform,
+        frontendOrigin,
+        error: {
+          statusCode: 401,
+          code: 'PKCE_EXPIRED',
+          message: 'PKCE verifier expired or was already consumed.',
+          recovery: `Start the ${platform} connection again from OmniStream.`,
+        },
+      });
     }
 
     const tokenData = await adapter.exchangeCode(String(code), {
@@ -225,23 +385,35 @@ router.get('/:platform/callback', async (req, res, next) => {
          access_token = VALUES(access_token),
          refresh_token = COALESCE(VALUES(refresh_token), refresh_token),
          token_expires_at = VALUES(token_expires_at)`,
-      [decodedState.user_id, platform, profile.external_user_id, encAccess, encRefresh, expiresIn]
+      [verifiedState.user_id, platform, profile.external_user_id, encAccess, encRefresh, expiresIn]
     );
 
-    const frontendOrigin = decodedState.frontend_origin;
-    if (frontendOrigin) {
-      res.set('Content-Type', 'text/html; charset=utf-8');
-      res.set('Cache-Control', 'no-store');
-      return res.send(`<!doctype html><html><head><meta charset="utf-8"><title>Connected</title></head><body><p>${platform} connected. You can close this window.</p><script>if(window.opener){window.opener.postMessage({type:'omnistream:provider-connected',platform:${JSON.stringify(platform)}},${JSON.stringify(frontendOrigin)});}window.close();</script></body></html>`);
-    }
-    return res.json({
-      connected: true,
+    return sendOAuthCallbackResult(res, {
+      success: true,
       platform,
-      user_id: decodedState.user_id,
-      external_user_id: profile.external_user_id,
+      frontendOrigin,
+      userId: verifiedState.user_id,
+      externalUserId: profile.external_user_id,
     });
   } catch (err) {
-    next(err);
+    const publicError = publicOAuthError(err, platform);
+    if (err?.name === 'ProviderError') {
+      console.warn('[oauth-callback-error]', JSON.stringify({
+        provider: platform,
+        code: publicError.code,
+        operation: publicError.operation,
+        upstream_status: publicError.upstreamStatus,
+        request_id: publicError.requestId,
+        duration_ms: publicError.durationMs,
+        status: publicError.statusCode,
+      }));
+    }
+    return sendOAuthCallbackResult(res, {
+      success: false,
+      platform,
+      frontendOrigin,
+      error: publicError,
+    });
   }
 });
 

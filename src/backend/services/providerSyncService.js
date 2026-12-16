@@ -6,7 +6,6 @@ const { findBestCandidateMatch } = require('./trackMatcher');
 const { verifyPlatformSourceRow } = require('./playbackResolver');
 const {
   withTokenRefreshLock,
-  withRetryBackoff,
   recordAuditLog,
 } = require('./operationalSafety');
 
@@ -36,7 +35,7 @@ async function getValidAccessToken(userId, platform) {
   if (isExpiringSoon && conn.refresh_token) {
     return withTokenRefreshLock(`${userId}:${platform}`, async () => {
       const plainRefresh = decryptToken(conn.refresh_token);
-      const refreshed = await withRetryBackoff(() => adapter.refreshAccessToken(plainRefresh));
+      const refreshed = await adapter.refreshAccessToken(plainRefresh);
       const encAccess = encryptToken(refreshed.access_token);
       const encRefresh = refreshed.refresh_token
         ? encryptToken(refreshed.refresh_token)
@@ -213,8 +212,11 @@ async function importProviderPlaylistPage(
 
   let page;
   try {
-    page = await withRetryBackoff(() =>
-      adapter.fetchPlaylistTracksPage(accessToken, playlistId, cursor, Math.min(Math.max(Number(maxItems) || 25, 1), 50))
+    page = await adapter.fetchPlaylistTracksPage(
+      accessToken,
+      playlistId,
+      cursor,
+      Math.min(Math.max(Number(maxItems) || 25, 1), 50)
     );
   } catch (err) {
     if (err.code === 'RATE_LIMITED') {

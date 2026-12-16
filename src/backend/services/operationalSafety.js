@@ -19,7 +19,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function withRetryBackoff(fn, { maxRetries = 2, baseDelayMs = 100 } = {}) {
+async function withRetryBackoff(fn, { maxRetries = 2, baseDelayMs = 100, jitterMs = 50, maxWaitMs = 2000 } = {}) {
   let attempt = 0;
   while (true) {
     try {
@@ -29,14 +29,22 @@ async function withRetryBackoff(fn, { maxRetries = 2, baseDelayMs = 100 } = {}) 
         err.code === 'NETWORK_ERROR' ||
         err.code === 'TIMEOUT' ||
         (err.code === 'UPSTREAM_ERROR' && err.statusCode >= 500) ||
-        (err.code === 'RATE_LIMITED' && err.retryAfterSeconds != null && err.retryAfterSeconds <= 1);
+        err.code === 'RATE_LIMITED';
 
-      if (!isTransient || attempt >= maxRetries) {
+      if (!isTransient || err.code === 'QUOTA_EXCEEDED' || attempt >= maxRetries) {
         throw err;
       }
 
-      const jitter = Math.floor(Math.random() * 50);
-      const delay = baseDelayMs * Math.pow(2, attempt) + jitter;
+      let delay;
+      if (err.code === 'RATE_LIMITED' && err.retryAfterSeconds != null) {
+        if (err.retryAfterSeconds * 1000 > maxWaitMs) {
+          throw err;
+        }
+        delay = err.retryAfterSeconds * 1000;
+      } else {
+        const jitter = Math.floor(Math.random() * jitterMs);
+        delay = baseDelayMs * Math.pow(2, attempt) + jitter;
+      }
       attempt += 1;
       await sleep(delay);
     }

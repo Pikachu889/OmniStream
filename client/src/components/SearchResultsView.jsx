@@ -93,13 +93,29 @@ export default function SearchResultsView({
 
           {statusEntries.length > 0 && !loading && (
             <div className="alert alert-info mt-4" role="status">
-              {statusEntries
-                .map(([name, info]) => {
-                  if (info.status === 'disabled') return `${name}: not configured`;
-                  if (info.status === 'rate_limited') return `${name}: rate limited`;
-                  return `${name}: unavailable`;
-                })
-                .join(' · ')}
+              {statusEntries.map(([name, info]) => {
+                let label = 'unavailable';
+                if (info.status === 'disabled') label = 'not configured';
+                else if (info.status === 'rate_limited') {
+                  label = info.retry_after_seconds
+                    ? `rate limited (retry after ${info.retry_after_seconds}s)`
+                    : 'rate limited';
+                } else if (info.status === 'quota_exceeded') label = 'quota exceeded';
+                else if (info.status === 'timeout') label = 'timed out';
+                else if (info.status === 'forbidden') {
+                  if (info.code === 'ACCOUNT_NOT_ALLOWED') label = 'account not allowed';
+                  else if (info.code === 'MISSING_SCOPE') label = 'permission not granted';
+                  else if (info.code === 'PROVIDER_NOT_ENABLED') label = 'API not enabled';
+                  else label = 'access denied';
+                }
+                const detail = info.recovery || info.error || '';
+                return (
+                  <p key={name}>
+                    <strong>{name}:</strong> {label}
+                    {detail ? ` — ${detail}` : ''}
+                  </p>
+                );
+              })}
             </div>
           )}
 

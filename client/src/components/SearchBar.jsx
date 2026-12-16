@@ -10,6 +10,7 @@ import {
 } from './ui/Icons';
 import ProviderMark from './ui/ProviderMark';
 import { formatDuration, formatMilliseconds } from '../lib/format';
+import { apiErrorText } from '../lib/providerMessages';
 
 function LocalMark() {
   return (
@@ -106,7 +107,7 @@ export default function SearchBar({
         });
       } catch (err) {
         if (err.name !== 'AbortError') {
-          const message = err.message || 'Search is unavailable right now.';
+          const message = apiErrorText(err, 'Search is unavailable right now.');
           setError(message);
           setSuggestions([]);
           setProviderStatus({});

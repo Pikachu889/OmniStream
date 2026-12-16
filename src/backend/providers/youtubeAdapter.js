@@ -6,6 +6,13 @@ const {
 
 const PROVIDER = 'YouTube';
 const SCOPES = 'https://www.googleapis.com/auth/youtube.readonly';
+const OAUTH_TIMEOUT_MS = 12_000;
+const PROFILE_TIMEOUT_MS = 8_000;
+const SEARCH_LIST_TIMEOUT_MS = 9_000;
+const VIDEO_DETAILS_TIMEOUT_MS = 6_000;
+const LIST_TIMEOUT_MS = 12_000;
+const VERIFY_TIMEOUT_MS = 6_000;
+const WRITE_TIMEOUT_MS = 15_000;
 
 function getConfig() {
   return {
@@ -69,12 +76,22 @@ async function exchangeCode(code, options = {}) {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
+      timeoutMs: OAUTH_TIMEOUT_MS,
+      retry: false,
+      operation: 'youtube.oauth.token_exchange',
     },
     PROVIDER
   );
 
   if (!data.access_token) {
-    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'YouTube did not return an access_token');
+    throw new ProviderError(
+      502,
+      PROVIDER,
+      'INVALID_RESPONSE',
+      'YouTube did not return an access_token during oauth.token_exchange.',
+      null,
+      { recovery: 'Try connecting YouTube again.' }
+    );
   }
 
   return {
@@ -100,12 +117,22 @@ async function refreshAccessToken(refreshToken) {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
+      timeoutMs: OAUTH_TIMEOUT_MS,
+      retry: false,
+      operation: 'youtube.oauth.token_refresh',
     },
     PROVIDER
   );
 
   if (!data.access_token) {
-    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'YouTube refresh did not return an access_token');
+    throw new ProviderError(
+      502,
+      PROVIDER,
+      'INVALID_RESPONSE',
+      'YouTube refresh did not return an access_token during oauth.token_refresh.',
+      null,
+      { recovery: 'Reconnect YouTube to refresh authorization.' }
+    );
   }
 
   return {
@@ -120,12 +147,21 @@ async function fetchUserProfile(accessToken) {
     'https://www.googleapis.com/youtube/v3/channels?part=id&mine=true',
     {
       headers: { Authorization: `Bearer ${accessToken}` },
+      timeoutMs: PROFILE_TIMEOUT_MS,
+      operation: 'youtube.channels.list',
     },
     PROVIDER
   );
   const channelId = data.items?.[0]?.id;
   if (!channelId) {
-    throw new ProviderError(502, PROVIDER, 'UPSTREAM_ERROR', 'YouTube channel id not found');
+    throw new ProviderError(
+      502,
+      PROVIDER,
+      'INVALID_RESPONSE',
+      'YouTube channel lookup returned no channel for the connected account.',
+      null,
+      { recovery: 'Confirm the Google account has a YouTube channel, then reconnect YouTube.' }
+    );
   }
   return { external_user_id: String(channelId) };
 }
@@ -176,7 +212,12 @@ async function searchTracks(query, limit = 5, options = {}) {
   const headers = options.accessToken ? { Authorization: `Bearer ${options.accessToken}` } : {};
   const searchData = await requestProviderJson(
     `https://www.googleapis.com/youtube/v3/search?${searchParams.toString()}`,
-    { headers, signal: options.signal },
+    {
+      headers,
+      signal: options.signal,
+      timeoutMs: SEARCH_LIST_TIMEOUT_MS,
+      operation: 'youtube.search.list',
+    },
     PROVIDER
   );
 
@@ -196,7 +237,12 @@ async function searchTracks(query, limit = 5, options = {}) {
 
   const videosData = await requestProviderJson(
     `https://www.googleapis.com/youtube/v3/videos?${videoParams.toString()}`,
-    { headers, signal: options.signal },
+    {
+      headers,
+      signal: options.signal,
+      timeoutMs: VIDEO_DETAILS_TIMEOUT_MS,
+      operation: 'youtube.videos.list',
+    },
     PROVIDER
   );
 
@@ -266,7 +312,12 @@ async function verifySource(externalTrackId, streamUri, options = {}) {
 
   const data = await requestProviderJson(
     `https://www.googleapis.com/youtube/v3/videos?${params.toString()}`,
-    { headers, signal: options.signal },
+    {
+      headers,
+      signal: options.signal,
+      timeoutMs: VERIFY_TIMEOUT_MS,
+      operation: 'youtube.videos.list',
+    },
     PROVIDER
   );
 
@@ -320,7 +371,11 @@ async function listUserPlaylists(accessToken, cursor = '') {
 
   const data = await requestProviderJson(
     `https://www.googleapis.com/youtube/v3/playlists?${params.toString()}`,
-    { headers: { Authorization: `Bearer ${accessToken}` } },
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      timeoutMs: LIST_TIMEOUT_MS,
+      operation: 'youtube.playlists.list',
+    },
     PROVIDER
   );
 
@@ -343,7 +398,11 @@ async function fetchPlaylistTracksPage(accessToken, playlistId, cursor = '', lim
 
   const data = await requestProviderJson(
     `https://www.googleapis.com/youtube/v3/playlistItems?${params.toString()}`,
-    { headers: { Authorization: `Bearer ${accessToken}` } },
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      timeoutMs: LIST_TIMEOUT_MS,
+      operation: 'youtube.playlist_items.list',
+    },
     PROVIDER
   );
 
@@ -366,7 +425,11 @@ async function fetchPlaylistTracksPage(accessToken, playlistId, cursor = '', lim
     try {
       const detailData = await requestProviderJson(
         `https://www.googleapis.com/youtube/v3/videos?${detailParams.toString()}`,
-        { headers: { Authorization: `Bearer ${accessToken}` } },
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          timeoutMs: VIDEO_DETAILS_TIMEOUT_MS,
+          operation: 'youtube.videos.list',
+        },
         PROVIDER
       );
       videoDetails = new Map((detailData.items || []).map((video) => [video.id, video]));
@@ -419,6 +482,9 @@ async function exportPlaylistTracks(accessToken, title, externalVideoIds) {
         snippet: { title },
         status: { privacyStatus: 'private' },
       }),
+      timeoutMs: WRITE_TIMEOUT_MS,
+      retry: false,
+      operation: 'youtube.playlists.create',
     },
     PROVIDER
   );
@@ -438,6 +504,9 @@ async function exportPlaylistTracks(accessToken, title, externalVideoIds) {
             resourceId: { kind: 'youtube#video', videoId },
           },
         }),
+        timeoutMs: WRITE_TIMEOUT_MS,
+        retry: false,
+        operation: 'youtube.playlist_items.add',
       },
       PROVIDER
     );

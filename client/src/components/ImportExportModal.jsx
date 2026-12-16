@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   exportProviderPlaylist,
   fetchMyConnections,
@@ -7,9 +7,15 @@ import {
   fetchImportJobs,
   importProviderPlaylistPage,
   previewProviderPlaylist,
+  resolveApiUrl,
   resumeImportJob,
   startProviderOAuth,
 } from '../api';
+import {
+  apiErrorText,
+  isProviderOAuthMessage,
+  providerMessageOrigins,
+} from '../lib/providerMessages';
 import Dialog from './ui/Dialog';
 import ProviderMark from './ui/ProviderMark';
 import { CheckIcon, CloseIcon, RefreshIcon, SyncIcon } from './ui/Icons';
@@ -70,6 +76,11 @@ export default function ImportExportModal({
   const [connecting, setConnecting] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
+  const oauthPopupRef = useRef(null);
+
+  function providerErrorText(err, fallback) {
+    return apiErrorText(err, fallback);
+  }
 
   function newImportJobKey() {
     return window.crypto?.randomUUID?.() || `import-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -81,7 +92,7 @@ export default function ImportExportModal({
       const data = await fetchImportJobs(authToken);
       setImportJobs(data.jobs || []);
     } catch (err) {
-      setError(err.message || 'Import jobs could not be loaded.');
+      setError(providerErrorText(err, 'Import jobs could not be loaded.'));
     }
   }
 
@@ -137,13 +148,18 @@ export default function ImportExportModal({
 
   useEffect(() => {
     if (!open || !authToken) return undefined;
+    const expectedOrigins = providerMessageOrigins(resolveApiUrl('/'), window.location.origin);
     const handleOAuthMessage = (event) => {
-      if (event.origin !== window.location.origin || event.data?.type !== 'omnistream:provider-connected') return;
-      if (!PLATFORMS.includes(event.data.platform)) return;
+      if (!isProviderOAuthMessage(event, expectedOrigins)) return;
+      if (oauthPopupRef.current && event.source && event.source !== oauthPopupRef.current) return;
+      if (event.data.type === 'omnistream:provider-error') {
+        setError(providerErrorText(event.data, `${event.data.platform} connection failed.`));
+        return;
+      }
       setError('');
       fetchMyConnections(authToken)
         .then((data) => setConnections(data.connections || []))
-        .catch((err) => setError(err.message || 'Connection completed, but its status could not be refreshed.'));
+        .catch((err) => setError(providerErrorText(err, 'Connection completed, but its status could not be refreshed.')));
     };
     window.addEventListener('message', handleOAuthMessage);
     return () => window.removeEventListener('message', handleOAuthMessage);
@@ -175,11 +191,12 @@ export default function ImportExportModal({
         throw new Error('The provider did not return a sign-in link. Try again.');
       }
       const popup = window.open(data.authorization_url, '_blank');
+      oauthPopupRef.current = popup;
       if (!popup) {
         setError('Your browser blocked the provider sign-in window. Allow pop-ups and try again.');
       }
     } catch (err) {
-      setError(err.message || 'The provider sign-in could not be started.');
+      setError(providerErrorText(err, 'The provider sign-in could not be started.'));
     } finally {
       setConnecting(false);
     }
@@ -192,7 +209,7 @@ export default function ImportExportModal({
       const data = await fetchMyConnections(authToken);
       setConnections(data.connections || []);
     } catch (err) {
-      setError(err.message || 'Connections could not be refreshed.');
+      setError(providerErrorText(err, 'Connections could not be refreshed.'));
     }
   }
 
@@ -211,7 +228,7 @@ export default function ImportExportModal({
       setSelectedProviderPlaylist(list[0]?.id || '');
       setImportJobKey(list.length ? newImportJobKey() : '');
     } catch (err) {
-      setError(err.message || 'Provider playlists could not be loaded.');
+      setError(providerErrorText(err, 'Provider playlists could not be loaded.'));
     } finally {
       setLoading(false);
     }
@@ -230,7 +247,7 @@ export default function ImportExportModal({
       );
       setPreview(data);
     } catch (err) {
-      setError(err.message || 'The preview could not be loaded.');
+      setError(providerErrorText(err, 'The preview could not be loaded.'));
     } finally {
       setLoading(false);
     }
@@ -266,7 +283,7 @@ export default function ImportExportModal({
         setImportCursor(err.payload.resume_cursor);
         setResult(err.payload);
       }
-      setError(err.message || 'The import did not finish.');
+      setError(providerErrorText(err, 'The import did not finish.'));
     } finally {
       setLoading(false);
     }
@@ -283,7 +300,7 @@ export default function ImportExportModal({
       await refreshImportJobs();
       onSynced?.();
     } catch (err) {
-      setError(err.message || 'The import job could not be resumed.');
+      setError(providerErrorText(err, 'The import job could not be resumed.'));
       await refreshImportJobs();
     } finally {
       setLoading(false);
@@ -306,7 +323,7 @@ export default function ImportExportModal({
       setResult(res);
       onSynced?.();
     } catch (err) {
-      setError(err.message || 'The export did not finish.');
+      setError(providerErrorText(err, 'The export did not finish.'));
     } finally {
       setLoading(false);
     }

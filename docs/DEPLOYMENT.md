@@ -77,9 +77,9 @@
 ---
 
 ## 5. OAuth Redirect URIs & Provider Review
-Update each provider developer console with your deployed **backend** callback URL:
-- **Spotify:** `https://api.yourdomain.com/api/auth/Spotify/callback` (Personal tier is limited to 5 allowlisted users; Extended Quota requires Spotify app review). Playlist reads/writes use the current `/v1/playlists/{id}/items` endpoints.
-- **YouTube:** `https://api.yourdomain.com/api/auth/YouTube/callback` (default `search.list` quota is 100 units/day; request a quota increase for production search volume).
+Update each provider developer console with your deployed **backend** callback URL. Each configured `*_REDIRECT_URI` must match the provider dashboard character-for-character (scheme, host, port, path, trailing slash). `ALLOWED_ORIGINS` must include the exact Vercel frontend origin so OAuth completion messages are delivered back to the app.
+- **Spotify:** `https://api.yourdomain.com/api/auth/Spotify/callback`. Loopback development redirects must use `http://127.0.0.1:3001/...` (`localhost` is not accepted by Spotify). Personal tier is limited to the app owner plus up to five users added under **User Management** in the Developer Dashboard, and the owner needs Spotify Premium; unallowlisted API calls return a plain-text HTTP 403 ("Check settings on ... the user may not be registered"). Public multi-user deployment requires Business tier approval. Playlist reads/writes use the current `/v1/playlists/{id}/items` endpoints and playlist creation uses `POST /v1/me/playlists`.
+- **YouTube:** `https://api.yourdomain.com/api/auth/YouTube/callback` (default `search.list` quota is 100 calls/day; request a quota increase for production search volume). Search uses separate operation budgets for `search.list` and `videos.list`; the catalog route has an overall per-provider deadline of 12 seconds (override with `PROVIDER_SEARCH_TIMEOUT_MS`).
 - **SoundCloud:** `https://api.yourdomain.com/api/auth/SoundCloud/callback` (requires registered app credentials). **Without credentials**, SoundCloud catalog search falls back to scraping public pages — unofficial, can break on markup changes, results are tagged `metadata_source: "scrape"`. Set `SOUNDCLOUD_SCRAPE_ENABLED=false` to disable. Scraped playback is verified via SoundCloud's official oEmbed endpoint.
 
 ---
@@ -88,6 +88,7 @@ Update each provider developer console with your deployed **backend** callback U
 - **Initial schema:** Run `db/01_schema.sql` and `db/02_triggers_procedures.sql` on the managed MySQL instance (via `mysql` client or `npm run db:reseed` for a full demo reset — do **not** reseed production).
 - **Forward migrations:** Run `npm run db:migrate` (`scripts/migrate-db.js`), which tracks applied files in `Schema_Migrations` and uses the same TLS config as the API.
 - **Provider artwork migration (`db/10_track_artwork.sql`):** Adds `Master_Tracks.artwork_url` and `Match_Review_Queue.artwork_url` so provider artwork metadata from Spotify/YouTube/SoundCloud imports is persisted and used by playlists, search, history, and artist discographies. Existing imported playlists created before this migration have no stored artwork URLs; re-import/re-sync those provider playlists after applying the migration to backfill their artwork. New imports and live-search saves populate it automatically.
+- **OAuth PKCE migration (`db/11_oauth_pkce_states.sql`):** Adds `OAuth_PKCE_States` for encrypted, expiring, one-time PKCE verifiers keyed by the signed OAuth state nonce. This replaces process-local memory so callbacks survive Render restarts, cold starts, and multiple backend instances. Run `npm run db:migrate` before deploying this backend and keep `TOKEN_ENCRYPTION_KEY` stable across instances.
 - **Automated Backups:** Enable daily snapshots/PITR in your managed MySQL provider and take a pre-deploy dump:
   ```bash
   mysqldump -h "$DB_HOST" -u "$DB_USER" -p --single-transaction --routines --triggers "$DB_NAME" > backup_pre_deploy.sql
