@@ -41,6 +41,66 @@ export function registerUser(payload) {
   });
 }
 
+export function verifyRegistrationCode(challengeId, code) {
+  return request('/api/auth/register/verify', {
+    method: 'POST',
+    body: JSON.stringify({ challenge_id: challengeId, code }),
+  });
+}
+
+export function resendRegistrationCode(challengeId) {
+  return request('/api/auth/register/resend', {
+    method: 'POST',
+    body: JSON.stringify({ challenge_id: challengeId }),
+  });
+}
+
+export function fetchArtists(query = '', limit = 30) {
+  return request(`/api/catalog/artists?q=${encodeURIComponent(query)}&limit=${limit}`);
+}
+
+export function fetchArtistSuggestions(artistIds) {
+  return request(`/api/catalog/artist-suggestions?artist_ids=${encodeURIComponent(artistIds.join(','))}`);
+}
+
+export function fetchUserArtistInterests(token) {
+  return request('/api/users/me/artist-interests', {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function addUserArtistInterests(artistIds, token) {
+  return request('/api/users/me/artist-interests', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ artist_ids: artistIds }),
+  });
+}
+
+function adminRequest(path, token, options = {}) {
+  return request(`/api/admin${path}`, {
+    ...options,
+    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(options.headers || {}) },
+  });
+}
+
+export function fetchAdminOverview(token) { return adminRequest('/overview', token); }
+export function fetchAdminUsers(token, query = '') { return adminRequest(`/users?q=${encodeURIComponent(query)}`, token); }
+export function updateAdminUserStatus(userId, accountStatus, token) {
+  return adminRequest(`/users/${encodeURIComponent(userId)}/status`, token, { method: 'PATCH', body: JSON.stringify({ account_status: accountStatus }) });
+}
+export function fetchAdminSources(token, status = 'unverified') { return adminRequest(`/catalog/sources?status=${encodeURIComponent(status)}`, token); }
+export function verifyAdminSource(sourceId, token) {
+  return adminRequest(`/catalog/sources/${encodeURIComponent(sourceId)}/verify`, token, { method: 'POST', body: JSON.stringify({}) });
+}
+export function fetchAdminReviews(token, status = 'Pending') { return adminRequest(`/match-reviews?status=${encodeURIComponent(status)}`, token); }
+export function resolveAdminReview(reviewId, action, token) {
+  return adminRequest(`/match-reviews/${encodeURIComponent(reviewId)}/resolve`, token, { method: 'POST', body: JSON.stringify({ action }) });
+}
+export function fetchAdminImports(token) { return adminRequest('/imports', token); }
+export function fetchAdminUploads(token) { return adminRequest('/uploads', token); }
+export function fetchAdminAudit(token) { return adminRequest('/audit', token); }
+
 export function fetchTracks(limit = 50, token) {
   return request(`/api/tracks?limit=${limit}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},

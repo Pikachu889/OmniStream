@@ -304,13 +304,13 @@ async function importProviderPlaylistPage(
     );
     let orderIdx = Number(maxOrderRows[0]?.max_idx || 0);
 
-    const [electronicGenreRows] = await connection.execute(
-      `SELECT genre_id FROM Genres WHERE genre_name = 'Electronic' LIMIT 1`
+    const [unclassifiedGenreRows] = await connection.execute(
+      `SELECT genre_id FROM Genres WHERE genre_name = 'Unclassified' LIMIT 1`
     );
-    let importedGenreId = electronicGenreRows[0]?.genre_id;
+    let importedGenreId = unclassifiedGenreRows[0]?.genre_id;
     if (!importedGenreId) {
       const [genreResult] = await connection.execute(
-        `INSERT INTO Genres (genre_name) VALUES ('Electronic')`
+        `INSERT INTO Genres (genre_name) VALUES ('Unclassified')`
       );
       importedGenreId = genreResult.insertId;
     }
@@ -362,7 +362,7 @@ async function importProviderPlaylistPage(
       const existingProviderSource = Boolean(bySource.length);
       if (existingProviderSource) {
         await connection.execute(
-          `UPDATE Platform_Sources SET is_available = TRUE, last_verified_at = NOW()
+          `UPDATE Platform_Sources SET is_available = TRUE, verification_status = 'Verified', last_verified_at = NOW()
            WHERE platform = ? AND external_track_id = ?`,
           [platform, item.external_id]
         );
@@ -428,8 +428,8 @@ async function importProviderPlaylistPage(
         } else {
           const durationSec = Math.max(Math.round((Number(item.duration_ms) || 0) / 1000), 1);
           const [trackRes] = await connection.execute(
-            `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, artwork_url)
-             VALUES (?, ?, ?, ?, 'Active', FALSE, ?)`,
+            `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, genre_source, artwork_url)
+             VALUES (?, ?, ?, ?, 'Active', FALSE, 'unknown', ?)`, 
             [importedGenreId, item.title.slice(0, 255), durationSec, item.isrc || null, artworkUrl]
           );
           masterTrackId = trackRes.insertId;
@@ -444,33 +444,18 @@ async function importProviderPlaylistPage(
         );
       }
 
-      if (existingProviderSource) {
-        const [importedProvenance] = await connection.execute(
-          `SELECT 1 FROM Source_Provenance
-           WHERE master_track_id = ? AND origin_type = 'user_import' LIMIT 1`,
-          [masterTrackId]
-        );
-        if (importedProvenance.length) {
-          await connection.execute(
-            `UPDATE Master_Tracks SET genre_id = ? WHERE master_track_id = ?`,
-            [importedGenreId, masterTrackId]
-          );
-        }
-      }
-
       await ensureTrackArtists(connection, masterTrackId, item.artists);
 
       if (!existingProviderSource) {
         const [srcRes] = await connection.execute(
           `INSERT INTO Platform_Sources
-             (master_track_id, platform, external_track_id, stream_uri, is_available)
-           VALUES (?, ?, ?, ?, ?)`,
+             (master_track_id, platform, external_track_id, stream_uri, is_available, verification_status, last_verified_at)
+           VALUES (?, ?, ?, ?, TRUE, 'Verified', NOW())`,
           [
             masterTrackId,
             platform,
             item.external_id,
             verification.canonical_url || item.canonical_url,
-            true,
           ]
         );
 

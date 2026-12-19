@@ -49,6 +49,59 @@ async function ensureCatalogTrackArtists(connection, masterTrackId, artists = []
   }
 }
 
+router.get('/artists', async (req, res, next) => {
+  try {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80) : '';
+    const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 50);
+    const search = `%${query.replace(/[\\%_]/g, '\\$&')}%`;
+    const artists = await db.query(
+      `SELECT artist_id, name, image_url
+       FROM Artists
+       WHERE ? = '' OR name LIKE ?
+       ORDER BY name ASC
+       LIMIT ?`,
+      [query, search, limit]
+    );
+    return res.json({ artists });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/artist-suggestions', async (req, res, next) => {
+  try {
+    const ids = [...new Set(String(req.query.artist_ids || '').split(',')
+      .map((value) => Number(value)).filter((value) => Number.isInteger(value) && value > 0))].slice(0, 5);
+    if (!ids.length) return res.json({ tracks: [] });
+    const placeholders = ids.map(() => '?').join(', ');
+    const tracks = await db.query(
+      `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.genre_id,
+              g.genre_name, COALESCE(album.cover_art_url, mt.artwork_url) AS cover_art_url,
+              GROUP_CONCAT(DISTINCT artists.name ORDER BY artists.name SEPARATOR ', ') AS artists,
+              GROUP_CONCAT(DISTINCT verified.platform ORDER BY verified.platform SEPARATOR ',') AS verified_platforms,
+              COUNT(DISTINCT verified.source_id) AS available_sources
+       FROM Master_Tracks mt
+       INNER JOIN Genres g ON g.genre_id = mt.genre_id
+       LEFT JOIN Albums album ON album.album_id = mt.album_id
+       INNER JOIN Track_Artists selected_artist ON selected_artist.master_track_id = mt.master_track_id
+       INNER JOIN Artists selected ON selected.artist_id = selected_artist.artist_id
+       INNER JOIN Platform_Sources verified ON verified.master_track_id = mt.master_track_id
+         AND verified.platform IN ('Spotify', 'YouTube', 'SoundCloud')
+         AND verified.is_available = TRUE AND verified.verification_status = 'Verified'
+       LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
+       LEFT JOIN Artists artists ON artists.artist_id = ta.artist_id
+       WHERE selected_artist.artist_id IN (${placeholders}) AND mt.status = 'Active' AND mt.is_demo = FALSE
+       GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, mt.genre_id, g.genre_name,
+                album.cover_art_url, mt.artwork_url
+       ORDER BY mt.total_plays DESC, mt.title ASC LIMIT 30`,
+      ids
+    );
+    return res.json({ tracks, artist_ids: ids });
+  } catch (error) {
+    next(error);
+  }
+});
+
 async function runLocalSearch(rawQuery, limit, userId) {
   if (!userId) return [];
   const likePattern = `%${rawQuery}%`;
@@ -258,19 +311,19 @@ router.post('/save', requireAuth, async (req, res, next) => {
         masterTrackId = match.master_track_id;
       } else {
         const [genres] = await connection.execute(
-          `SELECT genre_id FROM Genres WHERE genre_name = 'Electronic' LIMIT 1`
+          `SELECT genre_id FROM Genres WHERE genre_name = 'Unclassified' LIMIT 1`
         );
         let genreId = genres[0]?.genre_id;
         if (!genreId) {
           const [genreResult] = await connection.execute(
-            `INSERT INTO Genres (genre_name) VALUES ('Electronic')`
+            `INSERT INTO Genres (genre_name) VALUES ('Unclassified')`
           );
           genreId = genreResult.insertId;
         }
         const durationSec = Math.max(Math.round((Number(item.duration_ms) || 0) / 1000), 1);
         const [trackRes] = await connection.execute(
-          `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, artwork_url)
-           VALUES (?, ?, ?, ?, 'Active', FALSE, ?)`,
+          `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, genre_source, artwork_url)
+           VALUES (?, ?, ?, ?, 'Active', FALSE, 'unknown', ?)`,
           [genreId, title.slice(0, 255), durationSec, item.isrc || null, artworkUrl]
         );
         masterTrackId = trackRes.insertId;
@@ -289,14 +342,15 @@ router.post('/save', requireAuth, async (req, res, next) => {
     if (!existingSource) {
       const [srcRes] = await connection.execute(
         `INSERT INTO Platform_Sources
-           (master_track_id, platform, external_track_id, stream_uri, is_available)
-         VALUES (?, ?, ?, ?, ?)`,
+           (master_track_id, platform, external_track_id, stream_uri, is_available, verification_status, last_verified_at)
+         VALUES (?, ?, ?, ?, ?, ?, NOW())`,
         [
           masterTrackId,
           provider,
           externalId,
           verifiedItem.canonical_url,
           verifiedItem.playable !== false,
+          verifiedItem.playable !== false ? 'Verified' : 'Unavailable',
         ]
       );
 
@@ -305,6 +359,12 @@ router.post('/save', requireAuth, async (req, res, next) => {
            (source_id, master_track_id, provider, external_id, origin_type, imported_by_user_id, rights_attribution_url)
          VALUES (?, ?, ?, ?, 'live_search', ?, ?)`,
         [srcRes.insertId, masterTrackId, provider, externalId, userId, item.canonical_url || null]
+      );
+    } else {
+      await connection.execute(
+        `UPDATE Platform_Sources SET is_available = ?, verification_status = ?, last_verified_at = NOW(), stream_uri = ?
+         WHERE platform = ? AND external_track_id = ?`,
+        [verifiedItem.playable !== false, verifiedItem.playable !== false ? 'Verified' : 'Unavailable', verifiedItem.canonical_url, provider, externalId]
       );
     }
 
@@ -407,15 +467,15 @@ router.post('/review-queue/:reviewId/resolve', requireAuth, async (req, res, nex
     let masterTrackId;
     const reviewArtworkUrl = normalizeArtworkUrl(review.artwork_url);
     if (action === 'separate') {
-      const [genres] = await connection.execute(`SELECT genre_id FROM Genres WHERE genre_name = 'Electronic' LIMIT 1`);
+      const [genres] = await connection.execute(`SELECT genre_id FROM Genres WHERE genre_name = 'Unclassified' LIMIT 1`);
       let genreId = genres[0]?.genre_id;
       if (!genreId) {
-        const [genreResult] = await connection.execute(`INSERT INTO Genres (genre_name) VALUES ('Electronic')`);
+        const [genreResult] = await connection.execute(`INSERT INTO Genres (genre_name) VALUES ('Unclassified')`);
         genreId = genreResult.insertId;
       }
       const [created] = await connection.execute(
-        `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, status, is_demo, artwork_url)
-         VALUES (?, ?, ?, 'Active', FALSE, ?)`,
+        `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, status, is_demo, genre_source, artwork_url)
+         VALUES (?, ?, ?, 'Active', FALSE, 'unknown', ?)`,
         [
           genreId,
           review.title,
@@ -457,14 +517,15 @@ router.post('/review-queue/:reviewId/resolve', requireAuth, async (req, res, nex
       }
       if (action === 'merge') masterTrackId = Number(sourceRows[0].master_track_id);
       await connection.execute(
-        `UPDATE Platform_Sources SET is_available = TRUE, last_verified_at = NOW()
+        `UPDATE Platform_Sources SET is_available = TRUE, verification_status = 'Verified', last_verified_at = NOW()
          WHERE source_id = ?`,
         [sourceId]
       );
     } else {
       const [sourceResult] = await connection.execute(
-        `INSERT INTO Platform_Sources (master_track_id, platform, external_track_id, stream_uri, is_available)
-         VALUES (?, ?, ?, ?, TRUE)`,
+        `INSERT INTO Platform_Sources
+          (master_track_id, platform, external_track_id, stream_uri, is_available, verification_status, last_verified_at)
+         VALUES (?, ?, ?, ?, TRUE, 'Verified', NOW())`,
         [masterTrackId, review.provider, review.external_id, verified.canonical_url || canonicalUrl]
       );
       sourceId = sourceResult.insertId;

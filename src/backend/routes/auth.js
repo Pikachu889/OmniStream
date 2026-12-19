@@ -2,12 +2,13 @@ const express = require('express');
 const crypto = require('crypto');
 const db = require('../config/db');
 const {
-  hashPassword,
   verifyPassword,
   signToken,
   verifyToken,
   requireAuth,
 } = require('../middleware/auth');
+const { verifyTurnstile } = require('../services/turnstileService');
+const { startRegistration, resendRegistrationCode, verifyRegistrationCode } = require('../services/registrationOtp');
 const { encryptToken, decryptToken } = require('../services/tokenCrypto');
 const { deleteMediaFile } = require('../services/mediaStorage');
 const {
@@ -23,47 +24,67 @@ const router = express.Router();
 
 router.post('/register', async (req, res, next) => {
   try {
-    const { username, email, password, role = 'Listener' } = req.body || {};
-    if (!username || !email || !password || String(password).length < 6) {
-      return res.status(400).json({
-        error: 'username, email, and password (min 6 chars) are required',
-      });
+    const { username, email, password, turnstile_token } = req.body || {};
+    const cleanUsername = String(username || '').trim();
+    const normalizedEmail = String(email || '').trim().toLowerCase();
+    if (!cleanUsername || cleanUsername.length > 50 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) || !password || String(password).length < 6) {
+      return res.status(400).json({ error: 'Enter a valid username, email, and password (minimum 6 characters).' });
     }
-    const allowedRoles = ['Listener', 'Creator'];
-    const safeRole = allowedRoles.includes(role) ? role : 'Listener';
-    const passwordHash = hashPassword(String(password));
-
-    const result = await db.query(
-      `INSERT INTO Users (username, email, password_hash, role)
-       VALUES (?, ?, ?, ?)`,
-      [String(username).trim(), String(email).trim().toLowerCase(), passwordHash, safeRole]
-    );
-
-    const userId = result.insertId;
-    const token = signToken({ user_id: userId, username: String(username).trim(), role: safeRole });
-    return res.status(201).json({
-      user: {
-        user_id: userId,
-        username: String(username).trim(),
-        email: String(email).trim().toLowerCase(),
-        role: safeRole,
-      },
-      token,
+    await verifyTurnstile(turnstile_token, { action: 'register', remoteIp: req.ip });
+    const result = await startRegistration({
+      username: cleanUsername,
+      email: normalizedEmail,
+      password: String(password),
+      ip: req.ip,
+    });
+    return res.status(202).json({
+      verification_required: true,
+      challenge_id: result.challenge_id,
+      message: 'If this address can be registered, a verification code has been sent.',
     });
   } catch (err) {
     if (err.code === 'ER_DUP_ENTRY') {
-      return res.status(409).json({ error: 'Username or email already exists' });
+      return res.status(202).json({
+        verification_required: true,
+        message: 'If this address can be registered, a verification code has been sent.',
+      });
     }
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message, ...(err.retryAfterSeconds ? { retry_after_seconds: err.retryAfterSeconds } : {}) });
+    next(err);
+  }
+});
+
+router.post('/register/verify', async (req, res, next) => {
+  try {
+    const result = await verifyRegistrationCode({
+      challengeId: req.body?.challenge_id,
+      code: req.body?.code,
+      ip: req.ip,
+    });
+    return res.status(201).json(result);
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });
+    next(err);
+  }
+});
+
+router.post('/register/resend', async (req, res, next) => {
+  try {
+    const result = await resendRegistrationCode({ challengeId: req.body?.challenge_id, ip: req.ip });
+    return res.json({ ...result, message: 'If the registration request is active, a new code has been sent.' });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message, ...(err.retryAfterSeconds ? { retry_after_seconds: err.retryAfterSeconds } : {}) });
     next(err);
   }
 });
 
 router.post('/login', async (req, res, next) => {
   try {
-    const { email, password } = req.body || {};
+    const { email, password, turnstile_token } = req.body || {};
     if (!email || !password) {
       return res.status(400).json({ error: 'email and password are required' });
     }
+    await verifyTurnstile(turnstile_token, { action: 'login', remoteIp: req.ip });
     const rows = await db.query(
       `SELECT user_id, username, email, password_hash, role, account_status
        FROM Users
@@ -92,10 +113,12 @@ router.post('/login', async (req, res, next) => {
         username: user.username,
         email: user.email,
         role: user.role,
+        email_verified: Boolean(user.email_verified),
       },
       token,
     });
   } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });
     next(err);
   }
 });

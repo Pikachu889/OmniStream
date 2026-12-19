@@ -90,6 +90,7 @@ function optionalAuth(req, res, next) {
 }
 
 module.exports = {
+  getAuthSecret,
   hashPassword,
   verifyPassword,
   signToken,

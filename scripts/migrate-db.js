@@ -13,6 +13,7 @@ const MIGRATIONS = [
   'db/09_account_features.sql',
   'db/10_track_artwork.sql',
   'db/11_oauth_pkce_states.sql',
+  'db/12_security_interests_metadata.sql',
 ];
 
 async function main() {

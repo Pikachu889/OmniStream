@@ -17,13 +17,14 @@ const router = express.Router();
 
 async function canModifyTrackSources(user, trackId) {
   if (!user) return false;
-  if (user.role === 'Admin') return true;
   const rows = await db.query(
-    `SELECT 1 FROM Local_Uploads WHERE master_track_id = ? AND owner_id = ?
+    `SELECT 1 FROM Users WHERE user_id = ? AND role = 'Admin' AND account_status = 'Active'
+     UNION ALL
+     SELECT 1 FROM Local_Uploads WHERE master_track_id = ? AND owner_id = ?
      UNION ALL
      SELECT 1 FROM Source_Provenance WHERE master_track_id = ? AND imported_by_user_id = ?
      LIMIT 1`,
-    [trackId, user.user_id, trackId, user.user_id]
+    [user.user_id, trackId, user.user_id, trackId, user.user_id]
   );
   return rows.length > 0;
 }
@@ -271,9 +272,9 @@ router.post('/:id/verify', requireAuth, async (req, res, next) => {
 
       await db.query(
         `UPDATE Platform_Sources
-         SET is_available = ?, last_verified_at = NOW()
+         SET is_available = ?, verification_status = ?, last_verified_at = NOW()
          WHERE source_id = ? AND master_track_id = ?`,
-        [report.playable, src.source_id, trackId]
+        [report.playable, report.playable ? 'Verified' : 'Unavailable', src.source_id, trackId]
       );
       results.push(report);
     }
@@ -310,9 +311,9 @@ router.patch('/:id/sources/:sourceId/availability', requireAuth, async (req, res
 
     const result = await db.query(
       `UPDATE Platform_Sources
-       SET is_available = ?, last_verified_at = NOW()
+       SET is_available = ?, verification_status = ?, last_verified_at = NOW()
        WHERE source_id = ? AND master_track_id = ?`,
-      [is_available, sourceId, trackId]
+      [is_available, is_available ? 'Unverified' : 'Unavailable', sourceId, trackId]
     );
 
     if (!result.affectedRows) {

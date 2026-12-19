@@ -13,6 +13,7 @@ import {
   UploadIcon,
 } from './ui/Icons';
 import { formatCount, formatDuration, formatLongDuration, playlistTypeLabel } from '../lib/format';
+import GuestArtistPicker from './GuestArtistPicker';
 
 const HOME_TABS = [
   { key: 'all', label: 'All' },
@@ -24,6 +25,10 @@ const HOME_TABS = [
 
 export default function HomeView({
   auth,
+  token,
+  userArtistInterests = [],
+  onMergeGuestArtists,
+  onCatalogSearch,
   tracks,
   tracksLoading,
   tracksError,
@@ -180,6 +185,15 @@ export default function HomeView({
           </button>
         ))}
       </div>
+
+      <GuestArtistPicker
+        auth={auth}
+        token={token}
+        userArtistInterests={userArtistInterests}
+        onMergeGuest={onMergeGuestArtists}
+        onCatalogSearch={onCatalogSearch}
+        onPlayTrack={onPlayTrack}
+      />
 
       {/* Spotify-inspired 4x2 Quick-Pick Horizontal Shelf */}
       {quickPicks.length > 0 && (
