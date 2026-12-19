@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   fetchPlaylistDetail,
@@ -48,6 +48,7 @@ import {
 } from './lib/queue';
 
 const AUTH_STORAGE_KEY = 'omnistream_auth';
+const AdminDashboard = lazy(() => import('./components/AdminDashboard'));
 
 function loadStoredAuth() {
   try {
@@ -788,7 +789,10 @@ export default function App() {
         canGoForward={canNavForward}
         onGoBack={() => canNavBack && setNavIndex((i) => Math.max(i - 1, 0))}
         onGoForward={() => canNavForward && setNavIndex((i) => Math.min(i + 1, navHistory.length - 1))}
-        onNavigate={(view) => navigateTo({ view, playlistId: null, artistName: '' })}
+        onNavigate={(view) => {
+          if (view === 'admin' && auth?.user?.role !== 'Admin') return;
+          navigateTo({ view, playlistId: null, artistName: '' });
+        }}
         onSelectSearchTrack={(t) => handlePlayTrackDirect(t)}
         onPlayNext={handlePlayNext}
         onAddToQueue={handleAddToQueue}
@@ -946,6 +950,19 @@ export default function App() {
               token={authToken}
             />
           )}
+
+          {activeView === 'admin' && auth?.user?.role === 'Admin' && (
+            <Suspense fallback={<div className="state-block" role="status">Opening the Control Room…</div>}>
+              <AdminDashboard token={authToken} currentUserId={currentUserId} />
+            </Suspense>
+          )}
+
+          {activeView === 'admin' && auth?.user?.role !== 'Admin' && (
+            <div className="state-block" role="alert">
+              <h2>Administrator access required</h2>
+              <p>This account does not have permission to open the Control Room.</p>
+            </div>
+          )}
         </motion.main>
 
         <NowPlayingPanel
@@ -1001,7 +1018,7 @@ export default function App() {
         onNext={() => handleStepQueue(1)}
       />
 
-      <nav className="mobile-nav" aria-label="Mobile navigation">
+      <nav className={`mobile-nav${auth?.user?.role === 'Admin' ? ' has-admin' : ''}`} aria-label="Mobile navigation">
         <button
           type="button"
           className="mobile-nav-btn"
@@ -1077,6 +1094,18 @@ export default function App() {
               <DataIcon width={18} height={18} />
               <span>Data</span>
             </button>
+            {auth.user.role === 'Admin' && (
+              <button
+                type="button"
+                className="mobile-nav-btn"
+                aria-current={activeView === 'admin' ? 'page' : undefined}
+                onClick={() => navigateTo({ view: 'admin', playlistId: null, artistName: '' })}
+                aria-label="Open admin dashboard"
+              >
+                <ReviewIcon width={18} height={18} />
+                <span>Admin</span>
+              </button>
+            )}
           </>
         )}
       </nav>

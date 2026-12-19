@@ -4,6 +4,7 @@ import {
   ArrowRightIcon,
   BlendIcon,
   HomeIcon,
+  ReviewIcon,
   SignalMark,
   SyncIcon,
   UploadIcon,
@@ -34,6 +35,7 @@ export default function ShellHeader({
   onOpenAccountData,
 }) {
   const username = auth?.user?.username || '';
+  const isAdmin = auth?.user?.role === 'Admin';
 
   return (
     <header className="shell-header">
@@ -101,6 +103,18 @@ export default function ShellHeader({
       </div>
 
       <div className="header-right">
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={() => onNavigate('admin')}
+            className="header-text-btn header-admin-btn"
+            aria-current={activeView === 'admin' ? 'page' : undefined}
+            aria-label="Open admin dashboard"
+          >
+            <ReviewIcon width={15} height={15} />
+            <span>Admin</span>
+          </button>
+        )}
         <div className="header-links">
           <button
             type="button"
