@@ -143,8 +143,11 @@ export function searchTracks(query, signal) {
   return request(`/api/search?q=${encodeURIComponent(query)}&limit=8`, { signal });
 }
 
-export function searchCatalog(query, signal, token) {
-  return request(`/api/catalog/search?q=${encodeURIComponent(query)}&limit=5`, {
+export function searchCatalog(query, signal, token, providers) {
+  const providerFilter = Array.isArray(providers) && providers.length
+    ? `&providers=${encodeURIComponent(providers.join(','))}`
+    : '';
+  return request(`/api/catalog/search?q=${encodeURIComponent(query)}&limit=5${providerFilter}`, {
     signal,
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });

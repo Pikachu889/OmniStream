@@ -224,7 +224,7 @@ export default function GuestArtistPicker({ auth, onPlayTrack, onCatalogSearch, 
             <div className="state-block mt-3">
               <h3 className="state-title">No verified playable tracks for these artists yet</h3>
               <p className="state-text">We only show catalog tracks with a source that has been verified as playable. We did not add sample or guessed tracks.</p>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => onCatalogSearch?.(selected.map((artist) => artist.name).join(' '))}>Search the live catalog</button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => onCatalogSearch?.(selected.map((artist) => artist.name))}>Search playable artist tracks</button>
             </div>
           )}
           {!loadingSuggestions && suggestions.length > 0 && (

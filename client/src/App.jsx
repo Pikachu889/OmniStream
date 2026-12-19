@@ -34,6 +34,7 @@ import MatchReviewModal from './components/MatchReviewModal';
 import AccountDataModal from './components/AccountDataModal';
 import { DataIcon, HistoryIcon, HomeIcon, LibraryIcon, ReviewIcon, SearchIcon, SyncIcon } from './components/ui/Icons';
 import { buildArtistDiscographies } from './lib/artists';
+import { isPlayableArtistSearchResult } from './lib/artistSearch';
 import { apiErrorText } from './lib/providerMessages';
 import { useLocalUploadSrc } from './lib/useLocalUploadSrc';
 import {
@@ -637,16 +638,20 @@ export default function App() {
     setAuthOpen(true);
   }
 
-  async function handleCatalogSearch(query) {
-    const trimmed = String(query || '').trim().slice(0, 100);
-    if (!trimmed) return;
+  async function handleCatalogSearch(artists) {
+    const artistNames = (Array.isArray(artists) ? artists : [artists])
+      .map((artist) => String(artist || '').trim().slice(0, 100))
+      .filter(Boolean)
+      .slice(0, 5);
+    if (!artistNames.length) return;
+    const queryLabel = artistNames.join(', ');
 
     catalogSearchControllerRef.current?.abort();
     const controller = new AbortController();
     catalogSearchControllerRef.current = controller;
     navigateTo({ view: 'search', playlistId: null, artistName: '' });
     setSearchState({
-      query: trimmed,
+      query: queryLabel,
       local_results: [],
       provider_results: [],
       provider_status: {},
@@ -655,29 +660,68 @@ export default function App() {
     });
 
     try {
-      const data = await searchCatalog(trimmed, controller.signal, authToken);
+      const outcomes = await Promise.allSettled(artistNames.map((artistName) => (
+        searchCatalog(artistName, controller.signal, authToken, ['Spotify', 'YouTube'])
+      )));
       if (controller.signal.aborted) return;
-      const localResults = (data.local_results || []).map((item) => ({
-        ...item,
-        _kind: 'local',
-      }));
-      const providerResults = (data.provider_results || []).map((item) => ({
-        ...item,
-        _kind: 'live',
-        artists: Array.isArray(item.artists) ? item.artists.join(', ') : item.artists,
-      }));
+
+      const fulfilled = outcomes
+        .map((outcome, index) => ({ outcome, artistName: artistNames[index] }))
+        .filter(({ outcome }) => outcome.status === 'fulfilled');
+      if (!fulfilled.length) {
+        const failure = outcomes.find((outcome) => outcome.status === 'rejected')?.reason;
+        throw failure || new Error('Search is unavailable right now.');
+      }
+
+      const seenTracks = new Set();
+      const providerResults = [];
+      const providerStatus = {};
+      for (const provider of ['Spotify', 'YouTube']) {
+        const providerStatuses = [];
+        for (const { outcome, artistName } of fulfilled) {
+          const data = outcome.value;
+          if (data.provider_status?.[provider]) {
+            providerStatuses.push(data.provider_status[provider]);
+          }
+          for (const track of data.provider_results || []) {
+            if (track.provider !== provider || !isPlayableArtistSearchResult(track, artistName)) {
+              continue;
+            }
+            const key = `${track.provider}:${track.external_id}`;
+            if (seenTracks.has(key)) continue;
+            seenTracks.add(key);
+            providerResults.push({
+              ...track,
+              _kind: 'live',
+              artists: Array.isArray(track.artists) ? track.artists.join(', ') : track.artists,
+            });
+          }
+        }
+
+        const matchedCount = providerResults.filter((track) => track.provider === provider).length;
+        const successfulSearch = providerStatuses.some((status) => status.status === 'ok');
+        providerStatus[provider] = successfulSearch
+          ? { status: 'ok', count: matchedCount, retry_after_seconds: null }
+          : providerStatuses[0] || {
+              status: 'error',
+              count: 0,
+              retry_after_seconds: null,
+              error: 'Search request failed',
+            };
+      }
+
       setSearchState({
-        query: trimmed,
-        local_results: localResults,
+        query: queryLabel,
+        local_results: [],
         provider_results: providerResults,
-        provider_status: data.provider_status || {},
+        provider_status: providerStatus,
         loading: false,
         error: '',
       });
     } catch (error) {
       if (error.name !== 'AbortError' && !controller.signal.aborted) {
         setSearchState({
-          query: trimmed,
+          query: queryLabel,
           local_results: [],
           provider_results: [],
           provider_status: {},
