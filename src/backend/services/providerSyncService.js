@@ -4,6 +4,7 @@ const { getProviderAdapter, ProviderError, normalizeArtworkUrl } = require('../p
 const { getSearchTrie } = require('./dsaRegistry');
 const { findBestCandidateMatch } = require('./trackMatcher');
 const { verifyPlatformSourceRow } = require('./playbackResolver');
+const { scheduleTrackGenreEnrichment } = require('./musicBrainzService');
 const {
   withTokenRefreshLock,
   recordAuditLog,
@@ -316,6 +317,7 @@ async function importProviderPlaylistPage(
     }
 
     const perItemResults = [];
+    const genreEnrichmentJobs = [];
     let processed = 0;
     let importedCount = 0;
     let matchedCount = 0;
@@ -509,6 +511,15 @@ async function importProviderPlaylistPage(
         [omniPlaylistId, masterTrackId, userId, orderIdx]
       );
 
+      genreEnrichmentJobs.push({
+        masterTrackId,
+        metadata: {
+          title: item.title,
+          artists: item.artists,
+          isrc: item.isrc,
+          duration_ms: item.duration_ms,
+        },
+      });
       processed += 1;
       perItemResults.push({
         external_id: item.external_id,
@@ -565,6 +576,9 @@ async function importProviderPlaylistPage(
     }
 
     await connection.commit();
+    for (const job of genreEnrichmentJobs) {
+      scheduleTrackGenreEnrichment(job.masterTrackId, job.metadata);
+    }
     getSearchTrie(true).catch(() => {});
     await recordAuditLog({
       userId,

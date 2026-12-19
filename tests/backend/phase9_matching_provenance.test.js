@@ -53,8 +53,8 @@ test('Phase 9: POST /api/catalog/save records Source_Provenance and deduplicates
       if (q.includes('SELECT master_track_id FROM Master_Tracks WHERE isrc_code')) {
         return [[], []];
       }
-      if (q.includes("SELECT genre_id FROM Genres WHERE genre_name = 'Electronic'")) {
-        return [[{ genre_id: 4 }], []];
+      if (q.includes("SELECT genre_id FROM Genres WHERE genre_name = 'Unclassified'")) {
+        return [[{ genre_id: 9 }], []];
       }
       if (q.includes('SELECT artist_id FROM Artists')) {
         return [[], []];
@@ -122,7 +122,7 @@ test('Phase 9: POST /api/catalog/save records Source_Provenance and deduplicates
     assert.equal(provenanceRows.length, 1);
     assert.equal(provenanceRows[0][2], 'Spotify');
     assert.equal(savedTracks.length, 1);
-    assert.equal(insertedTrackParams[0], 4);
+    assert.equal(insertedTrackParams[0], 9);
     assert.equal(insertedTrackParams[4], 'https://i.scdn.co/image/rick-astley.jpg');
     assert.deepEqual(artistLinks, [[300, 500, 'Primary']]);
   } finally {

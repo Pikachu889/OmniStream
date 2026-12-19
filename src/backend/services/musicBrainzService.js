@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const db = require('../config/db');
+const { invalidateSearchTrie } = require('./dsaRegistry');
 const { normalizeText, tokenOverlapRatio } = require('./trackMatcher');
 
 const CACHE_TTL_DAYS = 7;
@@ -168,7 +169,7 @@ async function lookupMusicBrainzGenre(metadata = {}) {
   const isrc = String(metadata.isrc || '').trim();
   const title = String(metadata.title || '').trim();
   const artists = Array.isArray(metadata.artists) ? metadata.artists : [metadata.artists].filter(Boolean);
-  if (!title || !artists.length) return null;
+  if (!title || !artists.length || !String(process.env.MUSICBRAINZ_CONTACT || '').trim()) return null;
   const key = cacheKeyFor({ isrc, title, artists });
   const cached = await getCached(key);
   if (cached !== undefined) return cached?.genre ? cached : null;
@@ -239,6 +240,7 @@ async function enrichTrackGenre(masterTrackId, metadata) {
      ON DUPLICATE KEY UPDATE field_value = VALUES(field_value), match_score = VALUES(match_score), created_at = NOW()`,
     [masterTrackId, genreName, enrichment.mbid, enrichment.match_score]
   );
+  invalidateSearchTrie();
   return enrichment;
 }
 

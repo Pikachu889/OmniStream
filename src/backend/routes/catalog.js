@@ -6,7 +6,10 @@ const { ADAPTERS, normalizeArtworkUrl } = require('../providers');
 const { optionalAuth, requireAuth } = require('../middleware/auth');
 const { findBestCandidateMatch } = require('../services/trackMatcher');
 const { verifyPlatformSourceRow } = require('../services/playbackResolver');
-const { searchMusicBrainzArtists } = require('../services/musicBrainzService');
+const {
+  searchMusicBrainzArtists,
+  scheduleTrackGenreEnrichment,
+} = require('../services/musicBrainzService');
 
 const router = express.Router();
 
@@ -421,9 +424,14 @@ router.post('/save', requireAuth, async (req, res, next) => {
        VALUES (?, ?, ?, 'live_search', ?, ?)`,
       [userId, masterTrackId, provider, externalId, verifiedItem.canonical_url]
     );
-
     await connection.commit();
     getSearchTrie(true).catch(() => {});
+    scheduleTrackGenreEnrichment(masterTrackId, {
+      title,
+      artists: verifiedItem.artists,
+      isrc: item.isrc,
+      duration_ms: item.duration_ms,
+    });
 
     return res.status(201).json({ saved: true, master_track_id: masterTrackId });
   } catch (err) {
@@ -596,6 +604,11 @@ router.post('/review-queue/:reviewId/resolve', requireAuth, async (req, res, nex
     );
     await connection.commit();
     getSearchTrie(true).catch(() => {});
+    scheduleTrackGenreEnrichment(masterTrackId, {
+      title: review.title,
+      artists: String(review.artists || '').split(',').map((name) => name.trim()).filter(Boolean),
+      duration_ms: review.duration_ms,
+    });
     return res.json({ review_id: reviewId, action, master_track_id: masterTrackId, resolved: true });
   } catch (err) {
     if (connection) await connection.rollback().catch(() => {});

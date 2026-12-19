@@ -63,10 +63,15 @@ function resetDsaRegistry() {
   trieLoaded = false;
 }
 
+function invalidateSearchTrie() {
+  trieLoaded = false;
+}
+
 module.exports = {
   streamCache,
   getStreamCacheKey,
   invalidateTrackStreamCache,
   getSearchTrie,
+  invalidateSearchTrie,
   resetDsaRegistry,
 };
