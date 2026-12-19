@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const db = require('../config/db');
 
 let ephemeralSecret = null;
 
@@ -71,22 +72,56 @@ function extractBearerToken(req) {
   return authHeader.slice(7).trim();
 }
 
-function requireAuth(req, res, next) {
+async function loadCurrentAccount(userId) {
+  const id = Number(userId);
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  const rows = await db.query(
+    `SELECT user_id, role, account_status FROM Users WHERE user_id = ? LIMIT 1`,
+    [id]
+  );
+  return rows[0] || null;
+}
+
+function isActiveAccount(account) {
+  return account?.account_status === 'Active';
+}
+
+async function requireAuth(req, res, next) {
   const token = extractBearerToken(req);
   const user = verifyToken(token);
   if (!user) {
     return res.status(401).json({ error: 'Authentication required' });
   }
-  req.user = user;
-  next();
+
+  try {
+    const account = await loadCurrentAccount(user.user_id);
+    if (!account) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+    if (!isActiveAccount(account)) {
+      return res.status(403).json({ error: `Account is ${account.account_status}` });
+    }
+    req.user = { ...user, role: account.role, account_status: account.account_status };
+    return next();
+  } catch (error) {
+    return next(error);
+  }
 }
 
-function optionalAuth(req, res, next) {
+async function optionalAuth(req, res, next) {
   const token = extractBearerToken(req);
-  if (token) {
-    req.user = verifyToken(token);
+  const user = verifyToken(token);
+  if (!user) return next();
+
+  try {
+    const account = await loadCurrentAccount(user.user_id);
+    if (isActiveAccount(account)) {
+      req.user = { ...user, role: account.role, account_status: account.account_status };
+    }
+    return next();
+  } catch (error) {
+    return next(error);
   }
-  next();
 }
 
 module.exports = {
@@ -97,4 +132,6 @@ module.exports = {
   verifyToken,
   requireAuth,
   optionalAuth,
+  loadCurrentAccount,
+  isActiveAccount,
 };

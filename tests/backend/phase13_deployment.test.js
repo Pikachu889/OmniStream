@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const { buildConnectionOptions } = db;
 const app = require('../../src/backend/app');
 const { signToken } = require('../../src/backend/middleware/auth');
@@ -167,7 +168,7 @@ test('Phase 13: S3 orphan cleanup lists bucket objects and deletes only unrefere
 });
 
 test('Phase 13: upload stream rejects session tokens passed as URL query params', async () => {
-  db.setPool({ execute: async () => [[], []] });
+  setMockPoolWithActiveUsers(db, { execute: async () => [[], []] });
 
   const server = http.createServer(app);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

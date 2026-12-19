@@ -1,6 +1,6 @@
 const express = require('express');
 const db = require('../config/db');
-const { requireAuth, signToken, verifyToken } = require('../middleware/auth');
+const { requireAuth, signToken, verifyToken, loadCurrentAccount, isActiveAccount } = require('../middleware/auth');
 const { getSearchTrie } = require('../services/dsaRegistry');
 const {
   getMaxUploadBytes,
@@ -14,16 +14,15 @@ const {
 
 const router = express.Router();
 
-function requireAuthOrStreamTicket(req, res, next) {
+async function requireAuthOrStreamTicket(req, res, next) {
   const authHeader = req.headers.authorization || '';
+  let user = null;
   if (authHeader.startsWith('Bearer ')) {
-    const user = verifyToken(authHeader.slice(7).trim());
-    if (user && !user.purpose) {
-      req.user = user;
-      return next();
-    }
+    const bearerUser = verifyToken(authHeader.slice(7).trim());
+    if (bearerUser && !bearerUser.purpose) user = bearerUser;
   }
-  if (typeof req.query.ticket === 'string' && req.query.ticket.trim()) {
+
+  if (!user && typeof req.query.ticket === 'string' && req.query.ticket.trim()) {
     const decoded = verifyToken(req.query.ticket.trim());
     const targetUploadId = Number(req.params.id);
     if (
@@ -31,11 +30,22 @@ function requireAuthOrStreamTicket(req, res, next) {
       decoded.purpose === 'media_stream' &&
       decoded.upload_id === targetUploadId
     ) {
-      req.user = { user_id: decoded.user_id };
-      return next();
+      user = decoded;
     }
   }
-  return res.status(401).json({ error: 'Authentication or valid stream ticket required' });
+  if (!user) return res.status(401).json({ error: 'Authentication or valid stream ticket required' });
+
+  try {
+    const account = await loadCurrentAccount(user.user_id);
+    if (!account) return res.status(401).json({ error: 'Authentication required' });
+    if (!isActiveAccount(account)) {
+      return res.status(403).json({ error: `Account is ${account.account_status}` });
+    }
+    req.user = { ...user, role: account.role, account_status: account.account_status };
+    return next();
+  } catch (error) {
+    return next(error);
+  }
 }
 
 router.get('/mine', requireAuth, async (req, res, next) => {

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
 const { hashPassword, signToken } = require('../../src/backend/middleware/auth');
 const mailer = require('../../src/backend/services/mailer');
@@ -136,6 +137,10 @@ function createMockPool() {
       return [[{ user_id: params[0] }], []];
     }
 
+    if (q.includes("SELECT 1 FROM Users WHERE user_id = ? AND role = 'Admin' AND account_status = 'Active'")) {
+      return params[0] === 5 ? [[{ 1: 1 }], []] : [[], []];
+    }
+
     if (q.includes('SELECT master_track_id FROM Platform_Sources')) {
       return [[], []];
     }
@@ -184,7 +189,7 @@ let mockPool;
 test.before(async () => {
   resetDsaRegistry();
   mockPool = createMockPool();
-  db.setPool(mockPool);
+  setMockPoolWithActiveUsers(db, mockPool);
   server = http.createServer(app);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const addr = server.address();

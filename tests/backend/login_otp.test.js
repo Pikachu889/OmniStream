@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
 const mailer = require('../../src/backend/services/mailer');
 const { hashPassword } = require('../../src/backend/middleware/auth');
@@ -65,7 +66,7 @@ test('sign-in OTP can be started, resent, and verified once', async () => {
     },
   };
 
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     getConnection: async () => connection,
     execute: async (sql, params = []) => {
       const query = sql.replace(/\s+/g, ' ').trim();
@@ -164,7 +165,7 @@ test('registration code resend continues to use the registration challenge and e
       throw new Error(`Unexpected transaction query: ${query}`);
     },
   };
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     getConnection: async () => connection,
     execute: async (sql) => {
       const query = sql.replace(/\s+/g, ' ').trim();
@@ -219,7 +220,7 @@ test('login sends a code only after valid credentials and Turnstile verification
     }), { status: 200 });
   };
   mailer.sendLoginOtp = async ({ to, code }) => sentCodes.push({ to, code });
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     execute: async (sql, params = []) => {
       const query = sql.replace(/\s+/g, ' ').trim();
       if (query.startsWith('SELECT user_id, username, email, password_hash, role, account_status')) {

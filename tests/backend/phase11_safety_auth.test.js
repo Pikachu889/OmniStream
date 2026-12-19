@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
 const { signToken } = require('../../src/backend/middleware/auth');
 const {
@@ -75,7 +76,7 @@ test('Phase 11: adding search tracks to playlists is permission-checked and idem
     rollback: async () => {},
     release: () => {},
   };
-  db.setPool({ getConnection: async () => connection, execute: async () => [[], []] });
+  setMockPoolWithActiveUsers(db, { getConnection: async () => connection, execute: async () => [[], []] });
 
   const server = http.createServer(app);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -114,7 +115,7 @@ test('Phase 11: adding search tracks to playlists is permission-checked and idem
 });
 
 test('Phase 11: private playlist isolation, source ownership, and idempotent import replay', async () => {
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     execute: async (sql, params = []) => {
       const q = sql.replace(/\s+/g, ' ').trim();
       if (q.includes('SELECT playlist_id, owner_id, title, description, playlist_type')) {

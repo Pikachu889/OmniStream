@@ -3,8 +3,39 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
 const { assertPersistentStorageConfigured } = require('../../src/backend/services/mediaStorage');
+const { createRateLimiter } = require('../../src/backend/middleware/rateLimit');
+
+test('rate limiter uses its default for invalid configuration instead of silently disabling limits', () => {
+  const previousMax = process.env.RATE_LIMIT_MAX;
+  process.env.RATE_LIMIT_MAX = 'not-a-number';
+  const limiter = createRateLimiter({ max: 1 });
+  let nextCalls = 0;
+  function makeResponse() {
+    return {
+      headers: {},
+      setHeader(name, value) { this.headers[name] = value; },
+      status(code) { this.statusCode = code; return this; },
+      json(body) { this.body = body; return this; },
+    };
+  }
+  try {
+    const req = { ip: 'invalid-config-test', socket: { remoteAddress: '127.0.0.1' } };
+    const first = makeResponse();
+    limiter(req, first, () => { nextCalls += 1; });
+    const second = makeResponse();
+    limiter(req, second, () => { nextCalls += 1; });
+
+    assert.equal(first.statusCode, undefined);
+    assert.equal(second.statusCode, 429);
+    assert.equal(nextCalls, 1);
+  } finally {
+    if (previousMax === undefined) delete process.env.RATE_LIMIT_MAX;
+    else process.env.RATE_LIMIT_MAX = previousMax;
+  }
+});
 
 test('Phase 12: CORS allow-list, security headers, health checks, rate limit, and Vercel storage guard', async () => {
   const prevOrigins = process.env.ALLOWED_ORIGINS;
@@ -13,7 +44,7 @@ test('Phase 12: CORS allow-list, security headers, health checks, rate limit, an
   process.env.RATE_LIMIT_MAX = '3';
 
   let dbHealthy = true;
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     execute: async (sql) => {
       if (sql.includes('SELECT 1')) {
         if (!dbHealthy) throw new Error('DB down');

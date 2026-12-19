@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
 const { signToken } = require('../../src/backend/middleware/auth');
 const { encryptToken } = require('../../src/backend/services/tokenCrypto');
@@ -67,7 +68,7 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
     release: () => {},
   };
 
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     getConnection: async () => mockConn,
     execute: async (sql, params = []) => {
       const q = sql.replace(/\s+/g, ' ').trim();

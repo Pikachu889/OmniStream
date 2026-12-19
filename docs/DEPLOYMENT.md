@@ -72,7 +72,7 @@
 ## 4. Environment Secrets & CORS
 1. Rotate `AUTH_SECRET` and `TOKEN_ENCRYPTION_KEY` (32+ random bytes each). Never reuse development secrets or commit `.env`.
 2. Set `ALLOWED_ORIGINS` to your exact HTTPS frontend domain(s), e.g. `https://omnistream.vercel.app`.
-3. Configure `RATE_LIMIT_MAX=120` (per-IP requests/minute) and monitor `/api/health` (DB connectivity) + `/api/health/live` (container liveness).
+3. Configure `RATE_LIMIT_MAX=120` (per-IP requests/minute) and monitor `/api/health` (DB connectivity) + `/api/health/live` (container liveness). The built-in limiter is process-local; use shared gateway/ingress limits as well when running multiple backend instances.
 4. Configure Cloudflare Turnstile with the site key from the same widget as the backend secret:
    - Set `VITE_TURNSTILE_SITE_KEY` in the frontend build environment and `TURNSTILE_SECRET_KEY` on the backend.
    - Set `TURNSTILE_ALLOWED_HOSTNAMES` to the exact hostnames returned by Turnstile Siteverify, comma-separated without schemes, ports, or paths (for example `omni-stream.live,www.omni-stream.live`).

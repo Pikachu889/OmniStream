@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
 const { signToken } = require('../../src/backend/middleware/auth');
 const {
@@ -92,7 +93,7 @@ test('Phase 9: POST /api/catalog/save records Source_Provenance and deduplicates
     release: () => {},
   };
 
-  db.setPool({ getConnection: async () => mockConn });
+  setMockPoolWithActiveUsers(db, { getConnection: async () => mockConn });
 
   const server = http.createServer(app);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

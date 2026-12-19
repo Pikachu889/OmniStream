@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const {
   enrichTrackGenre,
   lookupMusicBrainzGenre,
@@ -14,7 +15,7 @@ test('MusicBrainz genre lookup is disabled without a configured contact', async 
   global.fetch = async () => {
     throw new Error('MusicBrainz must not be called without a contact');
   };
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     execute: async () => {
       databaseCalls += 1;
       return [[], []];
@@ -67,7 +68,7 @@ test('confident MusicBrainz match replaces an unknown stored genre and records p
     },
   };
 
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     getConnection: async () => connection,
     execute: async (sql, params = []) => {
       const query = sql.replace(/\s+/g, ' ').trim();

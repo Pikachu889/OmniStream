@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
 const { signToken } = require('../../src/backend/middleware/auth');
 const { ProviderError, requestProviderJson } = require('../../src/backend/providers/baseAdapter');
@@ -411,7 +412,7 @@ test('Phase 16: 429 quota/rate-limit handling honors Retry-After and never retri
 
 test('Phase 16: PKCE verifiers are encrypted, one-time, and expire via the persistent store', async () => {
   const mock = createOAuthDbMock();
-  db.setPool({ execute: mock.execute });
+  setMockPoolWithActiveUsers(db, { execute: mock.execute });
 
   const nonce = 'nonce-persist-1';
   const verifier = 'verifier-value-that-must-be-encrypted-1234567890';
@@ -454,7 +455,7 @@ test('Phase 16: PKCE verifiers are encrypted, one-time, and expire via the persi
 
 test('Phase 16: OAuth callback returns frontend HTML messages, stores tokens, and rejects replay/expired state', async () => {
   const mock = createOAuthDbMock();
-  db.setPool({ execute: mock.execute });
+  setMockPoolWithActiveUsers(db, { execute: mock.execute });
   const originalFetch = global.fetch;
   const frontendOrigin = 'https://omnistream.vercel.app';
   const accessToken = 'sp_access_secret_value';
@@ -552,7 +553,7 @@ test('Phase 16: OAuth callback returns frontend HTML messages, stores tokens, an
 
 test('Phase 16: callback 403 allowlist failure posts sanitized error guidance to the frontend', async () => {
   const mock = createOAuthDbMock();
-  db.setPool({ execute: mock.execute });
+  setMockPoolWithActiveUsers(db, { execute: mock.execute });
   const originalFetch = global.fetch;
   const frontendOrigin = 'https://omnistream.vercel.app';
 
@@ -607,7 +608,7 @@ test('Phase 16: callback 403 allowlist failure posts sanitized error guidance to
 
 test('Phase 16: catalog search surfaces YouTube timeout classification without breaking local results', async () => {
   const originalFetch = global.fetch;
-  db.setPool({ execute: async () => [[], []] });
+  setMockPoolWithActiveUsers(db, { execute: async () => [[], []] });
 
   await withServerEnv({
     YOUTUBE_API_KEY: 'yt_key',

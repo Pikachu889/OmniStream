@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
 const { signToken } = require('../../src/backend/middleware/auth');
 const { encryptToken, decryptToken } = require('../../src/backend/services/tokenCrypto');
@@ -43,7 +44,7 @@ test('Phase 5: real OAuth callback, token encryption at rest, refresh, and disco
   const savedConnections = new Map();
   const pkceStates = new Map();
 
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     execute: async (sql, params = []) => {
       const q = sql.replace(/\s+/g, ' ').trim();
       if (q.startsWith('DELETE FROM OAuth_PKCE_States WHERE expires_at')) {

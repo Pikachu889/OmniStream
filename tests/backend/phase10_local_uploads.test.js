@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
 const { signToken } = require('../../src/backend/middleware/auth');
 const { cleanupOrphanFiles } = require('../../src/backend/services/mediaStorage');
@@ -58,7 +59,7 @@ test('Phase 10: local audio upload, rights check, range streaming, ownership, an
     release: () => {},
   };
 
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     getConnection: async () => mockConn,
     execute: async (sql, params = []) => {
       const q = sql.replace(/\s+/g, ' ').trim();

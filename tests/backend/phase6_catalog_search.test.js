@@ -3,13 +3,14 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
 const { resetDsaRegistry } = require('../../src/backend/services/dsaRegistry');
 
 test('Phase 6: GET /api/catalog/search combines local + live providers, handles partial outages, and caches', async () => {
   resetDsaRegistry();
 
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     execute: async (sql) => {
       const q = sql.replace(/\s+/g, ' ').trim();
       if (q.includes('FROM Master_Tracks mt') && !q.includes('LIKE ?')) {
@@ -189,7 +190,7 @@ test('Phase 6: GET /api/catalog/search combines local + live providers, handles 
 });
 
 test('GET /api/catalog/artists includes artists from the global MusicBrainz catalog', async () => {
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     execute: async (sql, params = []) => {
       const query = sql.replace(/\s+/g, ' ').trim();
       if (query.includes('FROM Artists') && query.includes('WHERE ? =')) {

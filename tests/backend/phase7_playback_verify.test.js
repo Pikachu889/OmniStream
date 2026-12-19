@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
 const { signToken } = require('../../src/backend/middleware/auth');
 const { resetDsaRegistry } = require('../../src/backend/services/dsaRegistry');
@@ -48,7 +49,7 @@ test('Phase 7: POST /api/tracks/:id/verify updates availability and rejects low-
   resetDsaRegistry();
   const availabilityUpdates = [];
 
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     execute: async (sql, params = []) => {
       const q = sql.replace(/\s+/g, ' ').trim();
       if (q.includes('SELECT source_id, master_track_id, platform, external_track_id, stream_uri')) {
@@ -74,8 +75,11 @@ test('Phase 7: POST /api/tracks/:id/verify updates availability and rejects low-
           [],
         ];
       }
+      if (q.includes("SELECT 1 FROM Users WHERE user_id = ? AND role = 'Admin' AND account_status = 'Active'")) {
+        return params[0] === 5 ? [[{ 1: 1 }], []] : [[], []];
+      }
       if (q.startsWith('UPDATE Platform_Sources SET is_available')) {
-        availabilityUpdates.push({ source_id: params[1], is_available: params[0] });
+        availabilityUpdates.push({ source_id: params[2], is_available: params[0] });
         return [{ affectedRows: 1 }, []];
       }
       if (q.includes('SELECT match_confidence FROM Track_Fallbacks')) {

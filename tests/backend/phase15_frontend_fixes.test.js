@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
 const { signToken } = require('../../src/backend/middleware/auth');
 const { resetDsaRegistry } = require('../../src/backend/services/dsaRegistry');
@@ -143,7 +144,7 @@ test('Phase 15: catalog search includes only the signed-in user\'s own uploaded 
     }
     return [[], []];
   };
-  db.setPool({ execute: handleQuery, query: handleQuery });
+  setMockPoolWithActiveUsers(db, { execute: handleQuery, query: handleQuery });
 
   const ownerToken = signToken({ user_id: 7, username: 'owner', role: 'Creator' });
   const otherToken = signToken({ user_id: 8, username: 'other', role: 'Listener' });
@@ -244,7 +245,7 @@ test('Phase 15: legacy search filters other users\' uploads from trie and DB res
     }
     return [[], []];
   };
-  db.setPool({ execute: handleQuery, query: handleQuery });
+  setMockPoolWithActiveUsers(db, { execute: handleQuery, query: handleQuery });
 
   const ownerToken = signToken({ user_id: 7, username: 'owner', role: 'Creator' });
   const otherToken = signToken({ user_id: 8, username: 'other', role: 'Listener' });
@@ -336,7 +337,7 @@ test('Phase 15: playlist and saved-track APIs expose album and artist artwork', 
     }
     return [[], []];
   };
-  db.setPool({ execute: handleQuery, query: handleQuery });
+  setMockPoolWithActiveUsers(db, { execute: handleQuery, query: handleQuery });
 
   const token = signToken({ user_id: 1, username: 'owner', role: 'Creator' });
 

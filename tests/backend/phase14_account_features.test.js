@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 
 const db = require('../../src/backend/config/db');
+const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
 const { signToken } = require('../../src/backend/middleware/auth');
 
@@ -27,7 +28,7 @@ test('Phase 14: listening history ownership, recent stats, and account deletion 
     release: () => {},
   };
 
-  db.setPool({
+  setMockPoolWithActiveUsers(db, {
     getConnection: async () => connection,
     execute: async (sql, params = []) => {
       const query = sql.replace(/\s+/g, ' ').trim();

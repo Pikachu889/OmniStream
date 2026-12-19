@@ -7,7 +7,7 @@ OmniStream is a relational cross-platform audio aggregator built for **Database 
 ## Tech Stack
 - **Database:** MySQL 8.0+ (17-table 3NF schema, raw parameterized SQL via `mysql2`, triggers, stored procedures, `COMMIT`/`ROLLBACK` transactions)
 - **DSA Engine:** Pure from-scratch JavaScript modules in `src/dsa/` (`TrieSearch`, `LRUCache`, `BlendGraph`, `SmartShuffleHeap`)
-- **Backend:** Node.js + Express (`src/backend/`)
+- **Backend:** Node.js 20+ + Express (`src/backend/`)
 - **Frontend:** React + Vite + Tailwind CSS (`client/`)
 
 ---
