@@ -187,3 +187,67 @@ test('Phase 6: GET /api/catalog/search combines local + live providers, handles 
     });
   }
 });
+
+test('GET /api/catalog/artists includes artists from the global MusicBrainz catalog', async () => {
+  db.setPool({
+    execute: async (sql, params = []) => {
+      const query = sql.replace(/\s+/g, ' ').trim();
+      if (query.includes('FROM Artists') && query.includes('WHERE ? =')) {
+        return params[0] === 'Pinegrove'
+          ? [[{ artist_id: 7, name: 'Pinegrove', image_url: null }], []]
+          : [[], []];
+      }
+      if (query.includes('FROM Artists WHERE LOWER(name) = LOWER(?)')) return [[], []];
+      if (query.startsWith('INSERT INTO Artists')) return [{ insertId: 29 }, []];
+      throw new Error(`Unexpected database query: ${query}`);
+    },
+    getConnection: async () => ({
+      execute: async (sql) => {
+        if (sql.includes('UPDATE MusicBrainz_Rate_Limit')) return [[], []];
+        if (sql.includes('SELECT GREATEST(TIMESTAMPDIFF')) return [[{ wait_microseconds: 0 }], []];
+        throw new Error(`Unexpected rate-limit query: ${sql}`);
+      },
+      beginTransaction: async () => {},
+      commit: async () => {},
+      rollback: async () => {},
+      release: () => {},
+    }),
+  });
+
+  const originalFetch = global.fetch;
+  let musicBrainzUrl = '';
+  global.fetch = async (url, options) => {
+    const target = String(url);
+    if (target.startsWith('http://127.0.0.1:')) return originalFetch(url, options);
+    musicBrainzUrl = target;
+    if (new URL(target).searchParams.get('query') === 'artist:"Pinegrove"') {
+      return new Response('{}', { status: 503 });
+    }
+    return new Response(JSON.stringify({
+      artists: [{ id: 'mbid-bayaan', name: 'Bayaan', score: 100 }],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const response = await originalFetch(`${baseUrl}/api/catalog/artists?q=Bayaan&limit=15`);
+    assert.equal(response.status, 200);
+    const body = await response.json();
+
+    assert.equal(body.global_search_status, 'available');
+    assert.deepEqual(body.artists, [{ artist_id: 29, name: 'Bayaan', image_url: null }]);
+    assert.equal(new URL(musicBrainzUrl).pathname, '/ws/2/artist');
+    assert.equal(new URL(musicBrainzUrl).searchParams.get('query'), 'artist:"Bayaan"');
+
+    const fallbackResponse = await originalFetch(`${baseUrl}/api/catalog/artists?q=Pinegrove&limit=15`);
+    const fallbackBody = await fallbackResponse.json();
+    assert.equal(fallbackBody.global_search_status, 'unavailable');
+    assert.deepEqual(fallbackBody.artists, [{ artist_id: 7, name: 'Pinegrove', image_url: null }]);
+  } finally {
+    global.fetch = originalFetch;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

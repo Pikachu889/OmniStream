@@ -25,6 +25,7 @@ export default function GuestArtistPicker({ auth, onPlayTrack, onCatalogSearch, 
   const [searching, setSearching] = useState(false);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
   const [error, setError] = useState('');
+  const [globalSearchStatus, setGlobalSearchStatus] = useState('idle');
   const [mergeBusy, setMergeBusy] = useState(false);
   const [merged, setMerged] = useState(false);
   const [activeResult, setActiveResult] = useState(0);
@@ -37,17 +38,40 @@ export default function GuestArtistPicker({ auth, onPlayTrack, onCatalogSearch, 
     if (!query.trim()) {
       setResults([]);
       setActiveResult(0);
+      setSearching(false);
+      setError('');
+      setGlobalSearchStatus('idle');
       return undefined;
     }
     let cancelled = false;
+    const controller = new AbortController();
+    setResults([]);
+    setActiveResult(0);
+    setSearching(false);
+    setError('');
+    setGlobalSearchStatus('searching');
     const timer = window.setTimeout(() => {
       setSearching(true);
-      fetchArtists(query.trim(), 15)
-        .then((data) => { if (!cancelled) setResults(data.artists || []); })
-        .catch((err) => { if (!cancelled) setError(err.message || 'Artist search is unavailable.'); })
+      fetchArtists(query.trim(), 15, { signal: controller.signal })
+        .then((data) => {
+          if (!cancelled) {
+            setResults(data.artists || []);
+            setGlobalSearchStatus(data.global_search_status || 'available');
+          }
+        })
+        .catch((err) => {
+          if (!cancelled && err.name !== 'AbortError') {
+            setError(err.message || 'Artist search is unavailable.');
+            setGlobalSearchStatus('unavailable');
+          }
+        })
         .finally(() => { if (!cancelled) setSearching(false); });
-    }, 250);
-    return () => { cancelled = true; window.clearTimeout(timer); };
+    }, 500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [query]);
 
   useEffect(() => {
@@ -161,6 +185,15 @@ export default function GuestArtistPicker({ auth, onPlayTrack, onCatalogSearch, 
             <p className="field-hint">Use ↑/↓ to move through results, Enter to select, or tap an artist.</p>
           </div>
           {searching && <p role="status" className="field-hint">Searching artists…</p>}
+          {!searching && query.trim().length === 1 && results.length === 0 && (
+            <p role="status" className="field-hint">Enter at least two characters to search the global artist database.</p>
+          )}
+          {!searching && !error && globalSearchStatus === 'unavailable' && (
+            <p role="status" className="field-hint">The global artist database is unavailable; showing matching OmniStream artists.</p>
+          )}
+          {!searching && globalSearchStatus === 'available' && query.trim() && results.length === 0 && !error && (
+            <p role="status" className="field-hint">No artists found in the global artist database.</p>
+          )}
           {results.length > 0 && (
             <ul id="guest-artist-results" className="result-list" role="listbox" aria-label="Artist search results">
               {results.map((artist, index) => {

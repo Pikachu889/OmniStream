@@ -55,8 +55,8 @@ export function resendRegistrationCode(challengeId) {
   });
 }
 
-export function fetchArtists(query = '', limit = 30) {
-  return request(`/api/catalog/artists?q=${encodeURIComponent(query)}&limit=${limit}`);
+export function fetchArtists(query = '', limit = 30, options = {}) {
+  return request(`/api/catalog/artists?q=${encodeURIComponent(query)}&limit=${limit}`, options);
 }
 
 export function fetchArtistSuggestions(artistIds) {

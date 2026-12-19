@@ -6,6 +6,7 @@ const { ADAPTERS, normalizeArtworkUrl } = require('../providers');
 const { optionalAuth, requireAuth } = require('../middleware/auth');
 const { findBestCandidateMatch } = require('../services/trackMatcher');
 const { verifyPlatformSourceRow } = require('../services/playbackResolver');
+const { searchMusicBrainzArtists } = require('../services/musicBrainzService');
 
 const router = express.Router();
 
@@ -54,7 +55,7 @@ router.get('/artists', async (req, res, next) => {
     const query = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80) : '';
     const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 50);
     const search = `%${query.replace(/[\\%_]/g, '\\$&')}%`;
-    const artists = await db.query(
+    const localArtists = await db.query(
       `SELECT artist_id, name, image_url
        FROM Artists
        WHERE ? = '' OR name LIKE ?
@@ -62,7 +63,49 @@ router.get('/artists', async (req, res, next) => {
        LIMIT ?`,
       [query, search, limit]
     );
-    return res.json({ artists });
+    const artists = [];
+    const seenNames = new Set();
+    let globalSearchStatus = query.length >= 2 ? 'available' : 'not_searched';
+
+    if (query.length >= 2) {
+      try {
+        const globalArtists = await searchMusicBrainzArtists(query, limit);
+        for (const match of globalArtists) {
+          const key = match.name.toLocaleLowerCase();
+          if (seenNames.has(key)) continue;
+          seenNames.add(key);
+
+          let artist = localArtists.find((item) => String(item.name || '').toLocaleLowerCase() === key);
+          if (!artist) {
+            const existing = await db.query(
+              `SELECT artist_id, name, image_url FROM Artists WHERE LOWER(name) = LOWER(?) LIMIT 1`,
+              [match.name]
+            );
+            artist = existing[0];
+          }
+          if (!artist) {
+            const created = await db.query(
+              `INSERT INTO Artists (name, is_verified) VALUES (?, FALSE)`,
+              [match.name]
+            );
+            artist = { artist_id: created.insertId, name: match.name, image_url: null };
+          }
+          artists.push(artist);
+        }
+      } catch (error) {
+        globalSearchStatus = 'unavailable';
+        console.warn('[musicbrainz-artist-search]', error.status || error.name || 'error');
+      }
+    }
+
+    for (const artist of localArtists) {
+      const key = String(artist.name || '').toLocaleLowerCase();
+      if (seenNames.has(key)) continue;
+      seenNames.add(key);
+      artists.push(artist);
+    }
+
+    return res.json({ artists: artists.slice(0, limit), global_search_status: globalSearchStatus });
   } catch (error) {
     next(error);
   }

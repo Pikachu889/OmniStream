@@ -129,6 +129,41 @@ async function fetchRecording(query) {
   }
 }
 
+async function searchMusicBrainzArtists(query, limit = 30) {
+  const cleanQuery = String(query || '').trim().slice(0, 80);
+  if (cleanQuery.length < 2) return [];
+
+  await reserveGlobalRequestSlot();
+  const contact = String(process.env.MUSICBRAINZ_CONTACT || '').trim();
+  const userAgent = contact
+    ? `OmniStream/1.0 (https://omni-stream.live; contact: ${contact})`
+    : 'OmniStream/1.0 (https://omni-stream.live)';
+  const escapedQuery = cleanQuery.replace(/["\\]/g, '\\$&');
+  const url = `https://musicbrainz.org/ws/2/artist?query=${encodeURIComponent(`artist:"${escapedQuery}"`)}&fmt=json&limit=${Math.min(Math.max(Number(limit) || 30, 1), 50)}`;
+  const response = await fetch(url, {
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': userAgent,
+    },
+    signal: AbortSignal.timeout(3500),
+  });
+  if (!response.ok) {
+    const error = new Error(`MusicBrainz artist search returned ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+  const data = await response.json();
+  if (!Array.isArray(data.artists)) {
+    throw new Error('MusicBrainz artist search returned an invalid response');
+  }
+  return data.artists
+    .map((artist) => ({
+      mbid: String(artist.id || '').slice(0, 64),
+      name: String(artist.name || '').trim().slice(0, 150),
+    }))
+    .filter((artist) => artist.mbid && artist.name);
+}
+
 async function lookupMusicBrainzGenre(metadata = {}) {
   const isrc = String(metadata.isrc || '').trim();
   const title = String(metadata.title || '').trim();
@@ -220,6 +255,7 @@ module.exports = {
   chooseGenre,
   lookupMusicBrainzGenre,
   enrichTrackGenre,
+  searchMusicBrainzArtists,
   scheduleTrackGenreEnrichment,
   reserveGlobalRequestSlot,
 };
