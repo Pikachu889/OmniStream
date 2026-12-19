@@ -104,6 +104,7 @@ async function lookupMusicBrainzByIsrc(isrc) {
 
 module.exports = {
   normalizeText,
+  tokenOverlapRatio,
   scoreCandidate,
   findBestCandidateMatch,
   lookupMusicBrainzByIsrc,

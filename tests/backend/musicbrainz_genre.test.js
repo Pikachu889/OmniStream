@@ -47,7 +47,8 @@ test('confident MusicBrainz match replaces an unknown stored genre and records p
         id: 'musicbrainz-recording-id',
         score: 100,
         title: 'Genre Test Song',
-        isrcs: ['TEST12345678'],
+        'artist-credit': [{ name: 'Test Artist' }],
+        length: 180_000,
         genres: [{ name: 'Indie Rock', count: 8 }],
       }],
     }), { status: 200 });
@@ -84,7 +85,6 @@ test('confident MusicBrainz match replaces an unknown stored genre and records p
 
   try {
     const result = await enrichTrackGenre(991, {
-      isrc: 'TEST12345678',
       title: 'Genre Test Song',
       artists: ['Test Artist'],
       duration_ms: 180_000,
