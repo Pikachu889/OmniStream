@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { motion } from 'motion/react';
 import {
   fetchPlaylistDetail,
   fetchPlaylists,
@@ -727,7 +728,7 @@ export default function App() {
           onImport={() => openSyncModal('import')}
         />
 
-        <main className="center-stage">
+        <motion.main className="center-stage" layoutScroll>
           {activeView === 'home' && (
             <HomeView
               auth={auth}
@@ -839,7 +840,7 @@ export default function App() {
               token={authToken}
             />
           )}
-        </main>
+        </motion.main>
 
         <NowPlayingPanel
           mode={rightPanelMode}

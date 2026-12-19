@@ -362,8 +362,9 @@
   background: var(--color-hover);
 }
 .search-field:focus-within {
-  border-color: var(--color-paper);
+  border-color: var(--color-signal);
   background: var(--color-hover);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-signal) 28%, transparent);
 }
 .search-icon {
   flex: 0 0 auto;
@@ -547,6 +548,43 @@
   padding: 0.85rem 0.9rem;
   font-size: 0.8rem;
   color: var(--color-secondary);
+}
+.search-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  padding: 0.2rem 0.9rem 0.45rem;
+}
+.search-skeleton-row,
+.search-result-skeleton-row {
+  display: grid;
+  grid-template-columns: 2rem minmax(0, 1fr) 3.4rem;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.55rem 0;
+}
+.search-skeleton-mark {
+  width: 2rem;
+  height: 2rem;
+  border-radius: 999px;
+}
+.search-skeleton-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+}
+.search-skeleton-time {
+  width: 100%;
+  height: 0.55rem;
+  justify-self: end;
+}
+.search-result-skeleton {
+  padding: 0 0.75rem;
+}
+.search-result-skeleton-row {
+  grid-template-columns: 2.25rem minmax(0, 1fr) 4rem;
+  padding: 0.65rem 0;
 }
 
 /* -------------------------------------------------------- Center Views */

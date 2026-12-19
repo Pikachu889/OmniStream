@@ -1,3 +1,4 @@
+import { motion, useReducedMotion } from 'motion/react';
 import { PlaylistMosaic } from './ui/TrackArtwork';
 import TrackArtwork from './ui/TrackArtwork';
 import ContextMenu from './ui/ContextMenu';
@@ -19,6 +20,11 @@ import {
   playlistTypeLabel,
 } from '../lib/format';
 
+const ROW_TRANSITION = {
+  duration: 0.26,
+  ease: [0.22, 1, 0.36, 1],
+};
+
 export default function PlaylistView({
   playlist,
   loading,
@@ -35,6 +41,8 @@ export default function PlaylistView({
   onSelectArtist,
   onBackToLibrary,
 }) {
+  const reduceMotion = useReducedMotion();
+
   if (loading && !playlist) {
     return (
       <div className="center-inner">
@@ -119,6 +127,9 @@ export default function PlaylistView({
             {' · '}
             {isShuffled ? 'Smart shuffled' : 'Playlist order'}
           </p>
+          <p className="visually-hidden" role="status" aria-live="polite">
+            {isShuffled ? 'Playlist reordered with Smart Shuffle.' : ''}
+          </p>
 
           <div className="playlist-split-actions">
             <button
@@ -179,8 +190,10 @@ export default function PlaylistView({
                   const artists = displayArtists(track.artists);
                   const primaryArtist = artists.split(',')[0].trim();
                   return (
-                    <li
-                      key={`${track.master_track_id}-${track.order_index ?? trackIndex}`}
+                    <motion.li
+                      layout={reduceMotion ? false : 'position'}
+                      transition={reduceMotion ? { duration: 0 } : ROW_TRANSITION}
+                      key={track.master_track_id}
                       className={`track-row playlist-split-row ${isActive ? 'is-active' : ''}`}
                     >
                       <div className="track-index-cell">
@@ -262,7 +275,7 @@ export default function PlaylistView({
                           },
                         ]}
                       />
-                    </li>
+                    </motion.li>
                   );
                 })}
               </ol>

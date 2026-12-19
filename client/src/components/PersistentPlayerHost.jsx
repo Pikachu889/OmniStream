@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { providerLabel } from './ui/ProviderMark';
+import SignalLoader from './ui/SignalLoader';
 import { AlertIcon, MusicIcon } from './ui/Icons';
 
 let spotifyApiPromise;
@@ -634,9 +635,8 @@ export default function PersistentPlayerHost({
 
   if (loading && !stream) {
     return (
-      <div className="flex items-center gap-2 py-4 text-xs text-muted" role="status" aria-live="polite">
-        <span className="spinner" aria-hidden="true" />
-        Resolving a source for this track…
+      <div className="persistent-loading">
+        <SignalLoader label="Resolving a source for this track…" />
       </div>
     );
   }

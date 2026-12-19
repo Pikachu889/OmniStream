@@ -272,9 +272,23 @@ export default function SearchBar({
       {open && (
         <div id={resultsId} role="listbox" className="search-results">
           {loading && (
-            <div role="status" aria-live="polite" className="search-status">
-              Searching catalogs…
-            </div>
+            <>
+              <div role="status" aria-live="polite" className="visually-hidden">
+                Searching catalogs…
+              </div>
+              <div className="search-skeleton" aria-hidden="true">
+                {[0, 1, 2].map((row) => (
+                  <div key={row} className="search-skeleton-row">
+                    <span className="skeleton search-skeleton-mark" />
+                    <span className="search-skeleton-lines">
+                      <span className="skeleton skeleton-line" style={{ width: `${58 + row * 9}%` }} />
+                      <span className="skeleton skeleton-line" style={{ width: `${34 + row * 7}%` }} />
+                    </span>
+                    <span className="skeleton search-skeleton-time" />
+                  </div>
+                ))}
+              </div>
+            </>
           )}
 
           {!loading && error && (

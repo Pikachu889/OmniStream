@@ -86,7 +86,6 @@ select.field {
   border-radius: 8px;
   background: var(--color-surface);
   box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55);
-  animation: dialog-in 150ms ease-out;
 }
 .dialog-panel-wide {
   max-width: 62rem;
@@ -148,17 +147,6 @@ select.field {
   flex: 0 0 auto;
   margin-top: 0.1rem;
   color: var(--color-signal);
-}
-
-@keyframes dialog-in {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 .form-stack {

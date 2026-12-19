@@ -125,6 +125,26 @@ export default function SearchResultsView({
             </div>
           )}
 
+          {loading && !error && (
+            <>
+              <p className="visually-hidden" role="status" aria-live="polite">
+                Searching local index and live services…
+              </p>
+              <div className="search-result-list search-result-skeleton mt-4" aria-hidden="true">
+                {[0, 1, 2, 3, 4].map((row) => (
+                  <div key={row} className="search-result-skeleton-row">
+                    <span className="skeleton search-skeleton-mark" />
+                    <span className="search-skeleton-lines">
+                      <span className="skeleton skeleton-line" style={{ width: `${44 + row * 7}%` }} />
+                      <span className="skeleton skeleton-line" style={{ width: `${28 + row * 5}%` }} />
+                    </span>
+                    <span className="skeleton search-skeleton-time" />
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
           {!loading && !error && (
             <>
               <div className="library-toolbar">

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { motion, useReducedMotion } from 'motion/react';
 import PersistentPlayerHost from './PersistentPlayerHost';
 import ProviderMark, { providerLabel } from './ui/ProviderMark';
 import TrackArtwork from './ui/TrackArtwork';
@@ -13,6 +14,10 @@ import { displayArtists } from '../lib/format';
 import { getTrackKey } from '../lib/queue';
 
 const SOURCE_PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload'];
+const ROW_TRANSITION = {
+  duration: 0.24,
+  ease: [0.22, 1, 0.36, 1],
+};
 
 export default function NowPlayingPanel({
   mode,
@@ -40,6 +45,7 @@ export default function NowPlayingPanel({
   onPlaybackStateChange,
 }) {
   const [notesOpen, setNotesOpen] = useState(false);
+  const reduceMotion = useReducedMotion();
 
   const isClosed = mode === 'closed' && !expanded;
   const showNowPlaying = mode === 'now-playing' || expanded;
@@ -114,7 +120,7 @@ export default function NowPlayingPanel({
         </div>
       </div>
 
-      <div className="right-panel-scroll">
+      <motion.div className="right-panel-scroll" layoutScroll>
         {/* Single persistent player container: hidden via CSS when viewing Queue or closed so iframe/audio never unmounts */}
         <div
           className={`np-stage-slot ${showNowPlaying ? '' : 'is-hidden'}`.trim()}
@@ -260,7 +266,9 @@ export default function NowPlayingPanel({
                   const item = entry.track;
                   const itemArtists = displayArtists(item.artists);
                   return (
-                    <li
+                    <motion.li
+                      layout={reduceMotion ? false : 'position'}
+                      transition={reduceMotion ? { duration: 0 } : ROW_TRANSITION}
                       key={`${entry.uid}-${getTrackKey(item)}`}
                       className={`queue-row ${isCurrent ? 'is-current' : ''}`}
                     >
@@ -294,14 +302,14 @@ export default function NowPlayingPanel({
                       >
                         <TrashIcon width={13} height={13} />
                       </button>
-                    </li>
+                    </motion.li>
                   );
                 })}
               </ol>
             )}
           </div>
         )}
-      </div>
+      </motion.div>
     </aside>
   );
 }
