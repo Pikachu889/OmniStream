@@ -55,6 +55,20 @@ export function resendRegistrationCode(challengeId) {
   });
 }
 
+export function verifyLoginCode(challengeId, code) {
+  return request('/api/auth/login/verify', {
+    method: 'POST',
+    body: JSON.stringify({ challenge_id: challengeId, code }),
+  });
+}
+
+export function resendLoginCode(challengeId) {
+  return request('/api/auth/login/resend', {
+    method: 'POST',
+    body: JSON.stringify({ challenge_id: challengeId }),
+  });
+}
+
 export function fetchArtists(query = '', limit = 30, options = {}) {
   return request(`/api/catalog/artists?q=${encodeURIComponent(query)}&limit=${limit}`, options);
 }

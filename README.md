@@ -32,6 +32,7 @@ Key variables:
 - `DB_SSL=true` — enable TLS for managed MySQL; `DB_SSL_CA=/path/to/ca.pem` verifies against the provider's CA bundle (recommended for AWS RDS, Aiven, etc.). `DB_SSL_REJECT_UNAUTHORIZED=false` exists only for local/self-signed development.
 - `AUTH_SECRET` — HMAC-SHA256 signing secret for user/OAuth state tokens
 - `TOKEN_ENCRYPTION_KEY` — Secret used to derive the AES-256-GCM key for encrypting OAuth tokens in `Connected_Accounts`
+- `VITE_TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, and `TURNSTILE_ALLOWED_HOSTNAMES` — Cloudflare Turnstile site/secret pair and exact comma-separated frontend hostnames
 - `STORAGE_BACKEND=local|s3` — `s3` requires `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, plus `S3_REGION` (default `us-east-1`) and optional `S3_ENDPOINT` for S3-compatible services (Cloudflare R2, MinIO, Backblaze B2, etc.)
 
 ### 3. Provider OAuth Credentials (Optional — Phase 5)

@@ -39,26 +39,32 @@ function createMailer({ env = process.env, transportFactory = nodemailer.createT
     return transport;
   }
 
-  async function sendRegistrationOtp({ to, code }) {
+  async function sendOtp({ to, code, purpose }) {
     const config = parseSmtpConfig(env);
+    const isLogin = purpose === 'login';
+    const subject = isLogin ? 'Your OmniStream sign-in code' : 'Your OmniStream verification code';
+    const description = isLogin ? 'sign-in' : 'registration';
     try {
       await getTransport().sendMail({
         from: config.from,
         to,
-        subject: 'Your OmniStream verification code',
-        text: `Your OmniStream registration code is ${code}. It expires in 10 minutes. If you did not request this, you can ignore this email.`,
-        html: `<p>Your OmniStream registration code is:</p><p style="font-size:24px;font-weight:700;letter-spacing:0.2em">${String(code).replace(/[^0-9]/g, '')}</p><p>It expires in 10 minutes. If you did not request this, you can ignore this email.</p>`,
+        subject,
+        text: `Your OmniStream ${description} code is ${code}. It expires in 10 minutes. If you did not request this, you can ignore this email.`,
+        html: `<p>Your OmniStream ${description} code is:</p><p style="font-size:24px;font-weight:700;letter-spacing:0.2em">${String(code).replace(/[^0-9]/g, '')}</p><p>It expires in 10 minutes. If you did not request this, you can ignore this email.</p>`,
       });
     } catch {
       // Do not leak SMTP host responses, credentials, or message content.
-      const error = new Error('Verification email could not be sent. Please retry later.');
+      const error = new Error('Email code could not be sent. Please retry later.');
       error.name = 'MailDeliveryError';
       error.statusCode = 503;
       throw error;
     }
   }
 
-  return { sendRegistrationOtp };
+  return {
+    sendRegistrationOtp: ({ to, code }) => sendOtp({ to, code, purpose: 'registration' }),
+    sendLoginOtp: ({ to, code }) => sendOtp({ to, code, purpose: 'login' }),
+  };
 }
 
 const defaultMailer = createMailer();
@@ -68,4 +74,5 @@ module.exports = {
   parseSmtpConfig,
   createMailer,
   sendRegistrationOtp: defaultMailer.sendRegistrationOtp,
+  sendLoginOtp: defaultMailer.sendLoginOtp,
 };

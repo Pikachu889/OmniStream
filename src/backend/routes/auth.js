@@ -8,7 +8,14 @@ const {
   requireAuth,
 } = require('../middleware/auth');
 const { verifyTurnstile } = require('../services/turnstileService');
-const { startRegistration, resendRegistrationCode, verifyRegistrationCode } = require('../services/registrationOtp');
+const {
+  startRegistration,
+  startLoginCode,
+  resendRegistrationCode,
+  resendLoginCode,
+  verifyRegistrationCode,
+  verifyLoginCode,
+} = require('../services/registrationOtp');
 const { encryptToken, decryptToken } = require('../services/tokenCrypto');
 const { deleteMediaFile } = require('../services/mediaStorage');
 const {
@@ -78,6 +85,30 @@ router.post('/register/resend', async (req, res, next) => {
   }
 });
 
+router.post('/login/verify', async (req, res, next) => {
+  try {
+    const result = await verifyLoginCode({
+      challengeId: req.body?.challenge_id,
+      code: req.body?.code,
+      ip: req.ip,
+    });
+    return res.json(result);
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });
+    next(err);
+  }
+});
+
+router.post('/login/resend', async (req, res, next) => {
+  try {
+    const result = await resendLoginCode({ challengeId: req.body?.challenge_id, ip: req.ip });
+    return res.json({ ...result, message: 'If the sign-in request is active, a new code has been sent.' });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message, ...(err.retryAfterSeconds ? { retry_after_seconds: err.retryAfterSeconds } : {}) });
+    next(err);
+  }
+});
+
 router.post('/login', async (req, res, next) => {
   try {
     const { email, password, turnstile_token } = req.body || {};
@@ -101,21 +132,11 @@ router.post('/login', async (req, res, next) => {
       return res.status(403).json({ error: `Account is ${user.account_status}` });
     }
 
-    const token = signToken({
-      user_id: user.user_id,
-      username: user.username,
-      role: user.role,
-    });
-
-    return res.json({
-      user: {
-        user_id: user.user_id,
-        username: user.username,
-        email: user.email,
-        role: user.role,
-        email_verified: Boolean(user.email_verified),
-      },
-      token,
+    const result = await startLoginCode({ user, ip: req.ip });
+    return res.status(202).json({
+      verification_required: true,
+      challenge_id: result.challenge_id,
+      message: 'If your sign-in is active, a verification code has been sent.',
     });
   } catch (err) {
     if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });

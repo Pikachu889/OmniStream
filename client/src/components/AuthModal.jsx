@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react';
 import {
   loginUser,
   registerUser,
+  resendLoginCode,
   resendRegistrationCode,
+  verifyLoginCode,
   verifyRegistrationCode,
 } from '../api';
 import Dialog from './ui/Dialog';
@@ -11,7 +13,7 @@ import { CheckIcon, CloseIcon, EyeIcon } from './ui/Icons';
 
 export default function AuthModal({ open, onClose, onAuthenticated }) {
   const [mode, setMode] = useState('login');
-  const [registrationStage, setRegistrationStage] = useState('form');
+  const [verificationStage, setVerificationStage] = useState('form');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -42,9 +44,11 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
     setLoading(true);
     setError('');
     try {
-      if (mode === 'register' && registrationStage === 'otp') {
-        const result = await verifyRegistrationCode(challengeId, oneTimeCode);
-        onAuthenticated(result, true);
+      if (verificationStage === 'otp') {
+        const result = mode === 'login'
+          ? await verifyLoginCode(challengeId, oneTimeCode)
+          : await verifyRegistrationCode(challengeId, oneTimeCode);
+        onAuthenticated(result, mode === 'register');
         onClose();
         return;
       }
@@ -54,20 +58,29 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
       }
       if (mode === 'login') {
         const result = await loginUser({ email, password, turnstile_token: turnstileToken });
+        if (result.verification_required) {
+          setChallengeId(result.challenge_id || '');
+          setVerificationStage('otp');
+          setOneTimeCode('');
+          setTurnstileToken('');
+          setError('');
+          setResendWait(60);
+          return;
+        }
         onAuthenticated(result, false);
         onClose();
         return;
       }
       const result = await registerUser({ username, email, password, turnstile_token: turnstileToken });
       setChallengeId(result.challenge_id || '');
-      setRegistrationStage('otp');
+      setVerificationStage('otp');
       setOneTimeCode('');
       setTurnstileToken('');
       setError('');
       setResendWait(60);
     } catch (err) {
       setError(err.message || 'Authentication failed');
-      if (registrationStage === 'form') {
+      if (verificationStage === 'form') {
         setTurnstileToken('');
         setTurnstileVersion((version) => version + 1);
       }
@@ -81,7 +94,8 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
     setLoading(true);
     setError('');
     try {
-      await resendRegistrationCode(challengeId);
+      if (mode === 'login') await resendLoginCode(challengeId);
+      else await resendRegistrationCode(challengeId);
       setResendWait(60);
       setOneTimeCode('');
     } catch (err) {
@@ -94,7 +108,7 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
 
   function changeMode(nextMode) {
     setMode(nextMode);
-    setRegistrationStage('form');
+    setVerificationStage('form');
     setChallengeId('');
     setOneTimeCode('');
     setTurnstileToken('');
@@ -109,7 +123,9 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
         <div>
           <p className="dialog-kicker">Account</p>
           <h2 id="auth-modal-title" className="dialog-title">
-            {mode === 'login' ? 'Sign in to OmniStream' : registrationStage === 'otp' ? 'Verify your email' : 'Create your account'}
+            {verificationStage === 'otp'
+              ? mode === 'login' ? 'Verify your sign-in' : 'Verify your email'
+              : mode === 'login' ? 'Sign in to OmniStream' : 'Create your account'}
           </h2>
         </div>
         <button type="button" onClick={onClose} className="icon-btn" aria-label="Close account dialog">
@@ -132,28 +148,28 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
         </aside>
 
         <div className="dialog-body">
-          {registrationStage !== 'otp' && (
+          {verificationStage !== 'otp' && (
             <div className="segmented" role="group" aria-label="Account action">
               <button type="button" onClick={() => changeMode('login')} className="segment" aria-pressed={mode === 'login'}>Sign in</button>
               <button type="button" onClick={() => changeMode('register')} className="segment" aria-pressed={mode === 'register'}>Register</button>
             </div>
           )}
 
-          {registrationStage === 'otp' && (
+          {verificationStage === 'otp' && (
             <div className="alert alert-info mt-3" role="status">
-              Enter the six-digit code sent to <strong>{email}</strong>. The code expires in ten minutes. Existing accounts can continue signing in without being marked verified by this rollout.
+              Enter the six-digit {mode === 'login' ? 'sign-in' : 'verification'} code sent to <strong>{email}</strong>. The code expires in ten minutes.
             </div>
           )}
 
           <form onSubmit={handleSubmit} className="form-stack mt-4">
-            {mode === 'register' && registrationStage === 'form' && (
+            {mode === 'register' && verificationStage === 'form' && (
               <div className="form-row">
                 <label htmlFor="auth-username" className="field-label">Username</label>
                 <input id="auth-username" type="text" required maxLength={50} autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value)} className="field" />
               </div>
             )}
 
-            {(mode === 'login' || registrationStage === 'form') && (
+            {verificationStage === 'form' && (
               <>
                 <div className="form-row">
                   <label htmlFor="auth-email" className="field-label">Email</label>
@@ -177,15 +193,15 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
               </>
             )}
 
-            {mode === 'register' && registrationStage === 'otp' && (
+            {verificationStage === 'otp' && (
               <div className="form-row">
-                <label htmlFor="registration-otp" className="field-label">Email verification code</label>
-                <input id="registration-otp" className="field" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" minLength={6} maxLength={6} required value={oneTimeCode} onChange={(event) => setOneTimeCode(event.target.value.replace(/\D/g, '').slice(0, 6))} />
+                <label htmlFor="auth-otp" className="field-label">{mode === 'login' ? 'Sign-in code' : 'Email verification code'}</label>
+                <input id="auth-otp" className="field" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" minLength={6} maxLength={6} required value={oneTimeCode} onChange={(event) => setOneTimeCode(event.target.value.replace(/\D/g, '').slice(0, 6))} />
                 <div className="flex items-center gap-2 mt-2">
                   <button type="button" className="btn btn-secondary btn-sm" disabled={loading || resendWait > 0} onClick={handleResend}>
                     {resendWait > 0 ? `Resend in ${resendWait}s` : 'Resend code'}
                   </button>
-                  <button type="button" className="btn btn-ghost btn-sm" disabled={loading} onClick={() => { setRegistrationStage('form'); setChallengeId(''); setTurnstileVersion((version) => version + 1); }}>
+                  <button type="button" className="btn btn-ghost btn-sm" disabled={loading} onClick={() => { setVerificationStage('form'); setChallengeId(''); setOneTimeCode(''); setResendWait(0); setTurnstileVersion((version) => version + 1); }}>
                     Start over
                   </button>
                 </div>
@@ -195,9 +211,9 @@ export default function AuthModal({ open, onClose, onAuthenticated }) {
             {error && <div role="alert" className="alert alert-error">{error}</div>}
 
             <div className="form-actions">
-              <button type="submit" disabled={loading || (registrationStage === 'form' && !turnstileToken)} className="btn btn-primary btn-lg">
+              <button type="submit" disabled={loading || (verificationStage === 'form' && !turnstileToken)} className="btn btn-primary btn-lg">
                 {loading && <span className="spinner" aria-hidden="true" />}
-                {loading ? 'Please wait…' : registrationStage === 'otp' ? 'Verify and create account' : mode === 'login' ? 'Sign in' : 'Send verification code'}
+                {loading ? 'Please wait…' : verificationStage === 'otp' ? mode === 'login' ? 'Verify and sign in' : 'Verify and create account' : mode === 'login' ? 'Sign in' : 'Send verification code'}
               </button>
             </div>
           </form>

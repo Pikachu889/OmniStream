@@ -4,7 +4,8 @@ const http = require('node:http');
 
 const db = require('../../src/backend/config/db');
 const app = require('../../src/backend/app');
-const { signToken } = require('../../src/backend/middleware/auth');
+const { hashPassword, signToken } = require('../../src/backend/middleware/auth');
+const mailer = require('../../src/backend/services/mailer');
 const { resetDsaRegistry } = require('../../src/backend/services/dsaRegistry');
 
 function createMockPool() {
@@ -201,39 +202,70 @@ test('API: health check', async () => {
   assert.equal(body.status, 'ok');
 });
 
-test('API: register, login, and OAuth returns 503 when provider is unconfigured', async () => {
+test('API: login requires an email code and OAuth returns 503 when provider is unconfigured', async () => {
   const prevId = process.env.SPOTIFY_CLIENT_ID;
   const prevSecret = process.env.SPOTIFY_CLIENT_SECRET;
+  const prevTurnstileSecret = process.env.TURNSTILE_SECRET_KEY;
+  const prevTurnstileHostnames = process.env.TURNSTILE_ALLOWED_HOSTNAMES;
+  const originalFetch = global.fetch;
+  const originalSendLoginOtp = mailer.sendLoginOtp;
+  const sentCodes = [];
+  const user = {
+    user_id: 15,
+    username: 'otp_tester',
+    email: 'otp_tester@omni.edu',
+    password_hash: hashPassword('password123'),
+    role: 'Listener',
+    account_status: 'Active',
+  };
+  mockPool.state.users.push(user);
   delete process.env.SPOTIFY_CLIENT_ID;
   delete process.env.SPOTIFY_CLIENT_SECRET;
+  process.env.TURNSTILE_SECRET_KEY = 'test-turnstile-secret';
+  process.env.TURNSTILE_ALLOWED_HOSTNAMES = 'localhost';
+  global.fetch = async (url, options) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return originalFetch(url, options);
+    return new Response(JSON.stringify({
+      success: true,
+      hostname: 'localhost',
+      action: 'login',
+      challenge_ts: new Date().toISOString(),
+    }), { status: 200 });
+  };
+  mailer.sendLoginOtp = async ({ to, code }) => sentCodes.push({ to, code });
 
   try {
-    const regRes = await fetch(`${baseUrl}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: 'tester', email: 'tester@omni.edu', password: 'password123' }),
-    });
-    assert.equal(regRes.status, 201);
-    const regBody = await regRes.json();
-    assert.ok(regBody.token);
-
     const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'tester@omni.edu', password: 'password123' }),
+      body: JSON.stringify({
+        email: user.email,
+        password: 'password123',
+        turnstile_token: 'valid-turnstile-token',
+      }),
     });
-    assert.equal(loginRes.status, 200);
     const loginBody = await loginRes.json();
+    assert.equal(loginRes.status, 202);
+    assert.equal(loginBody.verification_required, true);
+    assert.ok(loginBody.challenge_id);
+    assert.equal(loginBody.token, undefined);
+    assert.deepEqual(sentCodes.map(({ to }) => to), [user.email]);
 
     const authUrlRes = await fetch(`${baseUrl}/api/auth/Spotify`, {
-      headers: { Authorization: `Bearer ${loginBody.token}` },
+      headers: { Authorization: `Bearer ${signToken({ user_id: user.user_id, username: user.username, role: user.role })}` },
     });
     assert.equal(authUrlRes.status, 503);
     const authUrlBody = await authUrlRes.json();
     assert.equal(authUrlBody.code, 'NOT_CONFIGURED');
   } finally {
+    global.fetch = originalFetch;
+    mailer.sendLoginOtp = originalSendLoginOtp;
     if (prevId !== undefined) process.env.SPOTIFY_CLIENT_ID = prevId;
     if (prevSecret !== undefined) process.env.SPOTIFY_CLIENT_SECRET = prevSecret;
+    if (prevTurnstileSecret === undefined) delete process.env.TURNSTILE_SECRET_KEY;
+    else process.env.TURNSTILE_SECRET_KEY = prevTurnstileSecret;
+    if (prevTurnstileHostnames === undefined) delete process.env.TURNSTILE_ALLOWED_HOSTNAMES;
+    else process.env.TURNSTILE_ALLOWED_HOSTNAMES = prevTurnstileHostnames;
   }
 });
 

@@ -73,6 +73,10 @@
 1. Rotate `AUTH_SECRET` and `TOKEN_ENCRYPTION_KEY` (32+ random bytes each). Never reuse development secrets or commit `.env`.
 2. Set `ALLOWED_ORIGINS` to your exact HTTPS frontend domain(s), e.g. `https://omnistream.vercel.app`.
 3. Configure `RATE_LIMIT_MAX=120` (per-IP requests/minute) and monitor `/api/health` (DB connectivity) + `/api/health/live` (container liveness).
+4. Configure Cloudflare Turnstile with the site key from the same widget as the backend secret:
+   - Set `VITE_TURNSTILE_SITE_KEY` in the frontend build environment and `TURNSTILE_SECRET_KEY` on the backend.
+   - Set `TURNSTILE_ALLOWED_HOSTNAMES` to the exact hostnames returned by Turnstile Siteverify, comma-separated without schemes, ports, or paths (for example `omni-stream.live,www.omni-stream.live`).
+   - Add every hostname serving the app to the Turnstile widget's allowed hostnames. A successful widget challenge can still be rejected if Siteverify returns a hostname that is missing from the backend allowlist.
 
 ---
 
@@ -87,6 +91,7 @@ Update each provider developer console with your deployed **backend** callback U
 ## 6. Database Migrations, Backups & Rollback Plan
 - **Initial schema:** Run `db/01_schema.sql` and `db/02_triggers_procedures.sql` on the managed MySQL instance (via `mysql` client or `npm run db:reseed` for a full demo reset — do **not** reseed production).
 - **Forward migrations:** Run `npm run db:migrate` (`scripts/migrate-db.js`), which tracks applied files in `Schema_Migrations` and uses the same TLS config as the API.
+- **Email sign-in codes (`db/13_login_otp.sql`):** Creates expiring, one-time sign-in challenges. Apply this migration before deploying the backend that requires an email code after password sign-in.
 - **Provider artwork migration (`db/10_track_artwork.sql`):** Adds `Master_Tracks.artwork_url` and `Match_Review_Queue.artwork_url` so provider artwork metadata from Spotify/YouTube/SoundCloud imports is persisted and used by playlists, search, history, and artist discographies. Existing imported playlists created before this migration have no stored artwork URLs; re-import/re-sync those provider playlists after applying the migration to backfill their artwork. New imports and live-search saves populate it automatically.
 - **OAuth PKCE migration (`db/11_oauth_pkce_states.sql`):** Adds `OAuth_PKCE_States` for encrypted, expiring, one-time PKCE verifiers keyed by the signed OAuth state nonce. This replaces process-local memory so callbacks survive Render restarts, cold starts, and multiple backend instances. Run `npm run db:migrate` before deploying this backend and keep `TOKEN_ENCRYPTION_KEY` stable across instances.
 - **Automated Backups:** Enable daily snapshots/PITR in your managed MySQL provider and take a pre-deploy dump:

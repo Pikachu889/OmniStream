@@ -72,7 +72,7 @@ async function verifyTurnstile(token, {
   const hosts = allowedHostnames || String(env.TURNSTILE_ALLOWED_HOSTNAMES || 'omni-stream.live')
     .split(',').map((host) => host.trim().toLowerCase()).filter(Boolean);
   if (!hosts.includes(String(result.hostname || '').toLowerCase())) {
-    throw new TurnstileError('Security check hostname did not match. Please retry.');
+    throw new TurnstileError('Security check hostname did not match. Check the Cloudflare allowed hostnames and TURNSTILE_ALLOWED_HOSTNAMES.');
   }
   if (action && result.action !== action) {
     throw new TurnstileError('Security check action did not match. Please retry.');
