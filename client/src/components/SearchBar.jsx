@@ -37,6 +37,7 @@ export default function SearchBar({
   inputId = 'omni-search',
   initialQuery = '',
   inSearchView = false,
+  skipInitialSearch = false,
 }) {
   const [query, setQuery] = useState(initialQuery);
   const [suggestions, setSuggestions] = useState([]);
@@ -47,11 +48,16 @@ export default function SearchBar({
   const [activeIdx, setActiveIdx] = useState(-1);
   const containerRef = useRef(null);
   const inputRef = useRef(null);
+  const skipInitialSearchQueryRef = useRef(skipInitialSearch ? initialQuery.trim() : null);
   const stateCbRef = useRef(onSearchStateChange);
   stateCbRef.current = onSearchStateChange;
 
   useEffect(() => {
     const trimmed = query.trim();
+    if (skipInitialSearchQueryRef.current !== null) {
+      if (trimmed === skipInitialSearchQueryRef.current) return undefined;
+      skipInitialSearchQueryRef.current = null;
+    }
     if (!trimmed) {
       setSuggestions([]);
       setProviderStatus({});

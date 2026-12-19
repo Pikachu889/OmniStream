@@ -13,6 +13,7 @@ import {
   fetchTrackStream,
   fetchUsers,
   saveCatalogTrack,
+  searchCatalog,
 } from './api';
 import ShellHeader from './components/ShellHeader';
 import LibrarySidebar from './components/LibrarySidebar';
@@ -33,6 +34,7 @@ import MatchReviewModal from './components/MatchReviewModal';
 import AccountDataModal from './components/AccountDataModal';
 import { DataIcon, HistoryIcon, HomeIcon, LibraryIcon, ReviewIcon, SearchIcon, SyncIcon } from './components/ui/Icons';
 import { buildArtistDiscographies } from './lib/artists';
+import { apiErrorText } from './lib/providerMessages';
 import { useLocalUploadSrc } from './lib/useLocalUploadSrc';
 import {
   clearUpcomingQueue,
@@ -100,6 +102,7 @@ export default function App() {
     loading: false,
     error: '',
   });
+  const catalogSearchControllerRef = useRef(null);
 
   // Playback & client-side queue state
   const [activeTrack, setActiveTrack] = useState(null);
@@ -627,9 +630,66 @@ export default function App() {
     return () => window.cancelAnimationFrame(frame);
   }, [pendingSearchFocus, activeView]);
 
+  useEffect(() => () => catalogSearchControllerRef.current?.abort(), []);
+
   function requestSignIn(close) {
     close?.();
     setAuthOpen(true);
+  }
+
+  async function handleCatalogSearch(query) {
+    const trimmed = String(query || '').trim().slice(0, 100);
+    if (!trimmed) return;
+
+    catalogSearchControllerRef.current?.abort();
+    const controller = new AbortController();
+    catalogSearchControllerRef.current = controller;
+    navigateTo({ view: 'search', playlistId: null, artistName: '' });
+    setSearchState({
+      query: trimmed,
+      local_results: [],
+      provider_results: [],
+      provider_status: {},
+      loading: true,
+      error: '',
+    });
+
+    try {
+      const data = await searchCatalog(trimmed, controller.signal, authToken);
+      if (controller.signal.aborted) return;
+      const localResults = (data.local_results || []).map((item) => ({
+        ...item,
+        _kind: 'local',
+      }));
+      const providerResults = (data.provider_results || []).map((item) => ({
+        ...item,
+        _kind: 'live',
+        artists: Array.isArray(item.artists) ? item.artists.join(', ') : item.artists,
+      }));
+      setSearchState({
+        query: trimmed,
+        local_results: localResults,
+        provider_results: providerResults,
+        provider_status: data.provider_status || {},
+        loading: false,
+        error: '',
+      });
+    } catch (error) {
+      if (error.name !== 'AbortError' && !controller.signal.aborted) {
+        setSearchState({
+          query: trimmed,
+          local_results: [],
+          provider_results: [],
+          provider_status: {},
+          loading: false,
+          error: apiErrorText(error, 'Search is unavailable right now.'),
+        });
+      }
+    } finally {
+      if (catalogSearchControllerRef.current === controller) {
+        catalogSearchControllerRef.current = null;
+      }
+    }
   }
 
   async function handleSaveToLibrary(track) {
@@ -732,6 +792,8 @@ export default function App() {
           {activeView === 'home' && (
             <HomeView
               auth={auth}
+              token={authToken}
+              onCatalogSearch={handleCatalogSearch}
               tracks={tracks}
               tracksLoading={tracksLoading}
               tracksError={tracksError}

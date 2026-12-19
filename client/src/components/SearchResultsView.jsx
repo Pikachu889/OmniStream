@@ -57,6 +57,7 @@ export default function SearchResultsView({
           inputId="omni-search-mobile"
           initialQuery={query}
           inSearchView
+          skipInitialSearch
         />
       </div>
 
