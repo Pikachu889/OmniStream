@@ -1,10 +1,12 @@
 const nodemailer = require('nodemailer');
 
 class MailConfigurationError extends Error {
-  constructor(message) {
+  constructor(message, missingEnvVars) {
     super(message);
     this.name = 'MailConfigurationError';
+    this.code = 'MAIL_CONFIG_MISSING';
     this.statusCode = 503;
+    this.missingEnvVars = missingEnvVars;
   }
 }
 
@@ -15,17 +17,45 @@ function parseSmtpConfig(env = process.env) {
   const user = String(env.SMTP_USER || '').trim();
   const pass = String(env.SMTP_PASS || '');
   const from = String(env.SMTP_FROM || '').trim();
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || !user || !pass || !from) {
-    throw new MailConfigurationError('Email delivery is not configured. Contact support or try again later.');
+  const missingEnvVars = [];
+  if (!host) missingEnvVars.push('SMTP_HOST');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) missingEnvVars.push('SMTP_PORT');
+  if (!user) missingEnvVars.push('SMTP_USER');
+  if (!pass.trim()) missingEnvVars.push('SMTP_PASS');
+  if (!from) missingEnvVars.push('SMTP_FROM');
+  if (missingEnvVars.length) {
+    throw new MailConfigurationError(
+      'Email delivery is not configured. Contact support or try again later.',
+      missingEnvVars
+    );
   }
   return { host, port, secure, auth: { user, pass }, from };
 }
 
-function createMailer({ env = process.env, transportFactory = nodemailer.createTransport } = {}) {
+function parseResendConfig(env = process.env) {
+  const apiKey = String(env.RESEND_API_KEY || '').trim();
+  const from = String(env.RESEND_FROM || '').trim();
+  const missingEnvVars = [];
+  if (!apiKey) missingEnvVars.push('RESEND_API_KEY');
+  if (!from) missingEnvVars.push('RESEND_FROM');
+  if (missingEnvVars.length) {
+    throw new MailConfigurationError(
+      'Resend email delivery is not configured. Contact support or try again later.',
+      missingEnvVars
+    );
+  }
+  return { apiKey, from };
+}
+
+function createMailer({
+  env = process.env,
+  transportFactory = nodemailer.createTransport,
+  fetchImpl = global.fetch,
+  logger = console,
+} = {}) {
   let transport;
-  function getTransport() {
+  function getTransport(config) {
     if (!transport) {
-      const config = parseSmtpConfig(env);
       transport = transportFactory({
         host: config.host,
         port: config.port,
@@ -40,22 +70,68 @@ function createMailer({ env = process.env, transportFactory = nodemailer.createT
   }
 
   async function sendOtp({ to, code, purpose }) {
-    const config = parseSmtpConfig(env);
     const isLogin = purpose === 'login';
     const subject = isLogin ? 'Your OmniStream sign-in code' : 'Your OmniStream verification code';
     const description = isLogin ? 'sign-in' : 'registration';
+    const useResendApi = Boolean(
+      String(env.RESEND_API_KEY || '').trim() || String(env.RESEND_FROM || '').trim()
+    );
+    const provider = useResendApi ? 'resend_api' : 'smtp';
+    let config;
     try {
-      await getTransport().sendMail({
-        from: config.from,
-        to,
-        subject,
-        text: `Your OmniStream ${description} code is ${code}. It expires in 10 minutes. If you did not request this, you can ignore this email.`,
-        html: `<p>Your OmniStream ${description} code is:</p><p style="font-size:24px;font-weight:700;letter-spacing:0.2em">${String(code).replace(/[^0-9]/g, '')}</p><p>It expires in 10 minutes. If you did not request this, you can ignore this email.</p>`,
-      });
-    } catch {
-      // Do not leak SMTP host responses, credentials, or message content.
+      const text = `Your OmniStream ${description} code is ${code}. It expires in 10 minutes. If you did not request this, you can ignore this email.`;
+      const html = `<p>Your OmniStream ${description} code is:</p><p style="font-size:24px;font-weight:700;letter-spacing:0.2em">${String(code).replace(/[^0-9]/g, '')}</p><p>It expires in 10 minutes. If you did not request this, you can ignore this email.</p>`;
+      if (useResendApi) {
+        config = parseResendConfig(env);
+        const response = await fetchImpl('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${config.apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ from: config.from, to: [to], subject, text, html }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!response.ok) {
+          const error = new Error('Resend rejected the email request');
+          error.code = `RESEND_HTTP_${response.status}`;
+          error.responseCode = response.status;
+          throw error;
+        }
+      } else {
+        config = parseSmtpConfig(env);
+        await getTransport(config).sendMail({
+          from: config.from,
+          to,
+          subject,
+          text,
+          html,
+        });
+      }
+    } catch (cause) {
+      const causeCode = cause?.code || cause?.cause?.code;
+      const diagnostic = {
+        purpose,
+        provider,
+        code: /^[A-Z0-9_-]{1,40}$/i.test(String(causeCode || ''))
+          ? causeCode
+          : cause?.name === 'MailConfigurationError' ? cause.code : 'MAIL_DELIVERY_FAILED',
+        ...(Number.isInteger(cause?.responseCode) ? { response_code: cause.responseCode } : {}),
+        ...(typeof cause?.command === 'string' && /^[A-Z _-]{1,40}$/i.test(cause.command)
+          ? { command: cause.command }
+          : {}),
+        ...(Array.isArray(cause?.missingEnvVars) ? { missing_env: cause.missingEnvVars } : {}),
+        ...(config && provider === 'smtp' ? {
+          smtp_host: config.host,
+          smtp_port: config.port,
+          smtp_secure: config.secure,
+        } : {}),
+      };
+      logger.warn('[mail-delivery-error]', JSON.stringify(diagnostic));
+      if (cause?.name === 'MailConfigurationError') throw cause;
       const error = new Error('Email code could not be sent. Please retry later.');
       error.name = 'MailDeliveryError';
+      error.code = 'MAIL_DELIVERY_FAILED';
       error.statusCode = 503;
       throw error;
     }
@@ -72,6 +148,7 @@ const defaultMailer = createMailer();
 module.exports = {
   MailConfigurationError,
   parseSmtpConfig,
+  parseResendConfig,
   createMailer,
   sendRegistrationOtp: defaultMailer.sendRegistrationOtp,
   sendLoginOtp: defaultMailer.sendLoginOtp,

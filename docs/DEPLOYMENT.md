@@ -77,6 +77,25 @@
    - Set `VITE_TURNSTILE_SITE_KEY` in the frontend build environment and `TURNSTILE_SECRET_KEY` on the backend.
    - Set `TURNSTILE_ALLOWED_HOSTNAMES` to the exact hostnames returned by Turnstile Siteverify, comma-separated without schemes, ports, or paths (for example `omni-stream.live,www.omni-stream.live`).
    - Add every hostname serving the app to the Turnstile widget's allowed hostnames. A successful widget challenge can still be rejected if Siteverify returns a hostname that is missing from the backend allowlist.
+5. Configure OTP email delivery on the **backend service**. On Render Free, use Resend's HTTPS API: [Render blocks outbound SMTP on ports 465/587 for free web services](https://render.com/docs/outbound-connections), while HTTPS works. Set these Render environment variables:
+   ```
+   RESEND_API_KEY=<Resend API key>
+   RESEND_FROM=OmniStream <no-reply@your-verified-domain.example>
+   ```
+   The sending domain must be verified in Resend, and `RESEND_FROM` must use that domain. See Resend's [send email API](https://resend.com/docs/api-reference/emails/send-email). Keep the API key only in Render's environment settings; do not put it in Vercel, source control, or frontend `VITE_` variables. In Render, open the backend Web Service's **Environment** settings, add/update these variables, save, then redeploy/restart the service so the running process receives them. When either `RESEND_API_KEY` or `RESEND_FROM` is set, the app uses Resend's HTTPS API.
+   - On a paid Render service, SMTP is also supported as a fallback if no Resend API variables are set:
+     ```
+     SMTP_HOST=smtp.resend.com
+     SMTP_PORT=465
+     SMTP_SECURE=true
+     SMTP_USER=resend
+     SMTP_PASS=<Resend API key>
+     SMTP_FROM=OmniStream <no-reply@your-verified-domain.example>
+     ```
+     Port 465 uses implicit TLS (`SMTP_SECURE=true`); port 587 uses STARTTLS (`SMTP_SECURE=false`). Port 25 is blocked on Render.
+   - If registration shows **“Verification email could not be sent”**, Turnstile has already passed in this request; inspect the Render backend logs for `[mail-delivery-error]`. The log reports a safe provider error/response code or names of missing variables, but never the API key, email address, or message.
+   - For Resend API authentication or sender rejections, verify the API key is active, the domain is verified, and the `RESEND_FROM` address is authorized. For SMTP connection/timeout codes, check the plan, host, port, and TLS setting. Then inspect Resend's email logs/events to see whether it accepted, rejected, or delivered the message. If Resend accepted it but it is not in the inbox, check spam and recipient filters.
+   - Do not change Turnstile settings for this email-send error. Recheck Cloudflare only if the API instead reports a Turnstile validation/hostname error.
 
 ---
 
