@@ -83,6 +83,7 @@
    RESEND_FROM=OmniStream <no-reply@your-verified-domain.example>
    ```
    The sending domain must be verified in Resend, and `RESEND_FROM` must use that domain. See Resend's [send email API](https://resend.com/docs/api-reference/emails/send-email). Keep the API key only in Render's environment settings; do not put it in Vercel, source control, or frontend `VITE_` variables. In Render, open the backend Web Service's **Environment** settings, add/update these variables, save, then redeploy/restart the service so the running process receives them. When either `RESEND_API_KEY` or `RESEND_FROM` is set, the app uses Resend's HTTPS API.
+   - Existing Resend SMTP settings are also recognized: if `SMTP_HOST=smtp.resend.com` and `SMTP_USER=resend`, the app uses `SMTP_PASS` as the Resend API key and `SMTP_FROM` as the sender for the HTTPS request. This lets a Render Free deployment keep its current variable names while avoiding blocked SMTP ports; redeploy the backend code containing this behavior.
    - On a paid Render service, SMTP is also supported as a fallback if no Resend API variables are set:
      ```
      SMTP_HOST=smtp.resend.com

@@ -73,16 +73,22 @@ function createMailer({
     const isLogin = purpose === 'login';
     const subject = isLogin ? 'Your OmniStream sign-in code' : 'Your OmniStream verification code';
     const description = isLogin ? 'sign-in' : 'registration';
-    const useResendApi = Boolean(
+    const hasResendApiConfig = Boolean(
       String(env.RESEND_API_KEY || '').trim() || String(env.RESEND_FROM || '').trim()
     );
+    const isResendSmtpConfig = String(env.SMTP_HOST || '').trim().toLowerCase() === 'smtp.resend.com'
+      && String(env.SMTP_USER || '').trim().toLowerCase() === 'resend';
+    const useResendApi = hasResendApiConfig || isResendSmtpConfig;
     const provider = useResendApi ? 'resend_api' : 'smtp';
     let config;
     try {
       const text = `Your OmniStream ${description} code is ${code}. It expires in 10 minutes. If you did not request this, you can ignore this email.`;
       const html = `<p>Your OmniStream ${description} code is:</p><p style="font-size:24px;font-weight:700;letter-spacing:0.2em">${String(code).replace(/[^0-9]/g, '')}</p><p>It expires in 10 minutes. If you did not request this, you can ignore this email.</p>`;
       if (useResendApi) {
-        config = parseResendConfig(env);
+        config = parseResendConfig({
+          RESEND_API_KEY: env.RESEND_API_KEY || (isResendSmtpConfig ? env.SMTP_PASS : ''),
+          RESEND_FROM: env.RESEND_FROM || (isResendSmtpConfig ? env.SMTP_FROM : ''),
+        });
         const response = await fetchImpl('https://api.resend.com/emails', {
           method: 'POST',
           headers: {

@@ -86,6 +86,36 @@ test('Resend API sends over HTTPS when its configuration is present', async () =
   assert.match(payload.text, /654321/);
 });
 
+test('Resend SMTP variables are reused through HTTPS for Render Free compatibility', async () => {
+  const requests = [];
+  const mailer = createMailer({
+    env: {
+      SMTP_HOST: 'smtp.resend.com',
+      SMTP_PORT: '465',
+      SMTP_SECURE: 'true',
+      SMTP_USER: 'resend',
+      SMTP_PASS: 're_existing_resend_api_key',
+      SMTP_FROM: 'OmniStream <no-reply@example.test>',
+    },
+    fetchImpl: async (url, options) => {
+      requests.push({ url, options });
+      return { ok: true, status: 200 };
+    },
+    transportFactory: () => {
+      throw new Error('Blocked SMTP must not be used for Resend configuration');
+    },
+    logger: { warn: () => {} },
+  });
+
+  await mailer.sendRegistrationOtp({ to: 'listener@example.test', code: '246810' });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].options.headers.Authorization, 'Bearer re_existing_resend_api_key');
+  const payload = JSON.parse(requests[0].options.body);
+  assert.equal(payload.from, 'OmniStream <no-reply@example.test>');
+  assert.deepEqual(payload.to, ['listener@example.test']);
+});
+
 test('Resend API failures log provider status without exposing secrets or recipients', async () => {
   const logs = [];
   const apiKey = 're_very_secret_key';
