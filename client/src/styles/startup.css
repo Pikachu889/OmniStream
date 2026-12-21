@@ -21,6 +21,13 @@
   place-items: center;
   overflow: hidden;
   background: #080a0d;
+  opacity: 1;
+  transition: opacity 360ms ease;
+}
+
+.startup-intro.is-exiting {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .startup-intro-video {
@@ -57,5 +64,9 @@
 @media (prefers-reduced-motion: reduce) {
   .startup-intro {
     display: none;
+  }
+
+  .startup-intro.is-exiting {
+    transition: none;
   }
 }
