@@ -140,3 +140,25 @@ test('Resend API failures log provider status without exposing secrets or recipi
   assert.match(diagnostic, /403/);
   assert.doesNotMatch(diagnostic, /re_very_secret_key|private@example\.test|987654/);
 });
+
+test('password reset email failures never log the recipient, reset URL, or token', async () => {
+  const logs = [];
+  const recipient = 'private@example.test';
+  const resetToken = 'a'.repeat(64);
+  const resetUrl = `https://omni-stream.live/#password_reset=${resetToken}`;
+  const mailer = createMailer({
+    env: { RESEND_API_KEY: 're_test_secret', RESEND_FROM: 'OmniStream <no-reply@example.test>' },
+    fetchImpl: async () => {
+      throw new Error(`${recipient} ${resetUrl}`);
+    },
+    logger: { warn: (...args) => logs.push(args) },
+  });
+
+  await assert.rejects(
+    mailer.sendPasswordReset({ to: recipient, resetUrl }),
+    { name: 'MailDeliveryError', code: 'MAIL_DELIVERY_FAILED', statusCode: 503 }
+  );
+  const diagnostic = JSON.stringify(logs);
+  assert.match(diagnostic, /password_reset/);
+  assert.doesNotMatch(diagnostic, /private@example\.test|password_reset=|a{64}|omni-stream\.live/);
+});

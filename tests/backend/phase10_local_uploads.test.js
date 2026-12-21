@@ -8,7 +8,7 @@ const path = require('node:path');
 const db = require('../../src/backend/config/db');
 const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
 const app = require('../../src/backend/app');
-const { signToken } = require('../../src/backend/middleware/auth');
+const { signToken, verifyToken } = require('../../src/backend/middleware/auth');
 const { cleanupOrphanFiles } = require('../../src/backend/services/mediaStorage');
 
 test('Phase 10: local audio upload, rights check, range streaming, ownership, and delete', async () => {
@@ -158,6 +158,7 @@ test('Phase 10: local audio upload, rights check, range streaming, ownership, an
     });
     assert.equal(ticketRes.status, 200);
     const { ticket } = await ticketRes.json();
+    assert.equal(verifyToken(ticket).auth_version, 0);
 
     const rangeRes = await fetch(`${baseUrl}${upBody.stream_uri}?ticket=${encodeURIComponent(ticket)}`, {
       headers: { Range: 'bytes=0-9' },

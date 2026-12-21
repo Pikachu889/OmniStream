@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react';
 import SearchBar from './SearchBar';
+import { fetchMyAvatar } from '../api';
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -32,10 +34,29 @@ export default function ShellHeader({
   onOpenSync,
   onOpenHistory,
   onOpenMatchReview,
+  onOpenProfile,
   onOpenAccountData,
 }) {
   const username = auth?.user?.username || '';
   const isAdmin = auth?.user?.role === 'Admin';
+  const [avatarUrl, setAvatarUrl] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl = '';
+    setAvatarUrl('');
+    if (auth?.token) {
+      fetchMyAvatar(auth.token).then((blob) => {
+        if (!active) return;
+        objectUrl = URL.createObjectURL(blob);
+        setAvatarUrl(objectUrl);
+      }).catch(() => {});
+    }
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [auth?.token, auth?.user?.avatar_url, auth?.user?.avatar_version]);
 
   return (
     <header className="shell-header">
@@ -155,12 +176,10 @@ export default function ShellHeader({
         <div className="account">
           {auth?.user ? (
             <>
-              <span className="avatar" aria-hidden="true">
-                {username.slice(0, 2) || 'OS'}
-              </span>
-              <span className="account-name" title={username}>
-                {username}
-              </span>
+              <button type="button" className="profile-trigger" onClick={onOpenProfile} aria-label={`Open profile for ${username}`}>
+                {avatarUrl ? <img className="avatar" src={avatarUrl} alt="" /> : <span className="avatar" aria-hidden="true">{username.slice(0, 2) || 'OS'}</span>}
+                <span className="account-name" title={username}>{username}</span>
+              </button>
               <button type="button" onClick={onSignOut} className="btn btn-ghost btn-sm">
                 Sign out
               </button>

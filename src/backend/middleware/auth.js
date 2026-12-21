@@ -21,6 +21,12 @@ function hashPassword(password) {
   return `${salt}:${derived}`;
 }
 
+function isValidPassword(password) {
+  return typeof password === 'string' &&
+    password.length >= 6 &&
+    Buffer.byteLength(password, 'utf8') <= 1024;
+}
+
 function verifyPassword(password, storedHash) {
   if (!storedHash || !storedHash.includes(':')) return false;
   const [salt, keyHex] = storedHash.split(':');
@@ -76,7 +82,7 @@ async function loadCurrentAccount(userId) {
   const id = Number(userId);
   if (!Number.isSafeInteger(id) || id <= 0) return null;
   const rows = await db.query(
-    `SELECT user_id, role, account_status FROM Users WHERE user_id = ? LIMIT 1`,
+    `SELECT user_id, role, account_status, auth_version FROM Users WHERE user_id = ? LIMIT 1`,
     [id]
   );
   return rows[0] || null;
@@ -101,6 +107,9 @@ async function requireAuth(req, res, next) {
     if (!isActiveAccount(account)) {
       return res.status(403).json({ error: `Account is ${account.account_status}` });
     }
+    if (Number(user.auth_version || 0) !== Number(account.auth_version || 0)) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
     req.user = { ...user, role: account.role, account_status: account.account_status };
     return next();
   } catch (error) {
@@ -115,7 +124,10 @@ async function optionalAuth(req, res, next) {
 
   try {
     const account = await loadCurrentAccount(user.user_id);
-    if (isActiveAccount(account)) {
+    if (
+      isActiveAccount(account) &&
+      Number(user.auth_version || 0) === Number(account.auth_version || 0)
+    ) {
       req.user = { ...user, role: account.role, account_status: account.account_status };
     }
     return next();
@@ -127,6 +139,7 @@ async function optionalAuth(req, res, next) {
 module.exports = {
   getAuthSecret,
   hashPassword,
+  isValidPassword,
   verifyPassword,
   signToken,
   verifyToken,

@@ -69,10 +69,33 @@ function createMailer({
     return transport;
   }
 
+  function assertEmailDeliveryConfigured() {
+    const hasResendApiConfig = Boolean(
+      String(env.RESEND_API_KEY || '').trim() || String(env.RESEND_FROM || '').trim()
+    );
+    const isResendSmtpConfig = String(env.SMTP_HOST || '').trim().toLowerCase() === 'smtp.resend.com'
+      && String(env.SMTP_USER || '').trim().toLowerCase() === 'resend';
+    if (hasResendApiConfig || isResendSmtpConfig) {
+      parseResendConfig({
+        RESEND_API_KEY: env.RESEND_API_KEY || (isResendSmtpConfig ? env.SMTP_PASS : ''),
+        RESEND_FROM: env.RESEND_FROM || (isResendSmtpConfig ? env.SMTP_FROM : ''),
+      });
+    } else {
+      parseSmtpConfig(env);
+    }
+    return true;
+  }
+
   async function sendOtp({ to, code, purpose }) {
     const isLogin = purpose === 'login';
     const subject = isLogin ? 'Your OmniStream sign-in code' : 'Your OmniStream verification code';
     const description = isLogin ? 'sign-in' : 'registration';
+    const text = `Your OmniStream ${description} code is ${code}. It expires in 10 minutes. If you did not request this, you can ignore this email.`;
+    const html = `<p>Your OmniStream ${description} code is:</p><p style="font-size:24px;font-weight:700;letter-spacing:0.2em">${String(code).replace(/[^0-9]/g, '')}</p><p>It expires in 10 minutes. If you did not request this, you can ignore this email.</p>`;
+    return sendEmail({ to, subject, text, html, purpose });
+  }
+
+  async function sendEmail({ to, subject, text, html, purpose }) {
     const hasResendApiConfig = Boolean(
       String(env.RESEND_API_KEY || '').trim() || String(env.RESEND_FROM || '').trim()
     );
@@ -82,8 +105,6 @@ function createMailer({
     const provider = useResendApi ? 'resend_api' : 'smtp';
     let config;
     try {
-      const text = `Your OmniStream ${description} code is ${code}. It expires in 10 minutes. If you did not request this, you can ignore this email.`;
-      const html = `<p>Your OmniStream ${description} code is:</p><p style="font-size:24px;font-weight:700;letter-spacing:0.2em">${String(code).replace(/[^0-9]/g, '')}</p><p>It expires in 10 minutes. If you did not request this, you can ignore this email.</p>`;
       if (useResendApi) {
         config = parseResendConfig({
           RESEND_API_KEY: env.RESEND_API_KEY || (isResendSmtpConfig ? env.SMTP_PASS : ''),
@@ -143,9 +164,23 @@ function createMailer({
     }
   }
 
+  async function sendPasswordReset({ to, resetUrl }) {
+    const safeUrl = String(resetUrl || '');
+    const escapedUrl = safeUrl.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    return sendEmail({
+      to,
+      purpose: 'password_reset',
+      subject: 'Reset your OmniStream password',
+      text: `Use this link to reset your OmniStream password. It expires in 30 minutes: ${safeUrl}\n\nIf you did not request this, you can ignore this email.`,
+      html: `<p>Use this link to reset your OmniStream password. It expires in 30 minutes:</p><p><a href="${escapedUrl}">Reset password</a></p><p>If you did not request this, you can ignore this email.</p>`,
+    });
+  }
+
   return {
     sendRegistrationOtp: ({ to, code }) => sendOtp({ to, code, purpose: 'registration' }),
     sendLoginOtp: ({ to, code }) => sendOtp({ to, code, purpose: 'login' }),
+    sendPasswordReset,
+    assertEmailDeliveryConfigured,
   };
 }
 
@@ -158,4 +193,6 @@ module.exports = {
   createMailer,
   sendRegistrationOtp: defaultMailer.sendRegistrationOtp,
   sendLoginOtp: defaultMailer.sendLoginOtp,
+  sendPasswordReset: defaultMailer.sendPasswordReset,
+  assertEmailDeliveryConfigured: defaultMailer.assertEmailDeliveryConfigured,
 };

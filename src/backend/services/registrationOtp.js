@@ -391,7 +391,7 @@ async function verifyLoginCode({ challengeId, code, ip = 'unknown' }) {
     }
 
     const [userRows] = await connection.execute(
-      `SELECT user_id, username, email, role, account_status
+      `SELECT user_id, username, email, role, account_status, auth_version
        FROM Users WHERE user_id = ? FOR UPDATE`,
       [challenge.user_id]
     );
@@ -428,6 +428,7 @@ async function verifyLoginCode({ challengeId, code, ip = 'unknown' }) {
         user_id: user.user_id,
         username: user.username,
         role: user.role,
+        auth_version: Number(user.auth_version || 0),
       }),
     };
   } catch (error) {

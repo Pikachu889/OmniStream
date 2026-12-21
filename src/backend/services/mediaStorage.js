@@ -13,6 +13,87 @@ const ALLOWED_MIME_TYPES = {
   'audio/mp4': '.m4a',
   'audio/aac': '.aac',
 };
+const AVATAR_IMAGE_TYPES = {
+  'image/jpeg': { ext: '.jpg', signature: validJpeg },
+  'image/png': { ext: '.png', signature: validPng },
+  'image/webp': { ext: '.webp', signature: validWebp },
+};
+const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
+const MAX_AVATAR_DIMENSION = 8192;
+const MAX_AVATAR_PIXELS = 16_777_216;
+
+function validAvatarDimensions(width, height) {
+  return width > 0 && height > 0 &&
+    width <= MAX_AVATAR_DIMENSION &&
+    height <= MAX_AVATAR_DIMENSION &&
+    width * height <= MAX_AVATAR_PIXELS;
+}
+
+function validPng(buffer) {
+  if (
+    buffer.length < 45 ||
+    !buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ||
+    buffer.readUInt32BE(8) !== 13 ||
+    buffer.toString('ascii', 12, 16) !== 'IHDR' ||
+    buffer.toString('ascii', buffer.length - 8, buffer.length - 4) !== 'IEND' ||
+    buffer.readUInt32BE(buffer.length - 12) !== 0
+  ) return false;
+  const width = buffer.readUInt32BE(16);
+  const height = buffer.readUInt32BE(20);
+  return validAvatarDimensions(width, height);
+}
+
+function validJpeg(buffer) {
+  if (buffer.length < 16 || buffer[0] !== 0xff || buffer[1] !== 0xd8 || buffer.at(-2) !== 0xff || buffer.at(-1) !== 0xd9) {
+    return false;
+  }
+  let offset = 2;
+  while (offset + 4 < buffer.length - 2) {
+    if (buffer[offset] !== 0xff) return false;
+    while (buffer[offset] === 0xff) offset += 1;
+    const marker = buffer[offset++];
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 2 > buffer.length) return false;
+    const segmentLength = buffer.readUInt16BE(offset);
+    if (segmentLength < 2 || offset + segmentLength > buffer.length) return false;
+    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+      if (segmentLength < 7) return false;
+      const height = buffer.readUInt16BE(offset + 3);
+      const width = buffer.readUInt16BE(offset + 5);
+      return validAvatarDimensions(width, height);
+    }
+    offset += segmentLength;
+  }
+  return false;
+}
+
+function validWebp(buffer) {
+  if (
+    buffer.length < 25 ||
+    buffer.toString('ascii', 0, 4) !== 'RIFF' ||
+    buffer.readUInt32LE(4) !== buffer.length - 8 ||
+    buffer.toString('ascii', 8, 12) !== 'WEBP'
+  ) return false;
+  const chunk = buffer.toString('ascii', 12, 16);
+  const chunkLength = buffer.readUInt32LE(16);
+  if (chunkLength > buffer.length - 20) return false;
+  let width;
+  let height;
+  if (chunk === 'VP8X' && chunkLength >= 10) {
+    width = 1 + buffer.readUIntLE(24, 3);
+    height = 1 + buffer.readUIntLE(27, 3);
+  } else if (chunk === 'VP8 ' && chunkLength >= 10 && buffer.toString('hex', 23, 26) === '9d012a') {
+    width = buffer.readUInt16LE(26) & 0x3fff;
+    height = buffer.readUInt16LE(28) & 0x3fff;
+  } else if (chunk === 'VP8L' && chunkLength >= 5 && buffer[20] === 0x2f) {
+    width = 1 + (((buffer[22] & 0x3f) << 8) | buffer[21]);
+    height = 1 + (((buffer[24] & 0x0f) << 10) | (buffer[23] << 2) | ((buffer[22] & 0xc0) >> 6));
+  } else {
+    return false;
+  }
+  return validAvatarDimensions(width, height);
+}
 
 function getStorageBackend() {
   return (process.env.STORAGE_BACKEND || 'local').trim().toLowerCase();
@@ -62,11 +143,30 @@ function isAllowedMimeType(mime) {
 
 function resolveSafePath(storageKey) {
   const baseDir = getMediaDir();
-  const safeName = path.basename(String(storageKey || ''));
-  if (!safeName || safeName !== storageKey) {
+  const key = getSafeStorageKey(storageKey);
+  const fullPath = path.resolve(baseDir, ...key.split('/'));
+  const relative = path.relative(baseDir, fullPath);
+  if (!relative || relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) {
     throw new Error('Invalid storage key');
   }
-  return path.join(baseDir, safeName);
+  return fullPath;
+}
+
+function getSafeStorageKey(storageKey) {
+  const key = String(storageKey || '');
+  const segments = key.split('/');
+  if (!segments.length || segments.some((segment) => !/^[A-Za-z0-9._-]+$/.test(segment) || segment === '.' || segment === '..')) {
+    throw new Error('Invalid storage key');
+  }
+  return segments.join('/');
+}
+
+function detectAvatarMimeType(buffer, declaredMimeType) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0 || buffer.length > MAX_AVATAR_BYTES) return null;
+  const declared = String(declaredMimeType || '').split(';')[0].trim().toLowerCase();
+  const detected = Object.entries(AVATAR_IMAGE_TYPES)
+    .find(([, imageType]) => imageType.signature(buffer))?.[0];
+  return detected && declared === detected ? detected : null;
 }
 
 function sha256Hex(data) {
@@ -125,7 +225,7 @@ function signS3Request({ method, url, headers = {}, payload = '' }) {
 
 function getS3ObjectUrl(storageKey) {
   const { bucket, region, endpoint } = getS3Config();
-  const safeName = encodeURIComponent(path.basename(String(storageKey || '')));
+  const safeName = getSafeStorageKey(storageKey).split('/').map(encodeURIComponent).join('/');
   if (endpoint) {
     // S3-compatible services (MinIO, Cloudflare R2, etc.) commonly use path-style URLs
     return `${endpoint}/${encodeURIComponent(bucket)}/${safeName}`;
@@ -220,7 +320,51 @@ async function writeMediaFile(buffer, mimeType) {
 
   await ensureMediaDir();
   const fullPath = resolveSafePath(storageKey);
+  await fs.promises.mkdir(path.dirname(fullPath), { recursive: true });
   await fs.promises.writeFile(fullPath, buffer);
+  return { storageKey, mimeType: baseMime, sizeBytes: buffer.length };
+}
+
+async function writeAvatarFile(buffer, mimeType, userId) {
+  const baseMime = detectAvatarMimeType(buffer, mimeType);
+  if (!baseMime) throw new Error('Unsupported or invalid profile image');
+  const ownerId = Number(userId);
+  if (!Number.isSafeInteger(ownerId) || ownerId < 1) throw new Error('Invalid profile image owner');
+  const { ext } = AVATAR_IMAGE_TYPES[baseMime];
+  const storageKey = `avatars/${ownerId}/${crypto.randomUUID()}${ext}`;
+  assertPersistentStorageConfigured();
+
+  try {
+    if (getStorageBackend() === 's3') {
+      const url = getS3ObjectUrl(storageKey);
+      const headers = signS3Request({
+        method: 'PUT',
+        url,
+        headers: { 'content-type': baseMime },
+        payload: buffer,
+      });
+      const res = await fetch(url, {
+        method: 'PUT',
+        headers,
+        body: buffer,
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) throw new Error(`S3 profile image upload failed (${res.status})`);
+    } else {
+      await ensureMediaDir();
+      const fullPath = resolveSafePath(storageKey);
+      await fs.promises.mkdir(path.dirname(fullPath), { recursive: true });
+      await fs.promises.writeFile(fullPath, buffer);
+    }
+  } catch (error) {
+    try {
+      const deleted = await deleteMediaFile(storageKey);
+      if (!deleted && getStorageBackend() === 's3') throw new Error('Stored object cleanup failed');
+    } catch {
+      console.warn('[avatar-upload-cleanup-failed]');
+    }
+    throw error;
+  }
   return { storageKey, mimeType: baseMime, sizeBytes: buffer.length };
 }
 
@@ -308,13 +452,17 @@ async function cleanupOrphanFiles(knownKeys) {
 
 module.exports = {
   ALLOWED_MIME_TYPES,
+  AVATAR_IMAGE_TYPES,
+  MAX_AVATAR_BYTES,
   getMediaDir,
   getStorageBackend,
   assertPersistentStorageConfigured,
   getMaxUploadBytes,
   getUserQuotaBytes,
   isAllowedMimeType,
+  detectAvatarMimeType,
   writeMediaFile,
+  writeAvatarFile,
   deleteMediaFile,
   statMediaFile,
   openMediaReadStream,

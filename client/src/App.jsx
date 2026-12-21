@@ -31,7 +31,7 @@ import UploadModal from './components/UploadModal';
 import AuthModal from './components/AuthModal';
 import HistoryPanel from './components/HistoryPanel';
 import MatchReviewModal from './components/MatchReviewModal';
-import AccountDataModal from './components/AccountDataModal';
+import ProfilePage from './components/ProfilePage';
 import { DataIcon, HistoryIcon, HomeIcon, LibraryIcon, ReviewIcon, SearchIcon, SyncIcon } from './components/ui/Icons';
 import { buildArtistDiscographies } from './lib/artists';
 import { isPlayableArtistSearchResult } from './lib/artistSearch';
@@ -49,6 +49,13 @@ import {
 
 const AUTH_STORAGE_KEY = 'omnistream_auth';
 const AdminDashboard = lazy(() => import('./components/AdminDashboard'));
+
+function readPasswordResetToken() {
+  if (typeof window === 'undefined') return '';
+  const url = new URL(window.location.href);
+  const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''));
+  return hashParams.get('password_reset') || url.searchParams.get('password_reset') || '';
+}
 
 function loadStoredAuth() {
   try {
@@ -71,6 +78,7 @@ export default function App() {
   const [playlistsError, setPlaylistsError] = useState('');
 
   const [users, setUsers] = useState([]);
+  const [passwordResetToken, setPasswordResetToken] = useState(readPasswordResetToken);
   const [auth, setAuth] = useState(() => loadStoredAuth());
   const currentUserId = auth?.user?.user_id || null;
   const authToken = auth?.token || '';
@@ -150,13 +158,26 @@ export default function App() {
   const [blendOpen, setBlendOpen] = useState(false);
   const [blendTargetUserId, setBlendTargetUserId] = useState('');
   const [uploadOpen, setUploadOpen] = useState(false);
-  const [authOpen, setAuthOpen] = useState(false);
+  const [authOpen, setAuthOpen] = useState(() => Boolean(passwordResetToken));
   const [historyOpen, setHistoryOpen] = useState(false);
   const [matchReviewOpen, setMatchReviewOpen] = useState(false);
-  const [accountDataOpen, setAccountDataOpen] = useState(false);
   const [playlistTrack, setPlaylistTrack] = useState(null);
 
   const { localAudioSrc, localNotice } = useLocalUploadSrc(activeTrack, stream, authToken);
+
+  useEffect(() => {
+    if (!passwordResetToken || typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''));
+    if (hashParams.get('password_reset') === passwordResetToken) {
+      hashParams.delete('password_reset');
+      url.hash = hashParams.toString();
+    }
+    if (url.searchParams.get('password_reset') === passwordResetToken) {
+      url.searchParams.delete('password_reset');
+    }
+    window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+  }, [passwordResetToken]);
 
   const artistDiscographies = useMemo(
     () => buildArtistDiscographies(tracks, []),
@@ -180,7 +201,8 @@ export default function App() {
           top &&
           top.view === nextEntry.view &&
           top.playlistId === nextEntry.playlistId &&
-          top.artistName === nextEntry.artistName
+          top.artistName === nextEntry.artistName &&
+          (top.profileSection || 'profile') === (nextEntry.profileSection || 'profile')
         ) {
           return prev;
         }
@@ -364,6 +386,27 @@ export default function App() {
     } catch {
       // Ignore storage errors
     }
+
+  }
+
+  function handleProfileUpdated(profile) {
+    setAuth((current) => {
+      if (!current) return current;
+      const next = {
+        ...current,
+        user: {
+          ...current.user,
+          ...(profile.username ? { username: profile.username } : {}),
+          ...('avatar_url' in profile ? { avatar_url: profile.avatar_url, avatar_version: Date.now() } : {}),
+        },
+      };
+      try {
+        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
   }
 
   const resolveAndPlay = useCallback(
@@ -811,7 +854,8 @@ export default function App() {
         onOpenSync={() => openSyncModal('import')}
         onOpenHistory={() => setHistoryOpen(true)}
         onOpenMatchReview={() => setMatchReviewOpen(true)}
-        onOpenAccountData={() => setAccountDataOpen(true)}
+        onOpenProfile={() => navigateTo({ view: 'profile', profileSection: 'profile', playlistId: null, artistName: '' })}
+        onOpenAccountData={() => navigateTo({ view: 'profile', profileSection: 'data', playlistId: null, artistName: '' })}
       />
 
       <div className="shell-body">
@@ -951,6 +995,26 @@ export default function App() {
             />
           )}
 
+          {activeView === 'profile' && auth?.user && (
+            <ProfilePage
+              token={authToken}
+              section={currentNav.profileSection || 'profile'}
+              onSectionChange={(profileSection) => navigateTo({ view: 'profile', profileSection, playlistId: null, artistName: '' })}
+              onProfileUpdated={handleProfileUpdated}
+              onDeleted={() => {
+                handleSignOut();
+                navigateTo({ view: 'home', playlistId: null, artistName: '' });
+              }}
+            />
+          )}
+
+          {activeView === 'profile' && !auth?.user && (
+            <div className="state-block" role="alert">
+              <h2>Sign in to view your profile</h2>
+              <button type="button" className="btn btn-primary mt-3" onClick={() => setAuthOpen(true)}>Sign in</button>
+            </div>
+          )}
+
           {activeView === 'admin' && auth?.user?.role === 'Admin' && (
             <Suspense fallback={<div className="state-block" role="status">Opening the Control Room…</div>}>
               <AdminDashboard token={authToken} currentUserId={currentUserId} />
@@ -1088,7 +1152,18 @@ export default function App() {
             <button
               type="button"
               className="mobile-nav-btn"
-              onClick={() => setAccountDataOpen(true)}
+              aria-current={activeView === 'profile' && (currentNav.profileSection || 'profile') === 'profile' ? 'page' : undefined}
+              onClick={() => navigateTo({ view: 'profile', profileSection: 'profile', playlistId: null, artistName: '' })}
+              aria-label="Open profile"
+            >
+              <span className="mobile-nav-profile-mark" aria-hidden="true">{auth.user.username.slice(0, 1) || 'O'}</span>
+              <span>Profile</span>
+            </button>
+            <button
+              type="button"
+              className="mobile-nav-btn"
+              aria-current={activeView === 'profile' && currentNav.profileSection === 'data' ? 'page' : undefined}
+              onClick={() => navigateTo({ view: 'profile', profileSection: 'data', playlistId: null, artistName: '' })}
               aria-label="Account data controls"
             >
               <DataIcon width={18} height={18} />
@@ -1169,17 +1244,18 @@ export default function App() {
         onResolved={() => loadLibrary()}
       />
 
-      <AccountDataModal
-        open={accountDataOpen}
-        onClose={() => setAccountDataOpen(false)}
-        token={authToken}
-        onDeleted={handleSignOut}
-      />
-
       <AuthModal
         open={authOpen}
         onClose={() => setAuthOpen(false)}
         onAuthenticated={handleAuthenticated}
+        initialResetToken={passwordResetToken}
+        onConsumeResetToken={() => setPasswordResetToken('')}
+        onPasswordResetComplete={() => {
+          if (auth) {
+            handleSignOut();
+            navigateTo({ view: 'home', playlistId: null, artistName: '' });
+          }
+        }}
       />
     </div>
   );

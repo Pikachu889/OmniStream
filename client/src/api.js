@@ -69,6 +69,72 @@ export function resendLoginCode(challengeId) {
   });
 }
 
+export function requestPasswordReset(email) {
+  return request('/api/auth/password-reset/request', {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  });
+}
+
+export function confirmPasswordReset(token, password) {
+  return request('/api/auth/password-reset/confirm', {
+    method: 'POST',
+    body: JSON.stringify({ token, password }),
+  });
+}
+
+export function fetchMyProfile(token) {
+  return request('/api/users/me/profile', {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function updateMyProfile(username, token) {
+  return request('/api/users/me/profile', {
+    method: 'PATCH',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ username }),
+  });
+}
+
+export async function uploadMyAvatar(file, token) {
+  const res = await fetch(resolveApiUrl('/api/users/me/avatar'), {
+    method: 'POST',
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      'Content-Type': file.type,
+    },
+    body: file,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const error = new Error(data.error || `Profile image upload failed (${res.status})`);
+    error.status = res.status;
+    throw error;
+  }
+  return data;
+}
+
+export async function deleteMyAvatar(token) {
+  return request('/api/users/me/avatar', {
+    method: 'DELETE',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export async function fetchMyAvatar(token) {
+  const res = await fetch(resolveApiUrl('/api/users/me/avatar'), {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    const error = new Error(data.error || `Profile image could not be loaded (${res.status})`);
+    error.status = res.status;
+    throw error;
+  }
+  return res.blob();
+}
+
 export function fetchArtists(query = '', limit = 30, options = {}) {
   return request(`/api/catalog/artists?q=${encodeURIComponent(query)}&limit=${limit}`, options);
 }

@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react';
 import { deleteAccount, deleteImportedAccountData, disconnectProvider, fetchMyConnections } from '../api';
-import Dialog from './ui/Dialog';
 
-export default function AccountDataModal({ open, onClose, token, onDeleted }) {
+export default function AccountDataPanel({ token, onDeleted }) {
   const [connections, setConnections] = useState([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState('');
@@ -26,15 +25,13 @@ export default function AccountDataModal({ open, onClose, token, onDeleted }) {
   }
 
   useEffect(() => {
-    if (open) {
-      setError('');
-      setNotice('');
-      setClearPrompt(false);
-      setClearConfirmed(false);
-      setDeletePhrase('');
-      loadConnections();
-    }
-  }, [open, token]);
+    setError('');
+    setNotice('');
+    setClearPrompt(false);
+    setClearConfirmed(false);
+    setDeletePhrase('');
+    loadConnections();
+  }, [token]);
 
   async function handleDisconnect(platform) {
     setBusy(platform);
@@ -71,7 +68,6 @@ export default function AccountDataModal({ open, onClose, token, onDeleted }) {
     try {
       await deleteAccount(token);
       onDeleted?.();
-      onClose();
     } catch (err) {
       setError(err.message || 'The account could not be deleted.');
     } finally {
@@ -80,12 +76,7 @@ export default function AccountDataModal({ open, onClose, token, onDeleted }) {
   }
 
   return (
-    <Dialog open={open} onClose={onClose} labelledBy="account-data-title" wide>
-      <div className="dialog-head">
-        <div><p className="dialog-kicker">Privacy and account</p><h2 id="account-data-title" className="dialog-title">Account data controls</h2></div>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>Close</button>
-      </div>
-      <div className="dialog-body form-stack">
+      <div className="form-stack">
         <section className="result-panel">
           <h3 className="result-panel-title">Connected providers</h3>
           <p className="field-hint">Disconnecting removes the saved provider credentials from OmniStream. It does not remove imported tracks.</p>
@@ -125,6 +116,5 @@ export default function AccountDataModal({ open, onClose, token, onDeleted }) {
         {notice && <div role="status" className="alert alert-info">{notice}</div>}
         {error && <div role="alert" className="alert alert-error">{error}</div>}
       </div>
-    </Dialog>
   );
 }

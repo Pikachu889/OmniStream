@@ -16,6 +16,7 @@ const MIGRATIONS = [
   'db/12_security_interests_metadata.sql',
   'db/13_login_otp.sql',
   'db/14_track_genre_backfill.sql',
+  'db/15_profile_password_recovery.sql',
 ];
 
 async function main() {

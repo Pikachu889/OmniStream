@@ -51,7 +51,7 @@ test('sign-in OTP can be started, resent, and verified once', async () => {
         challenge.attempts += 1;
         return [{ affectedRows: 1 }, []];
       }
-      if (query.startsWith('SELECT user_id, username, email, role, account_status FROM Users')) {
+      if (query.startsWith('SELECT user_id, username, email, role, account_status, auth_version FROM Users')) {
         return [[{ ...user }], []];
       }
       if (query.startsWith('UPDATE Users SET email_verified')) {

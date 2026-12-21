@@ -41,6 +41,9 @@ async function requireAuthOrStreamTicket(req, res, next) {
     if (!isActiveAccount(account)) {
       return res.status(403).json({ error: `Account is ${account.account_status}` });
     }
+    if (Number(user.auth_version || 0) !== Number(account.auth_version || 0)) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
     req.user = { ...user, role: account.role, account_status: account.account_status };
     return next();
   } catch (error) {
@@ -221,7 +224,12 @@ router.post('/:id/stream-ticket', requireAuth, async (req, res, next) => {
       return res.status(403).json({ error: 'Forbidden: you do not own this audio file' });
     }
     const ticket = signToken(
-      { purpose: 'media_stream', upload_id: uploadId, user_id: req.user.user_id },
+      {
+        purpose: 'media_stream',
+        upload_id: uploadId,
+        user_id: req.user.user_id,
+        auth_version: Number(req.user.auth_version || 0),
+      },
       60
     );
     return res.json({ ticket, expires_in: 60 });

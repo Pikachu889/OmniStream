@@ -10,7 +10,7 @@ const uploadRoutes = require('../../src/backend/routes/uploads');
 function setAccountPool(account) {
   db.setPool({
     execute: async (sql, params = []) => {
-      assert.match(sql, /SELECT user_id, role, account_status FROM Users WHERE user_id = \? LIMIT 1/);
+      assert.match(sql, /SELECT user_id, role, account_status, auth_version FROM Users WHERE user_id = \? LIMIT 1/);
       assert.equal(params[0], 42);
       return [account ? [account] : [], []];
     },
@@ -98,5 +98,48 @@ test('requireAuth rejects tokens for deleted accounts and refreshes the current 
     assert.equal(body.user.account_status, 'Active');
   } finally {
     await new Promise((resolve) => active.server.close(resolve));
+  }
+});
+
+test('requireAuth invalidates tokens issued before a password reset', async () => {
+  const active = await startAuthServer({
+    user_id: 42,
+    role: 'Listener',
+    account_status: 'Active',
+    auth_version: 1,
+  });
+  try {
+    const token = signToken({ user_id: 42, username: 'listener', role: 'Listener', auth_version: 0 });
+    const response = await fetch(active.url, { headers: { Authorization: `Bearer ${token}` } });
+    assert.equal(response.status, 401);
+  } finally {
+    await new Promise((resolve) => active.server.close(resolve));
+  }
+});
+
+test('media stream tickets issued before a password reset are rejected', async () => {
+  setAccountPool({
+    user_id: 42,
+    role: 'Listener',
+    account_status: 'Active',
+    auth_version: 1,
+  });
+  const app = express();
+  app.use('/api/uploads', uploadRoutes);
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const ticket = signToken({
+      purpose: 'media_stream',
+      upload_id: 8,
+      user_id: 42,
+      auth_version: 0,
+    }, 60);
+    const response = await fetch(
+      `http://127.0.0.1:${server.address().port}/api/uploads/8/stream?ticket=${encodeURIComponent(ticket)}`
+    );
+    assert.equal(response.status, 401);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 });

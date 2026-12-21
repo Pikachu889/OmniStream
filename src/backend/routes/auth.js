@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const db = require('../config/db');
 const {
   verifyPassword,
+  isValidPassword,
   signToken,
   verifyToken,
   requireAuth,
@@ -17,7 +18,8 @@ const {
   verifyLoginCode,
 } = require('../services/registrationOtp');
 const { encryptToken, decryptToken } = require('../services/tokenCrypto');
-const { deleteMediaFile } = require('../services/mediaStorage');
+const { deleteMediaFile, getStorageBackend } = require('../services/mediaStorage');
+const { requestPasswordReset, resetPassword } = require('../services/passwordReset');
 const {
   storePkceVerifier,
   consumePkceVerifier,
@@ -29,19 +31,44 @@ const {
 
 const router = express.Router();
 
+router.post('/password-reset/request', async (req, res, next) => {
+  try {
+    const response = await requestPasswordReset({ email: req.body?.email, ip: req.ip });
+    return res.status(202).json(response);
+  } catch (error) {
+    if (error.statusCode === 429) {
+      return res.status(429).json({ error: 'Too many password reset requests. Please try again later.' });
+    }
+    if (error.code === 'MAIL_CONFIG_MISSING' || error.code === 'PASSWORD_RESET_ORIGIN_MISSING') {
+      return res.status(503).json({ error: 'Password reset email is temporarily unavailable. Please try again later.' });
+    }
+    next(error);
+  }
+});
+
+router.post('/password-reset/confirm', async (req, res, next) => {
+  try {
+    const result = await resetPassword({ token: req.body?.token, password: req.body?.password });
+    return res.json(result);
+  } catch (error) {
+    if (error.statusCode) return res.status(error.statusCode).json({ error: error.message });
+    next(error);
+  }
+});
+
 router.post('/register', async (req, res, next) => {
   try {
     const { username, email, password, turnstile_token } = req.body || {};
     const cleanUsername = String(username || '').trim();
     const normalizedEmail = String(email || '').trim().toLowerCase();
-    if (!cleanUsername || cleanUsername.length > 50 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) || !password || String(password).length < 6) {
-      return res.status(400).json({ error: 'Enter a valid username, email, and password (minimum 6 characters).' });
+    if (!cleanUsername || cleanUsername.length > 50 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) || !isValidPassword(password)) {
+      return res.status(400).json({ error: 'Enter a valid username, email, and password (minimum 6 characters, maximum 1024 UTF-8 bytes).' });
     }
     await verifyTurnstile(turnstile_token, { action: 'register', remoteIp: req.ip });
     const result = await startRegistration({
       username: cleanUsername,
       email: normalizedEmail,
-      password: String(password),
+      password,
       ip: req.ip,
     });
     return res.status(202).json({
@@ -112,8 +139,11 @@ router.post('/login/resend', async (req, res, next) => {
 router.post('/login', async (req, res, next) => {
   try {
     const { email, password, turnstile_token } = req.body || {};
-    if (!email || !password) {
+    if (!email || typeof password !== 'string') {
       return res.status(400).json({ error: 'email and password are required' });
+    }
+    if (Buffer.byteLength(password, 'utf8') > 1024) {
+      return res.status(401).json({ error: 'Invalid credentials' });
     }
     await verifyTurnstile(turnstile_token, { action: 'login', remoteIp: req.ip });
     const rows = await db.query(
@@ -568,6 +598,11 @@ router.delete('/me', requireAuth, async (req, res, next) => {
     connection = await db.getPool().getConnection();
     await connection.beginTransaction();
 
+    const [userRows] = await connection.execute(
+      'SELECT avatar_storage_key FROM Users WHERE user_id = ? FOR UPDATE',
+      [userId]
+    );
+    const avatarStorageKey = userRows[0]?.avatar_storage_key || null;
     const [uploads] = await connection.execute(
       `SELECT upload_id, source_id, storage_key FROM Local_Uploads WHERE owner_id = ?`,
       [userId]
@@ -593,7 +628,22 @@ router.delete('/me', requireAuth, async (req, res, next) => {
     }
     await connection.commit();
 
-    const fileCleanup = await Promise.allSettled(uploads.map((upload) => deleteMediaFile(upload.storage_key)));
+    const cleanupTasks = uploads.map((upload) => deleteMediaFile(upload.storage_key));
+    if (avatarStorageKey) {
+      cleanupTasks.push((async () => {
+        const refs = await db.query(
+          'SELECT COUNT(*) AS uses_count FROM Users WHERE avatar_storage_key = ?',
+          [avatarStorageKey]
+        );
+        if (Number(refs[0]?.uses_count || 0) === 0) {
+          const deletedAvatar = await deleteMediaFile(avatarStorageKey);
+          if (!deletedAvatar && getStorageBackend() === 's3') {
+            throw new Error('Stored profile image could not be removed');
+          }
+        }
+      })());
+    }
+    const fileCleanup = await Promise.allSettled(cleanupTasks);
     const cleanupFailures = fileCleanup.filter((result) => result.status === 'rejected').length;
     return res.json({ account_deleted: true, uploads_removed: uploads.length, storage_cleanup_failures: cleanupFailures });
   } catch (err) {
