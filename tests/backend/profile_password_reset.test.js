@@ -208,10 +208,6 @@ function pngFixture() {
   return Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/r3cAAAAASUVORK5CYII=', 'base64');
 }
 
-function waitForBackgroundWork() {
-  return new Promise((resolve) => setImmediate(resolve));
-}
-
 test('profile is self-only; avatar upload validates, stores privately, and cleans replaced files', async () => {
   const mediaDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'omnistream-profile-'));
   const previousDir = process.env.MEDIA_STORAGE_DIR;
@@ -350,7 +346,6 @@ test('password reset is generic for unknown users and email delivery failure doe
     assert.deepEqual(knownBody, {
       message: 'If an eligible account matches that address, password reset instructions will be sent.',
     });
-    await waitForBackgroundWork();
     assert.equal(sentEmails.length, 1);
     const resetUrl = new URL(sentEmails[0].resetUrl);
     assert.equal(resetUrl.origin, 'https://omni-stream.live');
@@ -369,7 +364,6 @@ test('password reset is generic for unknown users and email delivery failure doe
     const failedDelivery = await request(user.email);
     assert.equal(failedDelivery.status, 202);
     assert.deepEqual(await failedDelivery.json(), knownBody);
-    await waitForBackgroundWork();
     assert.equal(resetToken.consumed, true);
   });
 });
@@ -438,13 +432,11 @@ test('password reset rejects invalid, expired, and reused tokens and revokes old
     });
 
     const expiredToken = await requestReset();
-    await waitForBackgroundWork();
     resetToken.expired = true;
     assert.equal((await confirm(expiredToken)).status, 400);
     assert.equal((await confirm('invalid')).status, 400);
 
     const validToken = await requestReset();
-    await waitForBackgroundWork();
     assert.equal((await confirm(validToken, 'short')).status, 400);
     assert.equal((await confirm(validToken, { malformed: true })).status, 400);
     const completed = await confirm(validToken);

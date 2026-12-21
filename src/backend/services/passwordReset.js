@@ -141,21 +141,23 @@ async function requestPasswordReset({ email, ip }) {
   }
 
   const resetUrl = makeResetUrl(token);
-  setImmediate(async () => {
+  try {
+    await sendPasswordReset({ to: user.email, resetUrl });
+  } catch (error) {
+    const code = /^[A-Z0-9_-]{1,40}$/i.test(String(error?.code || ''))
+      ? error.code
+      : 'MAIL_DELIVERY_FAILED';
+    console.warn('[password-reset-email-failed]', JSON.stringify({ code }));
     try {
-      await sendPasswordReset({ to: user.email, resetUrl });
+      await db.query(
+        `UPDATE Password_Reset_Tokens SET consumed_at = NOW()
+         WHERE user_id = ? AND token_hash = ? AND consumed_at IS NULL`,
+        [user.user_id, tokenHash]
+      );
     } catch {
-      try {
-        await db.query(
-          `UPDATE Password_Reset_Tokens SET consumed_at = NOW()
-           WHERE user_id = ? AND token_hash = ? AND consumed_at IS NULL`,
-          [user.user_id, tokenHash]
-        );
-      } catch {
-        console.warn('[password-reset-token-cleanup-failed]');
-      }
+      console.warn('[password-reset-token-cleanup-failed]');
     }
-  });
+  }
   return GENERIC_RESPONSE;
 }
 
