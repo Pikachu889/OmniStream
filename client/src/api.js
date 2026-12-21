@@ -192,6 +192,9 @@ export function resolveAdminReview(reviewId, action, token) {
 }
 export function fetchAdminImports(token) { return adminRequest('/imports', token); }
 export function fetchAdminUploads(token) { return adminRequest('/uploads', token); }
+export function deleteAdminUpload(uploadId, token) {
+  return adminRequest(`/uploads/${encodeURIComponent(uploadId)}`, token, { method: 'DELETE' });
+}
 export function fetchAdminAudit(token) { return adminRequest('/audit', token); }
 
 export function fetchTracks(limit = 50, token) {

@@ -189,7 +189,7 @@ export default function ProfilePage({
                 <div className="form-stack">
                   <label htmlFor="profile-avatar" className="field-label">Profile photo</label>
                   <input id="profile-avatar" className="field" type="file" accept="image/jpeg,image/png,image/webp" disabled={uploading} onChange={handleAvatarChange} />
-                  <p className="field-hint">JPEG, PNG, or WebP · up to 5 MB. Images are stored privately and only served to your signed-in account.</p>
+                  <p className="field-hint">JPEG, PNG, or WebP · up to 5 MB. Stored privately; visible to signed-in listeners in the Blend picker.</p>
                   {profile.avatar_url && <button type="button" className="btn btn-ghost btn-sm self-start" disabled={uploading} onClick={handleRemoveAvatar}>Remove photo</button>}
                 </div>
               </div>

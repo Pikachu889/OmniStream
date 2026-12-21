@@ -3,8 +3,9 @@ const db = require('../config/db');
 const { requireAuth } = require('../middleware/auth');
 const { requireAdmin } = require('../middleware/requireAdmin');
 const { getProviderStatusSummary } = require('../providers');
-const { getStorageStatus, getUserQuotaBytes } = require('../services/mediaStorage');
+const { getStorageStatus, getUserQuotaBytes, deleteMediaFile } = require('../services/mediaStorage');
 const { verifyPlatformSourceRow } = require('../services/playbackResolver');
+const { getSearchTrie } = require('../services/dsaRegistry');
 
 const router = express.Router();
 const ACCOUNT_STATUSES = new Set(['Active', 'Restricted', 'Suspended']);
@@ -372,6 +373,69 @@ router.get('/uploads', async (req, res, next) => {
   } catch (error) {
     next(error);
   }
+});
+
+router.delete('/uploads/:uploadId', async (req, res, next) => {
+  const uploadId = Number(req.params.uploadId);
+  if (!Number.isSafeInteger(uploadId) || uploadId <= 0) {
+    return res.status(400).json({ error: 'Invalid upload id.' });
+  }
+
+  let connection;
+  let storageKey;
+  let ownerId;
+  try {
+    connection = await db.getPool().getConnection();
+    await connection.beginTransaction();
+    const [uploads] = await connection.execute(
+      `SELECT upload_id, owner_id, master_track_id, storage_key
+       FROM Local_Uploads
+       WHERE upload_id = ?
+       FOR UPDATE`,
+      [uploadId]
+    );
+    const upload = uploads[0];
+    if (!upload) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Upload not found.' });
+    }
+
+    storageKey = upload.storage_key;
+    ownerId = upload.owner_id;
+    await connection.execute(
+      'DELETE FROM Master_Tracks WHERE master_track_id = ?',
+      [upload.master_track_id]
+    );
+    await writeAudit(
+      connection,
+      req.adminUser.user_id,
+      'admin_user_upload_deleted',
+      'Local_Uploads',
+      uploadId,
+      `Removed uploaded track for user ${ownerId}`
+    );
+    await connection.commit();
+  } catch (error) {
+    if (connection) await connection.rollback().catch(() => {});
+    return next(error);
+  } finally {
+    if (connection) connection.release();
+  }
+
+  let storageCleanupPending = false;
+  try {
+    await deleteMediaFile(storageKey);
+  } catch {
+    storageCleanupPending = true;
+    console.warn('[admin-upload-storage-cleanup-failed]');
+  }
+  getSearchTrie(true).catch(() => {});
+
+  return res.status(storageCleanupPending ? 202 : 200).json({
+    deleted: true,
+    upload_id: uploadId,
+    storage_cleanup_pending: storageCleanupPending,
+  });
 });
 
 router.get('/audit', async (req, res, next) => {

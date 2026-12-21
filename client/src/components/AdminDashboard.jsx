@@ -7,6 +7,7 @@ import {
   fetchAdminSources,
   fetchAdminUploads,
   fetchAdminUsers,
+  deleteAdminUpload,
   resolveAdminReview,
   updateAdminUserStatus,
   verifyAdminSource,
@@ -134,8 +135,8 @@ export default function AdminDashboard({ token, currentUserId }) {
     setError('');
     setNotice('');
     try {
-      await action();
-      setNotice(successMessage);
+      const result = await action();
+      setNotice(typeof successMessage === 'function' ? successMessage(result) : successMessage);
       await loadData();
     } catch (actionError) {
       setError(actionError.message || 'The admin action could not be completed.');
@@ -490,11 +491,12 @@ export default function AdminDashboard({ token, currentUserId }) {
           <div>
             <span className="admin-eyebrow">Storage</span>
             <h2>Local audio uploads</h2>
+            <p className="admin-footnote">Removing an upload also removes its track from playlists, saved lists, and listening history.</p>
           </div>
           <span className="admin-toolbar-note">Per-user quota: {formatBytes(panelData.quota_bytes_per_user)}</span>
         </div>
         <DataTable label="User audio uploads">
-          <thead><tr><th>File</th><th>Owner</th><th>Catalog track</th><th>Size</th><th>Rights confirmed</th><th>Uploaded</th></tr></thead>
+          <thead><tr><th>File</th><th>Owner</th><th>Catalog track</th><th>Size</th><th>Rights confirmed</th><th>Uploaded</th><th>Actions</th></tr></thead>
           <tbody>
             {uploads.map((upload) => (
               <tr key={upload.upload_id}>
@@ -504,6 +506,27 @@ export default function AdminDashboard({ token, currentUserId }) {
                 <td className="tabular">{formatBytes(upload.file_size_bytes)}</td>
                 <td><StatusBadge value={upload.rights_confirmed ? 'Confirmed' : 'Not confirmed'} /></td>
                 <td>{formatDate(upload.created_at)}</td>
+                <td>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    disabled={workingKey === `upload-${upload.upload_id}`}
+                    aria-label={`Remove ${upload.original_filename || 'uploaded audio'}`}
+                    onClick={() => {
+                      const filename = upload.original_filename || `upload ${upload.upload_id}`;
+                      if (!window.confirm(`Permanently remove "${filename}"? This also removes the track from playlists, saved lists, and listening history.`)) return;
+                      runAction(
+                        `upload-${upload.upload_id}`,
+                        () => deleteAdminUpload(upload.upload_id, token),
+                        (result) => result.storage_cleanup_pending
+                          ? `Upload ${upload.upload_id} was removed from the database, but storage cleanup failed and needs follow-up.`
+                          : `Removed "${filename}" and its stored audio.`
+                      );
+                    }}
+                  >
+                    {workingKey === `upload-${upload.upload_id}` ? 'Removing…' : 'Remove'}
+                  </button>
+                </td>
               </tr>
             ))}
           </tbody>
