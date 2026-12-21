@@ -22,6 +22,15 @@ export default function StartupIntro() {
     removeTimer.current = window.setTimeout(() => setVisible(false), FADE_OUT_MS);
   }, []);
 
+  const startPlayback = useCallback((event) => {
+    try {
+      const playback = event.currentTarget.play();
+      if (playback?.catch) playback.catch(finish);
+    } catch {
+      finish();
+    }
+  }, [finish]);
+
   useEffect(() => {
     if (!visible) return undefined;
     const timeout = window.setTimeout(finish, 8000);
@@ -64,6 +73,7 @@ export default function StartupIntro() {
         tabIndex={-1}
         onEnded={finish}
         onError={finish}
+        onCanPlay={startPlayback}
       >
         <source src="/omnistream-startup.mp4" type="video/mp4" />
       </video>
