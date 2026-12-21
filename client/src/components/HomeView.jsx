@@ -8,7 +8,6 @@ import {
   QueueIcon,
   RefreshIcon,
   SignalBars,
-  SignalMark,
   SyncIcon,
   UploadIcon,
 } from './ui/Icons';
@@ -117,9 +116,7 @@ export default function HomeView({
               {username.slice(0, 2)}
             </span>
           ) : (
-            <span className="brand-mark" aria-hidden="true">
-              <SignalMark size={18} />
-            </span>
+            <img className="brand-icon" src="/omnistream-icon.webp" alt="" aria-hidden="true" />
           )}
           <div className="min-w-0">
             <p className="text-xs text-muted">Welcome back,</p>

@@ -32,6 +32,7 @@ import AuthModal from './components/AuthModal';
 import HistoryPanel from './components/HistoryPanel';
 import MatchReviewModal from './components/MatchReviewModal';
 import ProfilePage from './components/ProfilePage';
+import StartupIntro from './components/StartupIntro';
 import { DataIcon, HistoryIcon, HomeIcon, LibraryIcon, ReviewIcon, SearchIcon, SyncIcon } from './components/ui/Icons';
 import { buildArtistDiscographies } from './lib/artists';
 import { isPlayableArtistSearchResult } from './lib/artistSearch';
@@ -826,6 +827,7 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      <StartupIntro />
       <ShellHeader
         activeView={activeView}
         canGoBack={canNavBack}

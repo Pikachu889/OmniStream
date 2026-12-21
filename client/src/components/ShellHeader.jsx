@@ -7,7 +7,6 @@ import {
   BlendIcon,
   HomeIcon,
   ReviewIcon,
-  SignalMark,
   SyncIcon,
   UploadIcon,
 } from './ui/Icons';
@@ -67,9 +66,7 @@ export default function ShellHeader({
           onClick={() => onNavigate('home')}
           aria-label="OmniStream Home"
         >
-          <span className="brand-mark">
-            <SignalMark size={19} />
-          </span>
+          <img className="brand-icon" src="/omnistream-icon.webp" alt="" aria-hidden="true" />
           <span className="brand-word">OmniStream</span>
         </button>
 
