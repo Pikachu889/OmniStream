@@ -1,7 +1,34 @@
 import { useEffect, useMemo, useState } from 'react';
-import { createBlendPlaylist } from '../api';
+import { createBlendPlaylist, fetchUserAvatar } from '../api';
 import Dialog from './ui/Dialog';
 import { BlendIcon, CheckIcon, CloseIcon } from './ui/Icons';
+
+function ListenerAvatar({ user, token }) {
+  const [avatarUrl, setAvatarUrl] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl = '';
+    setAvatarUrl('');
+    if (!token || !user.avatar_url) return undefined;
+    fetchUserAvatar(user.user_id, token).then((blob) => {
+      if (!active) return;
+      objectUrl = URL.createObjectURL(blob);
+      setAvatarUrl(objectUrl);
+    }).catch(() => {});
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [user.user_id, user.avatar_url, token]);
+
+  if (avatarUrl) return <img className="avatar" src={avatarUrl} alt="" aria-hidden="true" />;
+  return (
+    <span className="avatar" aria-hidden="true">
+      {String(user.username || 'U').slice(0, 2)}
+    </span>
+  );
+}
 
 export default function BlendDialog({
   open,
@@ -168,9 +195,7 @@ export default function BlendDialog({
                         aria-pressed={selected}
                         onClick={() => setOtherUserId(String(user.user_id))}
                       >
-                        <span className="avatar" aria-hidden="true">
-                          {String(user.username || 'U').slice(0, 2)}
-                        </span>
+                        <ListenerAvatar user={user} token={authToken} />
                         <span className="listener-name">{user.username}</span>
                       </button>
                     );

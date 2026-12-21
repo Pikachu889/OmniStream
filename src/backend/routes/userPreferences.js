@@ -85,6 +85,34 @@ router.get('/me/avatar', async (req, res, next) => {
   }
 });
 
+router.get('/:userId/avatar', async (req, res, next) => {
+  const userId = Number(req.params.userId);
+  if (!Number.isSafeInteger(userId) || userId <= 0) {
+    return res.status(400).json({ error: 'Invalid user id.' });
+  }
+  try {
+    const rows = await db.query(
+      `SELECT avatar_storage_key, avatar_mime_type
+       FROM Users
+       WHERE user_id = ? AND account_status = 'Active'
+       LIMIT 1`,
+      [userId]
+    );
+    const avatar = rows[0];
+    if (!avatar?.avatar_storage_key || !avatar.avatar_mime_type) {
+      return res.status(404).json({ error: 'Profile image not found.' });
+    }
+    const stream = await openMediaReadStream(avatar.avatar_storage_key);
+    res.setHeader('Content-Type', avatar.avatar_mime_type);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    stream.on('error', next);
+    return stream.pipe(res);
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.post('/me/avatar', express.raw({ type: '*/*', limit: MAX_AVATAR_BYTES }), async (req, res, next) => {
   const buffer = req.body;
   const mimeType = req.headers['content-type'] || '';

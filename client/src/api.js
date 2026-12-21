@@ -135,6 +135,19 @@ export async function fetchMyAvatar(token) {
   return res.blob();
 }
 
+export async function fetchUserAvatar(userId, token) {
+  const res = await fetch(resolveApiUrl(`/api/users/${encodeURIComponent(userId)}/avatar`), {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    const error = new Error(data.error || `Profile image could not be loaded (${res.status})`);
+    error.status = res.status;
+    throw error;
+  }
+  return res.blob();
+}
+
 export function fetchArtists(query = '', limit = 30, options = {}) {
   return request(`/api/catalog/artists?q=${encodeURIComponent(query)}&limit=${limit}`, options);
 }

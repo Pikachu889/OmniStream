@@ -43,18 +43,25 @@ let resetToken;
 function execute(sql, params = []) {
   const query = String(sql).replace(/\s+/g, ' ').trim();
   if (query.startsWith('SELECT user_id, role, account_status, auth_version FROM Users')) {
-    return [[user.user_id === Number(params[0]) ? {
-      user_id: user.user_id,
-      role: user.role,
-      account_status: user.account_status,
-      auth_version: user.auth_version,
+    const userId = Number(params[0]);
+    return [[userId === user.user_id || userId === 8 ? {
+      user_id: userId,
+      role: 'Listener',
+      account_status: 'Active',
+      auth_version: userId === user.user_id ? user.auth_version : 0,
     } : undefined].filter(Boolean), []];
   }
   if (query.startsWith('SELECT user_id, username, email, avatar_storage_key FROM Users')) {
     return [[user.user_id === Number(params[0]) ? { ...user } : undefined].filter(Boolean), []];
   }
-  if (query.startsWith('SELECT avatar_storage_key, avatar_mime_type FROM Users')) {
+  if (query.startsWith('SELECT avatar_storage_key, avatar_mime_type FROM Users WHERE user_id = ? LIMIT 1')) {
     return [[user.user_id === Number(params[0]) ? {
+      avatar_storage_key: user.avatar_storage_key,
+      avatar_mime_type: user.avatar_mime_type,
+    } : undefined].filter(Boolean), []];
+  }
+  if (query.startsWith('SELECT avatar_storage_key, avatar_mime_type FROM Users WHERE user_id = ? AND account_status')) {
+    return [[user.user_id === Number(params[0]) && user.account_status === 'Active' ? {
       avatar_storage_key: user.avatar_storage_key,
       avatar_mime_type: user.avatar_mime_type,
     } : undefined].filter(Boolean), []];
@@ -272,6 +279,22 @@ test('profile is self-only; avatar upload validates, stores privately, and clean
       assert.equal(image.headers.get('content-type'), 'image/png');
       assert.equal(image.headers.get('cache-control'), 'private, no-store');
       assert.deepEqual(Buffer.from(await image.arrayBuffer()), pngFixture());
+
+      const anotherUserToken = signToken({
+        user_id: 8,
+        username: 'another-listener',
+        role: 'Listener',
+        auth_version: 0,
+      });
+      const sharedImage = await fetch(`${baseUrl}/api/users/7/avatar`, {
+        headers: authHeaders(anotherUserToken),
+      });
+      assert.equal(sharedImage.status, 200);
+      assert.equal(sharedImage.headers.get('cache-control'), 'private, no-store');
+      assert.deepEqual(Buffer.from(await sharedImage.arrayBuffer()), pngFixture());
+
+      const privateImageUnauthenticated = await fetch(`${baseUrl}/api/users/7/avatar`);
+      assert.equal(privateImageUnauthenticated.status, 401);
 
       const removed = await fetch(`${baseUrl}/api/users/me/avatar`, { method: 'DELETE', headers: authHeaders(token) });
       assert.equal(removed.status, 200);
