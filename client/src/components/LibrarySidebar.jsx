@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   AlertIcon,
+  BlendIcon,
   LibraryIcon,
   PlusIcon,
   RefreshIcon,
@@ -43,6 +44,7 @@ export default function LibrarySidebar({
   onSelectPlaylist,
   onNavigateLibrary,
   onRetry,
+  onCreatePlaylist,
   onCreateBlend,
   onImport,
 }) {
@@ -75,12 +77,27 @@ export default function LibrarySidebar({
         <div className="sidebar-head-actions">
           <button
             type="button"
-            onClick={onCreateBlend}
+            onClick={() => {
+              onCreatePlaylist?.();
+              onCloseDrawer?.();
+            }}
+            className="icon-btn icon-btn-sm sidebar-label"
+            aria-label="Create a new playlist"
+            title="New playlist"
+          >
+            <PlusIcon width={16} height={16} />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onCreateBlend?.();
+              onCloseDrawer?.();
+            }}
             className="icon-btn icon-btn-sm sidebar-label"
             aria-label="Create a blend playlist"
             title="Create blend"
           >
-            <PlusIcon width={16} height={16} />
+            <BlendIcon width={15} height={15} />
           </button>
           <button
             type="button"
@@ -143,15 +160,39 @@ export default function LibrarySidebar({
 
         {!loading && !error && playlists.length === 0 && (
           <div className="sidebar-callout">
-            <h3 className="sidebar-callout-title">Create your first blend</h3>
+            <h3 className="sidebar-callout-title">Start your collection</h3>
             <p className="sidebar-callout-sub">
-              Combine listening tastes with another listener or import playlists from a service.
+              Create a playlist, combine listening tastes in a blend, or import from a service.
             </p>
             <div className="flex flex-wrap gap-2 mt-1">
-              <button type="button" onClick={onCreateBlend} className="btn btn-primary btn-sm">
+              <button
+                type="button"
+                onClick={() => {
+                  onCreatePlaylist?.();
+                  onCloseDrawer?.();
+                }}
+                className="btn btn-primary btn-sm"
+              >
+                New playlist
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onCreateBlend?.();
+                  onCloseDrawer?.();
+                }}
+                className="btn btn-secondary btn-sm"
+              >
                 Make a blend
               </button>
-              <button type="button" onClick={onImport} className="btn btn-secondary btn-sm">
+              <button
+                type="button"
+                onClick={() => {
+                  onImport?.();
+                  onCloseDrawer?.();
+                }}
+                className="btn btn-secondary btn-sm"
+              >
                 Import
               </button>
             </div>

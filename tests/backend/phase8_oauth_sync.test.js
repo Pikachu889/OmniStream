@@ -98,7 +98,7 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
       if (q.includes('FROM Playlist_Tracks pt') && q.includes('LEFT JOIN Platform_Sources ps')) {
         return [
           [
-            { master_track_id: 1, title: 'Neon Boulevard', external_track_id: 'sp_001' },
+            { master_track_id: 1, title: 'Neon Boulevard', external_track_id: 'AbCdEfGhIjKlMnOpQrStUv' },
             { master_track_id: 2, title: 'Laser Rain', external_track_id: null },
           ],
           [],
@@ -310,6 +310,98 @@ test('Phase 8: PKCE OAuth, paginated preview/import with rate-limit resume, and 
     assert.equal(expBody.status, 'Partial_Failure');
     assert.equal(expBody.tracks_processed, 1);
     assert.equal(expBody.unmatched_tracks.length, 1);
+  } finally {
+    global.fetch = originalFetch;
+    await new Promise((resolve) => server.close(resolve));
+    if (prevEnv.id === undefined) delete process.env.SPOTIFY_CLIENT_ID;
+    else process.env.SPOTIFY_CLIENT_ID = prevEnv.id;
+    if (prevEnv.sec === undefined) delete process.env.SPOTIFY_CLIENT_SECRET;
+    else process.env.SPOTIFY_CLIENT_SECRET = prevEnv.sec;
+    if (prevEnv.red === undefined) delete process.env.SPOTIFY_REDIRECT_URI;
+    else process.env.SPOTIFY_REDIRECT_URI = prevEnv.red;
+  }
+});
+
+test('Phase 8: export skips malformed Spotify track IDs instead of writing them to the provider', async () => {
+  setMockPoolWithActiveUsers(db, {
+    execute: async (sql, params = []) => {
+      const q = sql.replace(/\s+/g, ' ').trim();
+      if (q.includes('SELECT connection_id, access_token, refresh_token, token_expires_at')) {
+        return [[{
+          connection_id: 1,
+          access_token: encryptToken('sp_valid_tok'),
+          refresh_token: encryptToken('sp_ref_tok'),
+          token_expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        }], []];
+      }
+      if (q.includes('SELECT playlist_id, owner_id, title FROM Playlists')) {
+        return [[{ playlist_id: 1, owner_id: 7, title: 'Malformed Export' }], []];
+      }
+      if (q.includes('FROM Playlist_Tracks pt') && q.includes('LEFT JOIN Platform_Sources ps')) {
+        return [[{
+          master_track_id: 9,
+          title: 'Bad ID Song',
+          duration_seconds: 180,
+          is_demo: 0,
+          artists: 'Artist X',
+          external_track_id: 'sp_001',
+          stream_uri: null,
+          origin_type: 'import',
+        }], []];
+      }
+      if (q.startsWith('UPDATE Playlists SET last_exported_at') || q.startsWith('INSERT INTO Sync_Logs')) {
+        return [{ affectedRows: 1 }, []];
+      }
+      return [[], []];
+    },
+  });
+
+  const prevEnv = {
+    id: process.env.SPOTIFY_CLIENT_ID,
+    sec: process.env.SPOTIFY_CLIENT_SECRET,
+    red: process.env.SPOTIFY_REDIRECT_URI,
+  };
+  process.env.SPOTIFY_CLIENT_ID = 'sp_id';
+  process.env.SPOTIFY_CLIENT_SECRET = 'sp_sec';
+  process.env.SPOTIFY_REDIRECT_URI = 'http://localhost:3001/api/auth/Spotify/callback';
+
+  const originalFetch = global.fetch;
+  const providerCalls = [];
+  global.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1:')) return originalFetch(url, opts);
+    providerCalls.push({ url: u, method: (opts?.method || 'GET').toUpperCase() });
+    if (u.startsWith('https://api.spotify.com/v1/search?')) {
+      return new Response(JSON.stringify({ tracks: { items: [] } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    throw new Error(`Malformed ID must not trigger an external write: ${u}`);
+  };
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const userToken = signToken({ user_id: 7, username: 'ali_dev', role: 'Creator' });
+
+  try {
+    const res = await originalFetch(`${baseUrl}/api/sync/Spotify/export-playlist`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playlist_id: 1, approved: true }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.status, 'Rolled_Back');
+    assert.equal(body.tracks_processed, 0);
+    assert.equal(body.total_count, 1);
+    assert.deepEqual(body.unmatched_tracks.map((track) => track.master_track_id), [9]);
+    assert.equal(body.external_playlist_id, null);
+    assert.ok(
+      providerCalls.every((call) => call.method === 'GET' && call.url.includes('/search?')),
+      'malformed ID must never be sent to playlist creation or item-add endpoints'
+    );
   } finally {
     global.fetch = originalFetch;
     await new Promise((resolve) => server.close(resolve));

@@ -97,6 +97,22 @@ export function updateMyProfile(username, token) {
   });
 }
 
+export function requestEmailChange(email, currentPassword, token) {
+  return request('/api/users/me/email-change/request', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ email, current_password: currentPassword }),
+  });
+}
+
+export function confirmEmailChange(challengeId, code, token) {
+  return request('/api/users/me/email-change/confirm', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ challenge_id: challengeId, code }),
+  });
+}
+
 export async function uploadMyAvatar(file, token) {
   const res = await fetch(resolveApiUrl('/api/users/me/avatar'), {
     method: 'POST',
@@ -230,9 +246,18 @@ export function addTracksToPlaylistBatch(playlistId, trackIds, token) {
   });
 }
 
-export function fetchTrackStream(trackId, platform = '') {
+export function fetchTrackStream(trackId, platform = '', signal) {
   const qs = platform ? `?platform=${encodeURIComponent(platform)}` : '';
-  return request(`/api/tracks/${trackId}/stream${qs}`);
+  return request(`/api/tracks/${trackId}/stream${qs}`, signal ? { signal } : {});
+}
+
+export function resolvePlaybackFallback(payload, token, signal) {
+  return request('/api/tracks/playback/fallback', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
+  });
 }
 
 export function searchTracks(query, signal) {
@@ -265,12 +290,34 @@ export function fetchPlaylistDetail(playlistId, token) {
   });
 }
 
+export function createPlaylist({ title, description, is_public = true }, token) {
+  return request('/api/playlists', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({
+      title,
+      ...(description !== undefined ? { description } : {}),
+      is_public: Boolean(is_public),
+    }),
+  });
+}
+
 export function addTrackToPlaylist(playlistId, trackId, token) {
   return request(`/api/playlists/${playlistId}/tracks`, {
     method: 'POST',
     headers: token ? { Authorization: `Bearer ${token}` } : {},
     body: JSON.stringify({ master_track_id: trackId }),
   });
+}
+
+export function removeTrackFromPlaylist(playlistId, trackId, token) {
+  return request(
+    `/api/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(trackId)}`,
+    {
+      method: 'DELETE',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    }
+  );
 }
 
 export function saveCatalogTrack(item, token) {
@@ -379,7 +426,7 @@ export function exportProviderPlaylist(platform, playlistId, approved, token) {
   return request(`/api/sync/${encodeURIComponent(platform)}/export-playlist`, {
     method: 'POST',
     headers: token ? { Authorization: `Bearer ${token}` } : {},
-    body: JSON.stringify({ playlist_id: Number(playlistId), approved }),
+    body: JSON.stringify({ playlist_id: Number(playlistId), approved: approved === true }),
   });
 }
 

@@ -168,16 +168,21 @@ function classifyOAuthFailure(provider, status, data, stage, meta) {
     );
   }
   if (safeCode === 'invalid_grant') {
+    const isRefresh = String(stage || '').includes('token_refresh');
     return new ProviderError(
       502,
       provider,
-      'OAUTH_ERROR',
-      `${provider} authorization code or refresh token is invalid or expired. Reconnect the ${provider} account.`,
+      isRefresh ? 'TOKEN_EXPIRED' : 'OAUTH_ERROR',
+      isRefresh
+        ? `${provider} session expired or was revoked during ${stage}. Reconnect the ${provider} account.`
+        : `${provider} authorization code or refresh token is invalid or expired. Reconnect the ${provider} account.`,
       null,
       {
         ...meta,
         reason: 'invalid_grant',
-        recovery: `Start the ${provider} connection again to get a fresh authorization code.`,
+        recovery: isRefresh
+          ? `Reconnect the ${provider} account to authorize a fresh session.`
+          : `Start the ${provider} connection again to get a fresh authorization code.`,
       }
     );
   }
@@ -206,6 +211,20 @@ function classifyOAuthFailure(provider, status, data, stage, meta) {
       ...(safeCode ? { reason: safeCode } : {}),
       recovery: `Verify the ${provider} callback URL, requested scopes, and client configuration, then reconnect.`,
     }
+  );
+}
+
+function isInsufficientScopeResponse(data, combinedLower) {
+  const googleReasons = Array.isArray(data?.error?.errors)
+    ? data.error.errors.map((e) => String(e?.reason || '').toLowerCase())
+    : [];
+  const detailReasons = Array.isArray(data?.error?.details)
+    ? data.error.details.map((d) => String(d?.reason || '').toLowerCase())
+    : [];
+  if (googleReasons.includes('insufficientpermissions')) return true;
+  if (detailReasons.includes('access_token_scope_insufficient')) return true;
+  return /insufficient.*scope|scope.*required|missing.*scope|insufficientpermissions|access_token_scope_insufficient|insufficient authentication scopes/i.test(
+    combinedLower
   );
 }
 
@@ -267,17 +286,17 @@ function classifyHttpFailure(provider, res, data, rawText, stage, meta) {
         }
       );
     }
-    if (providerLower === 'spotify' && /insufficient.*scope|scope.*required|missing.*scope/.test(combinedLower)) {
+    if (isInsufficientScopeResponse(data, combinedLower)) {
       return new ProviderError(
         502,
         provider,
         'MISSING_SCOPE',
-        `Spotify denied ${stage} because a required permission was not granted. Reconnect Spotify and approve all requested scopes.`,
+        `${provider} denied ${stage} because a required permission was not granted. Reconnect ${provider} and approve all requested scopes.`,
         null,
         {
           ...baseMeta,
           reason: 'missing_scope',
-          recovery: 'Reconnect Spotify and approve the requested permissions before retrying.',
+          recovery: `Reconnect ${provider} and approve the requested permissions before retrying.`,
         }
       );
     }
@@ -520,9 +539,36 @@ async function requestProviderJson(url, options = {}, provider = 'Provider') {
   }
 }
 
+function createPlaylistExportWriter(accessToken, refreshAccessToken) {
+  let token = accessToken;
+  let refreshAttempted = false;
+  return async (url, options, provider) => {
+    const write = () => requestProviderJson(url, {
+      ...options,
+      headers: { ...options.headers, Authorization: `Bearer ${token}` },
+      retry: false,
+    }, provider);
+
+    try {
+      return await write();
+    } catch (error) {
+      if (error.code !== 'TOKEN_EXPIRED' || error.upstreamStatus !== 401 ||
+          refreshAttempted || typeof refreshAccessToken !== 'function') throw error;
+      refreshAttempted = true;
+      try {
+        token = await refreshAccessToken();
+      } catch (refreshError) {
+        throw refreshError.code === 'MISSING_SCOPE' ? refreshError : error;
+      }
+      return write();
+    }
+  };
+}
+
 module.exports = {
   ProviderError,
   normalizeProviderTrack,
   normalizeArtworkUrl,
   requestProviderJson,
+  createPlaylistExportWriter,
 };

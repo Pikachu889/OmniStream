@@ -118,8 +118,8 @@ async function requestPasswordReset({ email, ip }) {
     await connection.beginTransaction();
     const [lockedUsers] = await connection.execute(
       `SELECT user_id FROM Users WHERE user_id = ? AND account_status = 'Active'
-       AND email_verified = TRUE FOR UPDATE`,
-      [user.user_id]
+       AND email_verified = TRUE AND email = ? FOR UPDATE`,
+      [user.user_id, normalizedEmail]
     );
     if (!lockedUsers[0]) {
       await connection.rollback();

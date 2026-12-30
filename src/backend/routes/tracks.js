@@ -1,6 +1,7 @@
 const express = require('express');
 const db = require('../config/db');
-const { requireAuth } = require('../middleware/auth');
+const { optionalAuth, requireAuth } = require('../middleware/auth');
+const { createRateLimiter } = require('../middleware/rateLimit');
 const { recordAuditLog } = require('../services/operationalSafety');
 const {
   streamCache,
@@ -11,9 +12,12 @@ const {
   MIN_FALLBACK_CONFIDENCE,
   buildPlaybackMetadata,
   verifyPlatformSourceRow,
+  resolvePlaybackFallback,
 } = require('../services/playbackResolver');
 
 const router = express.Router();
+const fallbackRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
+const VALID_FALLBACK_REASONS = new Set(['source_unavailable', 'embed_error', 'load_timeout']);
 
 async function canModifyTrackSources(user, trackId) {
   if (!user) return false;
@@ -30,6 +34,117 @@ async function canModifyTrackSources(user, trackId) {
 }
 
 const VALID_PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload']);
+
+router.post('/playback/fallback', fallbackRateLimiter, optionalAuth, async (req, res, next) => {
+  try {
+    const {
+      master_track_id,
+      track,
+      failed_platform = null,
+      failed_external_track_id,
+      excluded_platforms,
+      reason,
+    } = req.body || {};
+
+    if (!VALID_FALLBACK_REASONS.has(reason)) {
+      return res.status(400).json({
+        error: 'reason must be source_unavailable, embed_error, or load_timeout',
+      });
+    }
+    if (failed_platform !== null && !VALID_PLATFORMS.has(failed_platform)) {
+      return res.status(400).json({
+        error: 'failed_platform must be Spotify, YouTube, SoundCloud, Local_Upload, or null',
+      });
+    }
+    if (failed_platform === null && reason !== 'source_unavailable') {
+      return res.status(400).json({ error: 'The failed platform is required for a playback error' });
+    }
+    if (
+      failed_external_track_id !== undefined &&
+      failed_external_track_id !== null &&
+      (typeof failed_external_track_id !== 'string' || failed_external_track_id.trim().length > 255)
+    ) {
+      return res.status(400).json({ error: 'failed_external_track_id must be a string up to 255 characters' });
+    }
+    if (excluded_platforms !== undefined) {
+      if (
+        !Array.isArray(excluded_platforms) ||
+        excluded_platforms.length > 10 ||
+        excluded_platforms.some((p) => !VALID_PLATFORMS.has(p))
+      ) {
+        return res.status(400).json({ error: 'excluded_platforms must be an array of valid platforms' });
+      }
+    }
+
+    let parsedMasterTrackId = null;
+    let normalizedLiveTrack = null;
+
+    if (master_track_id !== undefined && master_track_id !== null) {
+      const id = Number(master_track_id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'master_track_id must be a positive integer' });
+      }
+      parsedMasterTrackId = id;
+    } else if (track && typeof track === 'object' && !Array.isArray(track)) {
+      if (failed_platform === null) {
+        return res.status(400).json({ error: 'A failed platform is required for live tracks' });
+      }
+      const title = typeof track.title === 'string' ? track.title.trim() : '';
+      if (!title || title.length > 255) {
+        return res.status(400).json({ error: 'track.title is required and must be 1-255 characters' });
+      }
+      if (
+        track.artists !== undefined &&
+        track.artists !== null &&
+        typeof track.artists !== 'string' &&
+        (!Array.isArray(track.artists) || track.artists.some((a) => typeof a !== 'string'))
+      ) {
+        return res.status(400).json({ error: 'track.artists must be a string or array of strings' });
+      }
+      const durationMs =
+        track.duration_ms === undefined || track.duration_ms === null ? 0 : Number(track.duration_ms);
+      if (!Number.isFinite(durationMs) || durationMs < 0) {
+        return res.status(400).json({ error: 'track.duration_ms must be a non-negative number' });
+      }
+      if (
+        track.isrc !== undefined &&
+        track.isrc !== null &&
+        (typeof track.isrc !== 'string' || track.isrc.trim().length > 20)
+      ) {
+        return res.status(400).json({ error: 'track.isrc must be a string up to 20 characters' });
+      }
+      normalizedLiveTrack = {
+        title,
+        artists: track.artists ?? [],
+        duration_ms: durationMs,
+        isrc: track.isrc ? track.isrc.trim() : null,
+      };
+    } else {
+      return res.status(400).json({ error: 'Either master_track_id or a valid track object is required' });
+    }
+
+    const resolved = await resolvePlaybackFallback({
+      masterTrackId: parsedMasterTrackId,
+      track: normalizedLiveTrack,
+      failedPlatform: failed_platform,
+      failedExternalTrackId: failed_external_track_id ?? null,
+      excludedPlatforms: excluded_platforms || [],
+      reason,
+      userId: req.user?.user_id || null,
+    });
+
+    if (!resolved) {
+      return res.status(404).json({
+        error: 'No safe playback fallback found for this track',
+        code: 'NO_PLAYBACK_FALLBACK',
+      });
+    }
+
+    return res.json(resolved);
+  } catch (err) {
+    next(err);
+  }
+});
 
 router.get('/', requireAuth, async (req, res, next) => {
   try {

@@ -118,7 +118,7 @@ test('Phase 5: real OAuth callback, token encryption at rest, refresh, and disco
         return [row ? [row] : [], []];
       }
       if (q.startsWith('UPDATE Connected_Accounts')) {
-        const [encAccess, encRefresh, _exp, _cid, userId] = params;
+        const [encAccess, encRefresh, _exp, _scopes, _cid, userId] = params;
         const row = savedConnections.get(`${userId}:Spotify`);
         if (row) {
           row.access_token = encAccess;

@@ -176,9 +176,21 @@ function createMailer({
     });
   }
 
+  async function sendEmailChangeOtp({ to, code }) {
+    const safeCode = String(code).replace(/[^0-9]/g, '');
+    return sendEmail({
+      to,
+      purpose: 'email_change',
+      subject: 'Confirm your new OmniStream email address',
+      text: `Your OmniStream email change verification code is ${safeCode}. It expires in 10 minutes. If you did not request this, you can ignore this email.`,
+      html: `<p>Your OmniStream email change verification code is:</p><p style="font-size:24px;font-weight:700;letter-spacing:0.2em">${safeCode}</p><p>It expires in 10 minutes. If you did not request this, you can ignore this email.</p>`,
+    });
+  }
+
   return {
     sendRegistrationOtp: ({ to, code }) => sendOtp({ to, code, purpose: 'registration' }),
     sendLoginOtp: ({ to, code }) => sendOtp({ to, code, purpose: 'login' }),
+    sendEmailChangeOtp,
     sendPasswordReset,
     assertEmailDeliveryConfigured,
   };
@@ -193,6 +205,7 @@ module.exports = {
   createMailer,
   sendRegistrationOtp: defaultMailer.sendRegistrationOtp,
   sendLoginOtp: defaultMailer.sendLoginOtp,
+  sendEmailChangeOtp: defaultMailer.sendEmailChangeOtp,
   sendPasswordReset: defaultMailer.sendPasswordReset,
   assertEmailDeliveryConfigured: defaultMailer.assertEmailDeliveryConfigured,
 };

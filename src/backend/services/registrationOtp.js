@@ -396,7 +396,11 @@ async function verifyLoginCode({ challengeId, code, ip = 'unknown' }) {
       [challenge.user_id]
     );
     const user = userRows[0];
-    if (!user || user.account_status !== 'Active') {
+    if (
+      !user ||
+      user.account_status !== 'Active' ||
+      normalizeEmail(challenge.normalized_email) !== normalizeEmail(user.email)
+    ) {
       await connection.rollback();
       const error = new Error('This sign-in request is invalid or expired. Sign in again.');
       error.statusCode = 401;

@@ -16,12 +16,15 @@ export default function AudioPlayer({
   track,
   stream,
   loading,
+  fallbackLoading = false,
   error,
+  fallbackExhausted = null,
   localAudioSrc,
   localNotice,
   preferredPlatform,
   sources = [],
   onChangePlatform,
+  onRetryPlayback,
   rightPanelMode,
   stageExpanded,
   onToggleRightPanel,
@@ -39,7 +42,10 @@ export default function AudioPlayer({
   const hasEmbed = Boolean(stream?.embed_url) && stream?.embed_valid !== false;
   const openUrl =
     stream?.canonical_url ||
-    (stream?.stream_uri?.startsWith('http') ? stream.stream_uri : null);
+    (stream?.stream_uri?.startsWith('http') ? stream.stream_uri : null) ||
+    fallbackExhausted?.openUrl ||
+    null;
+  const openPlatform = platform || fallbackExhausted?.openPlatform || '';
   const artists = displayArtists(track?.artists);
   const sourceOptions = [...new Map(sources.map((source) => [source.platform, source])).values()];
   const sourceIsAvailable = (source) => source?.is_available === true || source?.is_available === 1 || source?.is_available === '1';
@@ -47,8 +53,13 @@ export default function AudioPlayer({
   let statusText = 'Choose a track to start listening.';
   let statusTone = '';
   if (track) {
-    if (loading) {
+    if (fallbackLoading) {
+      statusText = 'Finding alternate source…';
+    } else if (loading) {
       statusText = 'Finding a source…';
+    } else if (fallbackExhausted) {
+      statusText = fallbackExhausted.message || 'No alternate playable source found.';
+      statusTone = 'is-error';
     } else if (error) {
       statusText = error;
       statusTone = 'is-error';
@@ -62,7 +73,9 @@ export default function AudioPlayer({
       if (!localAudioSrc) statusTone = 'is-warn';
     } else if (hasEmbed) {
       statusText = stream.fallback_triggered
-        ? `Alternate source ready in ${providerLabel(platform)}.`
+        ? stream.fallback_from_platform
+          ? `Switched from ${providerLabel(stream.fallback_from_platform) || stream.fallback_from_platform} to ${providerLabel(platform) || platform}.`
+          : `Fallback source ready in ${providerLabel(platform)}.`
         : `Ready in the ${providerLabel(platform)} player.`;
     } else {
       statusText = 'No in-room player for this source.';
@@ -96,7 +109,9 @@ export default function AudioPlayer({
                 <span className="badge badge-muted">{providerLabel(platform)}</span>
               )}
               {stream?.fallback_triggered && (
-                <span className="badge badge-demo">Alternate source</span>
+                <span className="badge badge-demo">
+                  Fallback · {providerLabel(platform) || platform}
+                </span>
               )}
             </div>
             <p className="dock-sub">
@@ -171,6 +186,16 @@ export default function AudioPlayer({
             <PanelRightIcon width={15} height={15} />
           </button>
 
+          {(fallbackExhausted || error) && onRetryPlayback && (
+            <button
+              type="button"
+              onClick={onRetryPlayback}
+              className="btn btn-secondary btn-sm"
+            >
+              Retry
+            </button>
+          )}
+
           {error && preferredPlatform && (
             <button
               type="button"
@@ -187,9 +212,9 @@ export default function AudioPlayer({
             <a
               href={openUrl}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="btn btn-secondary btn-sm"
-              aria-label={`Open this track on ${providerLabel(platform) || 'the provider'}`}
+              aria-label={`Open this track on ${providerLabel(openPlatform) || 'the provider'}`}
             >
               <span className="dock-open-label">Open</span>
               <ExternalIcon />

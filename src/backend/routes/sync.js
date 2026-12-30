@@ -13,6 +13,7 @@ const {
 const router = express.Router();
 
 const SYNC_PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud']);
+const EXPORT_PLATFORMS = new Set(['Spotify', 'YouTube']);
 
 router.post('/import', requireAuth, async (req, res, next) => {
   if (process.env.ENABLE_LEGACY_SYNC !== 'true') {
@@ -387,17 +388,26 @@ router.post('/:platform/export-playlist', requireAuth, async (req, res, next) =>
   try {
     const { platform } = req.params;
     const { playlist_id, approved } = req.body || {};
-    if (!SYNC_PLATFORMS.has(platform)) {
-      return res.status(400).json({ error: 'Unsupported platform' });
+    if (!EXPORT_PLATFORMS.has(platform)) {
+      return res.status(400).json({
+        error: 'Playlist export is supported only for Spotify and YouTube',
+        code: 'UNSUPPORTED',
+      });
     }
     if (!Number.isInteger(Number(playlist_id)) || Number(playlist_id) <= 0) {
       return res.status(400).json({ error: 'Valid playlist_id is required' });
+    }
+    if (approved !== true) {
+      return res.status(400).json({
+        error: 'User approval is required before modifying an external playlist',
+        code: 'APPROVAL_REQUIRED',
+      });
     }
     const result = await exportOmniStreamPlaylist(
       req.user.user_id,
       platform,
       Number(playlist_id),
-      Boolean(approved)
+      approved
     );
     return res.json(result);
   } catch (err) {

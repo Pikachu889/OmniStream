@@ -6,16 +6,29 @@ const { recordAuditLog } = require('../services/operationalSafety');
 
 const router = express.Router();
 
+async function resolvePlaylistAccess(playlist, userId) {
+  if (userId && Number(playlist.owner_id) === Number(userId)) {
+    return { canAccess: true, userPermission: 'Owner' };
+  }
+  if (userId) {
+    const collab = await db.query(
+      `SELECT permission_level FROM Playlist_Collaborators
+       WHERE playlist_id = ? AND user_id = ? LIMIT 1`,
+      [playlist.playlist_id, userId]
+    );
+    if (collab.length > 0) {
+      return {
+        canAccess: true,
+        userPermission: collab[0].permission_level === 'Editor' ? 'Editor' : 'Viewer',
+      };
+    }
+  }
+  return { canAccess: Boolean(playlist.is_public), userPermission: 'Viewer' };
+}
+
 async function canAccessPlaylist(playlist, userId) {
-  if (playlist.is_public) return true;
-  if (!userId) return false;
-  if (playlist.owner_id === userId) return true;
-  const collab = await db.query(
-    `SELECT permission_level FROM Playlist_Collaborators
-     WHERE playlist_id = ? AND user_id = ? LIMIT 1`,
-    [playlist.playlist_id, userId]
-  );
-  return collab.length > 0;
+  const { canAccess } = await resolvePlaylistAccess(playlist, userId);
+  return canAccess;
 }
 
 router.get('/users', async (req, res, next) => {
@@ -65,6 +78,77 @@ router.get('/', optionalAuth, async (req, res, next) => {
   }
 });
 
+router.post('/', requireAuth, async (req, res, next) => {
+  try {
+    const rawTitle = req.body?.title;
+    if (typeof rawTitle !== 'string') {
+      return res.status(400).json({ error: 'Playlist title is required' });
+    }
+    const cleanTitle = rawTitle.trim();
+    if (!cleanTitle || cleanTitle.length > 150) {
+      return res.status(400).json({ error: 'Playlist title must be between 1 and 150 characters' });
+    }
+
+    const rawDescription = req.body?.description;
+    let cleanDescription = null;
+    if (rawDescription !== undefined && rawDescription !== null) {
+      if (typeof rawDescription !== 'string') {
+        return res.status(400).json({ error: 'Playlist description must be a string' });
+      }
+      const trimmedDescription = rawDescription.trim();
+      if (trimmedDescription.length > 2000) {
+        return res.status(400).json({ error: 'Playlist description must be 2000 characters or fewer' });
+      }
+      cleanDescription = trimmedDescription || null;
+    }
+
+    const rawIsPublic = req.body?.is_public;
+    if (rawIsPublic !== undefined && typeof rawIsPublic !== 'boolean') {
+      return res.status(400).json({ error: 'is_public must be a boolean' });
+    }
+    const isPublic = rawIsPublic === undefined ? true : rawIsPublic;
+
+    const ownerRows = await db.query(
+      `SELECT username FROM Users WHERE user_id = ? LIMIT 1`,
+      [req.user.user_id]
+    );
+    const ownerUsername = ownerRows[0]?.username || req.user.username || '';
+
+    const result = await db.query(
+      `INSERT INTO Playlists (owner_id, title, description, playlist_type, is_public)
+       VALUES (?, ?, ?, 'Standard', ?)`,
+      [req.user.user_id, cleanTitle, cleanDescription, isPublic]
+    );
+
+    await recordAuditLog({
+      userId: req.user.user_id,
+      action: 'create_playlist',
+      resourceType: 'Playlists',
+      resourceId: result.insertId,
+      outcome: 'Success',
+    });
+
+    return res.status(201).json({
+      playlist: {
+        playlist_id: result.insertId,
+        owner_id: req.user.user_id,
+        owner_username: ownerUsername,
+        user_permission: 'Owner',
+        title: cleanTitle,
+        description: cleanDescription,
+        playlist_type: 'Standard',
+        is_public: isPublic,
+        track_count: 0,
+        total_duration_seconds: 0,
+        last_exported_at: null,
+        cover_art_url: null,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/:id', optionalAuth, async (req, res, next) => {
   try {
     const playlistId = Number(req.params.id);
@@ -84,7 +168,8 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       return res.status(404).json({ error: 'Playlist not found' });
     }
 
-    if (!(await canAccessPlaylist(playlists[0], req.user?.user_id))) {
+    const { canAccess, userPermission } = await resolvePlaylistAccess(playlists[0], req.user?.user_id);
+    if (!canAccess) {
       await recordAuditLog({
         userId: req.user?.user_id || null,
         action: 'read_private_playlist',
@@ -119,7 +204,12 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       tracks.find((track) => track.artist_image_url)?.artist_image_url ||
       null;
 
-    return res.json({ ...playlists[0], cover_art_url: coverArtUrl, tracks });
+    return res.json({
+      ...playlists[0],
+      user_permission: userPermission,
+      cover_art_url: coverArtUrl,
+      tracks,
+    });
   } catch (err) {
     next(err);
   }
@@ -138,7 +228,7 @@ router.post('/:id/tracks', requireAuth, async (req, res, next) => {
     await connection.beginTransaction();
 
     const [playlists] = await connection.execute(
-      `SELECT playlist_id, owner_id FROM Playlists WHERE playlist_id = ? LIMIT 1`,
+      `SELECT playlist_id, owner_id FROM Playlists WHERE playlist_id = ? FOR UPDATE`,
       [playlistId]
     );
     const playlist = playlists[0];
@@ -230,7 +320,7 @@ router.post('/:id/tracks/batch', requireAuth, async (req, res, next) => {
     connection = await db.getPool().getConnection();
     await connection.beginTransaction();
     const [playlists] = await connection.execute(
-      `SELECT playlist_id, owner_id FROM Playlists WHERE playlist_id = ? LIMIT 1`,
+      `SELECT playlist_id, owner_id FROM Playlists WHERE playlist_id = ? FOR UPDATE`,
       [playlistId]
     );
     const playlist = playlists[0];
@@ -288,6 +378,92 @@ router.post('/:id/tracks/batch', requireAuth, async (req, res, next) => {
       added_count: additions.length,
       duplicate_count: ids.length - additions.length,
       master_track_ids: ids,
+    });
+  } catch (err) {
+    if (connection) await connection.rollback().catch(() => {});
+    next(err);
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
+router.delete('/:id/tracks/:trackId', requireAuth, async (req, res, next) => {
+  let connection;
+  try {
+    const playlistId = Number(req.params.id);
+    const masterTrackId = Number(req.params.trackId);
+    if (!Number.isInteger(playlistId) || playlistId <= 0 || !Number.isInteger(masterTrackId) || masterTrackId <= 0) {
+      return res.status(400).json({ error: 'Valid playlist and master track IDs are required' });
+    }
+
+    connection = await db.getPool().getConnection();
+    await connection.beginTransaction();
+
+    const [playlists] = await connection.execute(
+      `SELECT playlist_id, owner_id, track_count, total_duration_seconds
+       FROM Playlists
+       WHERE playlist_id = ?
+       FOR UPDATE`,
+      [playlistId]
+    );
+    const playlist = playlists[0];
+    if (!playlist) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Playlist not found' });
+    }
+
+    let canEdit = Number(playlist.owner_id) === Number(req.user.user_id);
+    if (!canEdit) {
+      const [collaborators] = await connection.execute(
+        `SELECT 1 FROM Playlist_Collaborators
+         WHERE playlist_id = ? AND user_id = ? AND permission_level = 'Editor' LIMIT 1`,
+        [playlistId, req.user.user_id]
+      );
+      canEdit = collaborators.length > 0;
+    }
+    if (!canEdit) {
+      await connection.rollback();
+      await recordAuditLog({
+        userId: req.user.user_id,
+        action: 'remove_track_from_playlist',
+        resourceType: 'Playlists',
+        resourceId: playlistId,
+        outcome: 'Denied',
+      });
+      return res.status(403).json({ error: 'You do not have permission to edit this playlist' });
+    }
+
+    // Preserve order_index gaps; DB AFTER DELETE trigger updates track_count and total_duration_seconds.
+    const [deleteResult] = await connection.execute(
+      `DELETE FROM Playlist_Tracks WHERE playlist_id = ? AND master_track_id = ?`,
+      [playlistId, masterTrackId]
+    );
+    const removed = Number(deleteResult?.affectedRows || 0) > 0;
+
+    const [updatedRows] = await connection.execute(
+      `SELECT track_count, total_duration_seconds FROM Playlists WHERE playlist_id = ? LIMIT 1`,
+      [playlistId]
+    );
+    const updated = updatedRows[0] || playlist;
+
+    await connection.commit();
+
+    if (removed) {
+      await recordAuditLog({
+        userId: req.user.user_id,
+        action: 'remove_track_from_playlist',
+        resourceType: 'Playlists',
+        resourceId: playlistId,
+        outcome: 'Success',
+      });
+    }
+
+    return res.json({
+      playlist_id: playlistId,
+      master_track_id: masterTrackId,
+      removed,
+      track_count: Number(updated?.track_count ?? 0),
+      total_duration_seconds: Number(updated?.total_duration_seconds ?? 0),
     });
   } catch (err) {
     if (connection) await connection.rollback().catch(() => {});

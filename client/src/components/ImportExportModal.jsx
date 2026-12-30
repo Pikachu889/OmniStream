@@ -18,10 +18,43 @@ import {
 } from '../lib/providerMessages';
 import Dialog from './ui/Dialog';
 import ProviderMark from './ui/ProviderMark';
-import { CheckIcon, CloseIcon, RefreshIcon, SyncIcon } from './ui/Icons';
+import { CheckIcon, CloseIcon, ExternalIcon, RefreshIcon, SyncIcon } from './ui/Icons';
 import { formatCount } from '../lib/format';
 
-const PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud'];
+const IMPORT_PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud'];
+const EXPORT_PLATFORMS = ['Spotify', 'YouTube'];
+const AUTH_RECOVERY_CODES = new Set([
+  'MISSING_SCOPE',
+  'TOKEN_EXPIRED',
+  'NOT_CONNECTED',
+  'OAUTH_ERROR',
+]);
+
+const FAILED_CODE_LABELS = {
+  RATE_LIMITED: 'Rate limited',
+  MISSING_SCOPE: 'Missing permission',
+  TOKEN_EXPIRED: 'Sign-in expired',
+  NOT_FOUND: 'Not found on provider',
+  FORBIDDEN: 'Permission denied',
+  INVALID_URI: 'Unsupported track',
+  DUPLICATE: 'Duplicate entry',
+  UPSTREAM_ERROR: 'Provider error',
+  NETWORK_ERROR: 'Network error',
+  TIMEOUT: 'Request timed out',
+};
+
+function failedReasonLabel(code) {
+  if (!code) return 'Could not be added';
+  return FAILED_CODE_LABELS[code] || String(code).replace(/_/g, ' ').toLowerCase();
+}
+
+function isSafeExportUrl(url) {
+  if (typeof url !== 'string') return false;
+  return (
+    url.startsWith('https://open.spotify.com/') ||
+    url.startsWith('https://www.youtube.com/')
+  );
+}
 
 const OUTCOME_LABELS = {
   matched_existing: 'Already in library',
@@ -35,10 +68,15 @@ function outcomeLabel(outcome) {
   return OUTCOME_LABELS[outcome] || String(outcome || 'Updated').replace(/_/g, ' ');
 }
 
-function resultLabel(status) {
+function resultLabel(status, isExport = false) {
   const key = String(status || '').toLowerCase();
-  if (key === 'success') return { text: 'Finished', tone: 'badge-ok' };
-  if (key === 'partial_failure') return { text: 'Finished with some tracks skipped', tone: 'badge-demo' };
+  if (key === 'success') return { text: isExport ? 'Export complete' : 'Finished', tone: 'badge-ok' };
+  if (key === 'partial_failure') {
+    return {
+      text: isExport ? 'Partially exported' : 'Finished with some tracks skipped',
+      tone: 'badge-demo',
+    };
+  }
   if (key === 'rolled_back') return { text: 'No changes were made', tone: 'badge-demo' };
   return { text: status || 'Update', tone: 'badge-muted' };
 }
@@ -48,6 +86,7 @@ export default function ImportExportModal({
   welcome = false,
   onClose,
   playlists,
+  currentUserId = null,
   authToken,
   initialMode = 'import',
   initialExportPlaylistId = '',
@@ -69,14 +108,34 @@ export default function ImportExportModal({
   const [importJobKey, setImportJobKey] = useState('');
   const [importJobs, setImportJobs] = useState([]);
 
-  const [exportPlaylistId, setExportPlaylistId] = useState(playlists[0]?.playlist_id || '');
+  const ownedPlaylists = (playlists || []).filter(
+    (playlist) =>
+      playlist.user_permission === 'Owner' ||
+      (currentUserId != null && Number(playlist.owner_id) === Number(currentUserId))
+  );
+
+  const [exportPlaylistId, setExportPlaylistId] = useState(ownedPlaylists[0]?.playlist_id || '');
   const [exportApproved, setExportApproved] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
+  const [authRecovery, setAuthRecovery] = useState(null);
   const oauthPopupRef = useRef(null);
+
+  function captureAuthRecovery(err) {
+    if (err?.code && AUTH_RECOVERY_CODES.has(err.code)) {
+      setAuthRecovery({
+        code: err.code,
+        platform,
+        message: err.message || `${platform} needs to be reconnected.`,
+        recovery: err.recovery || '',
+      });
+    } else {
+      setAuthRecovery(null);
+    }
+  }
 
   function providerErrorText(err, fallback) {
     return apiErrorText(err, fallback);
@@ -104,12 +163,16 @@ export default function ImportExportModal({
       setImportedCount(0);
       setResult(null);
       setError('');
+      setAuthRecovery(null);
       setExportApproved(false);
       return undefined;
     }
 
     if (initialMode) {
       setMode(initialMode);
+      if (initialMode === 'export') {
+        setPlatform((prev) => (prev === 'SoundCloud' ? 'Spotify' : prev));
+      }
     }
     if (initialExportPlaylistId) {
       setExportPlaylistId(String(initialExportPlaylistId));
@@ -157,6 +220,7 @@ export default function ImportExportModal({
         return;
       }
       setError('');
+      setAuthRecovery(null);
       fetchMyConnections(authToken)
         .then((data) => setConnections(data.connections || []))
         .catch((err) => setError(providerErrorText(err, 'Connection completed, but its status could not be refreshed.')));
@@ -166,27 +230,28 @@ export default function ImportExportModal({
   }, [open, authToken]);
 
   useEffect(() => {
-    if (playlists.length === 0) {
+    if (ownedPlaylists.length === 0) {
       setExportPlaylistId('');
       return;
     }
     setExportPlaylistId((previous) => {
-      const stillExists = playlists.some(
+      const stillExists = ownedPlaylists.some(
         (playlist) => String(playlist.playlist_id) === String(previous)
       );
-      return stillExists ? previous : playlists[0].playlist_id;
+      return stillExists ? previous : ownedPlaylists[0].playlist_id;
     });
-  }, [playlists]);
+  }, [playlists, currentUserId]);
 
+  const availablePlatforms = mode === 'export' ? EXPORT_PLATFORMS : IMPORT_PLATFORMS;
   const isConfigured = Boolean(providerStatus[platform]?.configured);
   const isConnected = connections.some((connection) => connection.platform_name === platform);
   const providerChecked = Boolean(providerStatus[platform]);
 
-  async function handleConnectProvider() {
+  async function handleConnectProvider(targetAction = mode) {
     setError('');
     setConnecting(true);
     try {
-      const data = await startProviderOAuth(platform, mode, authToken);
+      const data = await startProviderOAuth(platform, targetAction, authToken);
       if (!data.authorization_url) {
         throw new Error('The provider did not return a sign-in link. Try again.');
       }
@@ -196,6 +261,7 @@ export default function ImportExportModal({
         setError('Your browser blocked the provider sign-in window. Allow pop-ups and try again.');
       }
     } catch (err) {
+      captureAuthRecovery(err);
       setError(providerErrorText(err, 'The provider sign-in could not be started.'));
     } finally {
       setConnecting(false);
@@ -216,6 +282,7 @@ export default function ImportExportModal({
   async function handleLoadPlaylists() {
     setLoading(true);
     setError('');
+    setAuthRecovery(null);
     setPreview(null);
     setResult(null);
     setImportedItems([]);
@@ -228,6 +295,7 @@ export default function ImportExportModal({
       setSelectedProviderPlaylist(list[0]?.id || '');
       setImportJobKey(list.length ? newImportJobKey() : '');
     } catch (err) {
+      captureAuthRecovery(err);
       setError(providerErrorText(err, 'Provider playlists could not be loaded.'));
     } finally {
       setLoading(false);
@@ -238,6 +306,7 @@ export default function ImportExportModal({
     if (!selectedProviderPlaylist) return;
     setLoading(true);
     setError('');
+    setAuthRecovery(null);
     try {
       const data = await previewProviderPlaylist(
         platform,
@@ -247,6 +316,7 @@ export default function ImportExportModal({
       );
       setPreview(data);
     } catch (err) {
+      captureAuthRecovery(err);
       setError(providerErrorText(err, 'The preview could not be loaded.'));
     } finally {
       setLoading(false);
@@ -259,6 +329,7 @@ export default function ImportExportModal({
     if (!remaining) return;
     setLoading(true);
     setError('');
+    setAuthRecovery(null);
     try {
       const chosen = providerPlaylists.find(
         (playlist) => String(playlist.id) === String(selectedProviderPlaylist)
@@ -279,6 +350,7 @@ export default function ImportExportModal({
       await refreshImportJobs();
       onSynced?.();
     } catch (err) {
+      captureAuthRecovery(err);
       if (err.payload?.resume_cursor) {
         setImportCursor(err.payload.resume_cursor);
         setResult(err.payload);
@@ -309,20 +381,26 @@ export default function ImportExportModal({
 
   async function handleExport(event) {
     event.preventDefault();
-    if (!exportPlaylistId) return;
+    if (!exportPlaylistId || exportApproved !== true) return;
+    if (!ownedPlaylists.some((playlist) => String(playlist.playlist_id) === String(exportPlaylistId))) {
+      setError('You can only export playlists that you own.');
+      return;
+    }
     setLoading(true);
     setError('');
+    setAuthRecovery(null);
     setResult(null);
     try {
       const res = await exportProviderPlaylist(
         platform,
         exportPlaylistId,
-        exportApproved,
+        true,
         authToken
       );
       setResult(res);
       onSynced?.();
     } catch (err) {
+      captureAuthRecovery(err);
       setError(providerErrorText(err, 'The export did not finish.'));
     } finally {
       setLoading(false);
@@ -331,12 +409,19 @@ export default function ImportExportModal({
 
   function changeMode(nextMode) {
     setMode(nextMode);
+    if (nextMode === 'export' && platform === 'SoundCloud') {
+      setPlatform('Spotify');
+      setProviderPlaylists([]);
+      setSelectedProviderPlaylist('');
+      setImportJobKey('');
+    }
     setPreview(null);
     setImportCursor('');
     setImportedItems([]);
     setImportedCount(0);
     setResult(null);
     setError('');
+    setAuthRecovery(null);
     setExportApproved(false);
   }
 
@@ -351,9 +436,15 @@ export default function ImportExportModal({
     setImportedCount(0);
     setResult(null);
     setError('');
+    setAuthRecovery(null);
   }
 
-  const statusInfo = result ? resultLabel(result.status) : null;
+  const statusInfo = result ? resultLabel(result.status, mode === 'export') : null;
+  const exportUrlValid =
+    mode === 'export' &&
+    result &&
+    (result.status === 'Success' || result.status === 'Partial_Failure') &&
+    isSafeExportUrl(result.external_playlist_url);
 
   return (
     <Dialog open={open} onClose={onClose} labelledBy="sync-modal-title" wide>
@@ -441,12 +532,17 @@ export default function ImportExportModal({
               onChange={(event) => changePlatform(event.target.value)}
               className="field"
             >
-              {PLATFORMS.map((name) => (
+              {availablePlatforms.map((name) => (
                 <option key={name} value={name}>
                   {name}
                 </option>
               ))}
             </select>
+            {mode === 'export' && (
+              <p className="field-hint">
+                Playlist export supports Spotify and YouTube. SoundCloud remains available in Import mode.
+              </p>
+            )}
           </div>
 
           <div className="result-panel mt-3">
@@ -596,57 +692,70 @@ export default function ImportExportModal({
             </div>
           ) : (
             <form onSubmit={handleExport} className="form-stack mt-4">
-              <div className="form-row">
-                <label htmlFor="sync-playlist" className="field-label">
-                  OmniStream playlist to export
-                </label>
-                <select
-                  id="sync-playlist"
-                  value={exportPlaylistId}
-                  onChange={(event) => setExportPlaylistId(event.target.value)}
-                  className="field"
-                  disabled={playlists.length === 0}
-                >
-                  {playlists.length === 0 ? (
-                    <option value="">No playlists available</option>
-                  ) : (
-                    playlists.map((playlist) => (
-                      <option key={playlist.playlist_id} value={playlist.playlist_id}>
-                        {playlist.title} ({formatCount(playlist.track_count)} tracks)
-                      </option>
-                    ))
-                  )}
-                </select>
-                {playlists.length === 0 && (
-                  <p className="field-hint">
-                    Save a playlist or make a blend first, then return here to
-                    export it.
-                  </p>
-                )}
-              </div>
+          <div className="form-row mt-4">
+            <label htmlFor="sync-playlist" className="field-label">
+              OmniStream playlist to export
+            </label>
+            <select
+              id="sync-playlist"
+              value={exportPlaylistId}
+              onChange={(event) => setExportPlaylistId(event.target.value)}
+              className="field"
+              disabled={ownedPlaylists.length === 0}
+            >
+              {ownedPlaylists.length === 0 ? (
+                <option value="">No owned playlists available</option>
+              ) : (
+                ownedPlaylists.map((playlist) => (
+                  <option key={playlist.playlist_id} value={playlist.playlist_id}>
+                    {playlist.title} ({formatCount(playlist.track_count)} tracks)
+                  </option>
+                ))
+              )}
+            </select>
+            {ownedPlaylists.length === 0 && (
+              <p className="field-hint">
+                You don&apos;t own any playlists yet. Create a playlist first, then return here to export it.
+              </p>
+            )}
+          </div>
 
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  checked={exportApproved}
-                  onChange={(event) => setExportApproved(event.target.checked)}
-                />
-                <span>
-                  I approve creating or updating a private playlist on my
-                  connected {platform} account.
-                </span>
-              </label>
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={exportApproved === true}
+              onChange={(event) => setExportApproved(event.target.checked === true)}
+            />
+            <span>
+              I approve creating or updating a private playlist on my
+              connected {platform} account.
+            </span>
+          </label>
 
-              <div className="form-actions">
-                <button
-                  type="submit"
-                  disabled={loading || !exportApproved || !authToken || !exportPlaylistId}
-                  className="btn btn-primary"
-                >
-                  {loading && <span className="spinner" aria-hidden="true" />}
-                  {loading ? 'Exporting…' : 'Export approved playlist'}
-                </button>
-              </div>
+          {!isConnected && authToken && !metaLoading && isConfigured && (
+            <p className="field-hint">
+              Connect your {platform} account above before exporting.
+            </p>
+          )}
+
+          <div className="form-actions">
+            <button
+              type="submit"
+              disabled={
+                loading ||
+                exportApproved !== true ||
+                !authToken ||
+                !exportPlaylistId ||
+                ownedPlaylists.length === 0 ||
+                !isConnected ||
+                !isConfigured
+              }
+              className="btn btn-primary"
+            >
+              {loading && <span className="spinner" aria-hidden="true" />}
+              {loading ? 'Exporting…' : 'Export approved playlist'}
+            </button>
+          </div>
             </form>
           )}
 
@@ -676,7 +785,32 @@ export default function ImportExportModal({
             </div>
           )}
 
-          {error && (
+          {authRecovery && (
+            <div role="alert" className="alert alert-warn mt-3">
+              <div className="flex flex-col gap-2">
+                <p>
+                  <strong>{authRecovery.platform} authorization needed:</strong>{' '}
+                  {authRecovery.message}
+                  {authRecovery.recovery ? ` ${authRecovery.recovery}` : ''}
+                </p>
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => handleConnectProvider(mode === 'export' ? 'export' : 'import')}
+                    disabled={!authToken || !isConfigured || connecting}
+                    className="btn btn-secondary btn-sm"
+                  >
+                    {connecting && <span className="spinner" aria-hidden="true" />}
+                    {mode === 'export'
+                      ? `Reconnect ${authRecovery.platform} for export`
+                      : `Reconnect ${authRecovery.platform}`}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {error && !authRecovery && (
             <div role="alert" className="alert alert-error mt-3">
               {error}
             </div>
@@ -687,9 +821,63 @@ export default function ImportExportModal({
               <div className="result-panel-title">
                 <span>{statusInfo?.text}</span>
                 <span className={`badge ${statusInfo?.tone || 'badge-muted'}`}>
-                  {formatCount(result.tracks_processed)} tracks processed
+                  {mode === 'export' && typeof result.total_count === 'number'
+                    ? `${formatCount(result.tracks_processed)} / ${formatCount(result.total_count)} exported`
+                    : `${formatCount(result.tracks_processed)} tracks processed`}
                 </span>
               </div>
+
+              {mode === 'export' && (
+                <div className="form-stack mt-2">
+                  {typeof result.total_count === 'number' && (
+                    <p className="field-hint">
+                      Exported {formatCount(result.tracks_processed)} of {formatCount(result.total_count)} tracks
+                      {typeof result.attempted_count === 'number' && result.attempted_count !== result.total_count
+                        ? ` (${formatCount(result.attempted_count)} attempted)`
+                        : ''}
+                      {result.status === 'Partial_Failure' && Number(result.tracks_processed) === 0
+                        ? ' — the destination playlist was created, but no tracks could be added yet.'
+                        : '.'}
+                    </p>
+                  )}
+
+                  {Number(result.deferred_count) > 0 && (
+                    <p className="field-hint">
+                      Tracks left unattempted when the export stopped: {formatCount(result.deferred_count)}.
+                    </p>
+                  )}
+
+                  {result.rate_limited && (
+                    <div className="alert alert-warn">
+                      {platform} rate limited this export.
+                      {Number(result.retry_after_seconds) > 0
+                        ? ` Wait about ${Math.ceil(Number(result.retry_after_seconds))} seconds before trying again.`
+                        : ' Wait briefly before trying again.'}
+                    </div>
+                  )}
+
+                  {result.failed_tracks?.some(({ code }) => code === 'TOKEN_EXPIRED' || code === 'MISSING_SCOPE') && (
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleConnectProvider('export')}>
+                      Reconnect {platform}
+                    </button>
+                  )}
+
+                  {exportUrlValid && (
+                    <div>
+                      <a
+                        href={result.external_playlist_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-secondary btn-sm"
+                      >
+                        Open playlist on {platform}
+                        <ExternalIcon />
+                      </a>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {mode === 'import' && result.imported_count !== undefined && (
                 <p className="field-hint">
                   Imported {formatCount(result.imported_count)} · matched {formatCount(result.matched_count)} · duplicates {formatCount(result.duplicate_count)} · skipped {formatCount(result.skipped_count)} · queued for review {formatCount(result.review_queued_count)}
@@ -709,8 +897,21 @@ export default function ImportExportModal({
                   <p>Some tracks could not be matched and were left out:</p>
                   <ul className="result-list">
                     {result.unmatched_tracks.map((track, index) => (
-                      <li key={`${track.title}-${index}`}>
+                      <li key={`${track.master_track_id || track.title}-${index}`}>
                         <span>{track.title || 'Untitled track'}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {mode === 'export' && result.failed_tracks?.length > 0 && (
+                <div className="field-hint">
+                  <p>Some matched tracks failed to write to {platform}:</p>
+                  <ul className="result-list">
+                    {result.failed_tracks.map((track, index) => (
+                      <li key={`${track.master_track_id || track.title}-${index}`}>
+                        <span>{track.title || 'Untitled track'}</span>
+                        <span className="text-demo">{failedReasonLabel(track.code)}</span>
                       </li>
                     ))}
                   </ul>

@@ -4,6 +4,7 @@ import TrackArtwork from './ui/TrackArtwork';
 import ContextMenu from './ui/ContextMenu';
 import {
   AlertIcon,
+  CloseIcon,
   ListPlusIcon,
   PlayIcon,
   QueueIcon,
@@ -11,6 +12,7 @@ import {
   SignalBars,
   SparkIcon,
   SyncIcon,
+  TrashIcon,
 } from './ui/Icons';
 import {
   displayArtists,
@@ -38,6 +40,10 @@ export default function PlaylistView({
   onSmartShuffle,
   onRefresh,
   onExport,
+  onRemoveTrack,
+  removingTrackIds,
+  actionError,
+  onDismissActionError,
   onSelectArtist,
   onBackToLibrary,
 }) {
@@ -93,6 +99,11 @@ export default function PlaylistView({
   }
 
   const tracks = playlist.tracks || [];
+  const canEdit =
+    playlist.user_permission === 'Owner' || playlist.user_permission === 'Editor';
+  const pendingSet = removingTrackIds instanceof Set
+    ? removingTrackIds
+    : new Set(removingTrackIds || []);
 
   return (
     <section id="playlist-detail" aria-labelledby="playlist-detail-title" className="center-inner playlist-hero-wash">
@@ -177,6 +188,22 @@ export default function PlaylistView({
         </aside>
 
         <div className="playlist-split-main">
+          {actionError && (
+            <div className="alert alert-error mb-3 flex items-start justify-between gap-2" role="alert">
+              <span>{actionError}</span>
+              {onDismissActionError && (
+                <button
+                  type="button"
+                  onClick={onDismissActionError}
+                  className="icon-btn icon-btn-sm"
+                  aria-label="Dismiss error"
+                >
+                  <CloseIcon width={13} height={13} />
+                </button>
+              )}
+            </div>
+          )}
+
           {tracks.length === 0 ? (
             <div className="state-block">
               <h2 className="state-title">No tracks yet</h2>
@@ -187,14 +214,48 @@ export default function PlaylistView({
               <ol aria-label={`Tracks in ${playlist.title}`}>
                 {tracks.map((track, trackIndex) => {
                   const isActive = track.master_track_id === activeTrackId;
+                  const removeKey = `${playlist.playlist_id}:${track.master_track_id}`;
+                  const isRemoving = pendingSet.has(removeKey);
                   const artists = displayArtists(track.artists);
                   const primaryArtist = artists.split(',')[0].trim();
+                  const menuItems = [
+                    {
+                      id: 'play',
+                      label: isActive ? 'Play again' : 'Play now',
+                      icon: <PlayIcon width={13} height={13} />,
+                      onSelect: () => onPlayTrack(track),
+                    },
+                    {
+                      id: 'play-next',
+                      label: 'Play next',
+                      icon: <QueueIcon width={14} height={14} />,
+                      onSelect: () => onPlayNext(track),
+                    },
+                    {
+                      id: 'add-queue',
+                      label: 'Add to queue',
+                      icon: <ListPlusIcon width={14} height={14} />,
+                      onSelect: () => onAddToQueue(track),
+                    },
+                  ];
+                  if (canEdit && onRemoveTrack) {
+                    menuItems.push({
+                      id: 'remove-from-playlist',
+                      label: isRemoving ? 'Removing…' : 'Remove from playlist',
+                      icon: <TrashIcon width={14} height={14} />,
+                      danger: true,
+                      disabled: isRemoving,
+                      onSelect: () => onRemoveTrack(playlist.playlist_id, track),
+                    });
+                  }
                   return (
                     <motion.li
                       layout={reduceMotion ? false : 'position'}
                       transition={reduceMotion ? { duration: 0 } : ROW_TRANSITION}
                       key={track.master_track_id}
+                      aria-busy={isRemoving || undefined}
                       className={`track-row playlist-split-row ${isActive ? 'is-active' : ''}`}
+                      style={isRemoving ? { opacity: 0.55 } : undefined}
                     >
                       <div className="track-index-cell">
                         {isActive ? (
@@ -254,26 +315,7 @@ export default function PlaylistView({
 
                       <ContextMenu
                         label={`Actions for ${track.title}`}
-                        items={[
-                          {
-                            id: 'play',
-                            label: isActive ? 'Play again' : 'Play now',
-                            icon: <PlayIcon width={13} height={13} />,
-                            onSelect: () => onPlayTrack(track),
-                          },
-                          {
-                            id: 'play-next',
-                            label: 'Play next',
-                            icon: <QueueIcon width={14} height={14} />,
-                            onSelect: () => onPlayNext(track),
-                          },
-                          {
-                            id: 'add-queue',
-                            label: 'Add to queue',
-                            icon: <ListPlusIcon width={14} height={14} />,
-                            onSelect: () => onAddToQueue(track),
-                          },
-                        ]}
+                        items={menuItems}
                       />
                     </motion.li>
                   );

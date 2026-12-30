@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import Dialog from './ui/Dialog';
-import { CloseIcon, ListPlusIcon } from './ui/Icons';
+import { CloseIcon, ListPlusIcon, PlusIcon } from './ui/Icons';
 
 export default function AddToPlaylistDialog({
   open,
@@ -8,6 +8,7 @@ export default function AddToPlaylistDialog({
   playlists = [],
   onClose,
   onAddTrack,
+  onCreatePlaylist,
 }) {
   const [playlistId, setPlaylistId] = useState('');
   const [loading, setLoading] = useState(false);
@@ -50,7 +51,24 @@ export default function AddToPlaylistDialog({
 
       <form onSubmit={handleSubmit} className="dialog-body form-stack">
         {playlists.length === 0 ? (
-          <p className="state-text">You don&apos;t have any playlists you can edit yet.</p>
+          <div className="form-stack">
+            <p className="state-text">You don&apos;t have any playlists you can edit yet.</p>
+            {onCreatePlaylist && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose?.();
+                    onCreatePlaylist();
+                  }}
+                  className="btn btn-secondary btn-sm"
+                >
+                  <PlusIcon width={14} height={14} />
+                  New playlist
+                </button>
+              </div>
+            )}
+          </div>
         ) : (
           <div className="form-row">
             <label htmlFor="add-track-playlist" className="field-label">Choose a playlist</label>
@@ -67,6 +85,19 @@ export default function AddToPlaylistDialog({
                 </option>
               ))}
             </select>
+            {onCreatePlaylist && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose?.();
+                  onCreatePlaylist();
+                }}
+                className="btn btn-ghost btn-sm self-start mt-1"
+              >
+                <PlusIcon width={13} height={13} />
+                Or create a new playlist
+              </button>
+            )}
           </div>
         )}
         {error && <div role="alert" className="alert alert-error">{error}</div>}

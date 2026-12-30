@@ -2,6 +2,7 @@ const {
   ProviderError,
   normalizeProviderTrack,
   requestProviderJson,
+  createPlaylistExportWriter,
 } = require('./baseAdapter');
 
 const PROVIDER = 'Spotify';
@@ -38,7 +39,7 @@ function getAuthorizationUrl(state, options = {}) {
   const { clientId, redirectUri } = getConfig();
   const scope =
     options.action === 'export'
-      ? 'playlist-modify-private playlist-modify-public'
+      ? 'user-library-read user-read-recently-played playlist-read-private playlist-modify-private'
       : 'user-library-read user-read-recently-played playlist-read-private';
   const params = new URLSearchParams({
     client_id: clientId,
@@ -98,6 +99,7 @@ async function exchangeCode(code, options = {}) {
     access_token: data.access_token,
     refresh_token: data.refresh_token || null,
     expires_in: Number(data.expires_in) || 3600,
+    scope: typeof data.scope === 'string' && data.scope.trim() ? data.scope.trim() : null,
   };
 }
 
@@ -141,6 +143,7 @@ async function refreshAccessToken(refreshToken) {
     access_token: data.access_token,
     refresh_token: data.refresh_token || refreshToken,
     expires_in: Number(data.expires_in) || 3600,
+    scope: typeof data.scope === 'string' && data.scope.trim() ? data.scope.trim() : null,
   };
 }
 
@@ -425,42 +428,145 @@ async function fetchPlaylistTracksPage(accessToken, playlistId, cursor = '0', li
   return { items, nextCursor };
 }
 
-async function exportPlaylistTracks(accessToken, title, externalTrackIds) {
-  const created = await requestProviderJson(
+const MAX_EXPORT_CHUNK_SIZE = 100;
+const DEFAULT_MAX_RETRY_AFTER_BUDGET_MS = 10_000;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeExportEntries(items) {
+  return (Array.isArray(items) ? items : []).map((entry) =>
+    typeof entry === 'string'
+      ? { master_track_id: null, title: '', external_id: entry }
+      : {
+          master_track_id: entry.master_track_id ?? null,
+          title: entry.title || '',
+          external_id: entry.external_id,
+        }
+  );
+}
+
+async function exportPlaylistTracks(accessToken, title, externalTrackItems, options = {}) {
+  const entries = normalizeExportEntries(externalTrackItems);
+  const write = createPlaylistExportWriter(accessToken, options.refreshAccessToken);
+  const maxRetryBudgetMs = Number.isFinite(Number(options.maxRetryBudgetMs))
+    ? Math.max(0, Number(options.maxRetryBudgetMs))
+    : DEFAULT_MAX_RETRY_AFTER_BUDGET_MS;
+  const created = await write(
     'https://api.spotify.com/v1/me/playlists',
     {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ name: title, public: false }),
       timeoutMs: WRITE_TIMEOUT_MS,
-      retry: false,
       operation: 'spotify.playlists.create',
     },
     PROVIDER
   );
-  if (externalTrackIds.length > 0) {
-    await requestProviderJson(
-      `https://api.spotify.com/v1/playlists/${encodeURIComponent(created.id)}/items`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          uris: externalTrackIds.map((id) => `spotify:track:${id}`),
-        }),
-        timeoutMs: WRITE_TIMEOUT_MS,
-        retry: false,
-        operation: 'spotify.playlist_items.add',
-      },
-      PROVIDER
+
+  if (!created?.id) {
+    throw new ProviderError(
+      502,
+      PROVIDER,
+      'INVALID_RESPONSE',
+      'Spotify did not return a playlist ID during playlist creation.',
+      null,
+      { operation: 'spotify.playlists.create', recovery: 'Retry the playlist export.' }
     );
   }
-  return { external_playlist_id: created.id, exported_count: externalTrackIds.length };
+
+  const externalPlaylistId = String(created.id);
+  const externalPlaylistUrl = `https://open.spotify.com/playlist/${encodeURIComponent(externalPlaylistId)}`;
+  let exportedCount = 0;
+  let attemptedCount = 0;
+  let deferredCount = 0;
+  const failedTracks = [];
+  let rateLimited = false;
+  let retryAfterSeconds = null;
+  let writeError = null;
+  let aggregateWaitedMs = 0;
+
+  for (let offset = 0; offset < entries.length; offset += MAX_EXPORT_CHUNK_SIZE) {
+    const chunk = entries.slice(offset, offset + MAX_EXPORT_CHUNK_SIZE);
+    let chunkDone = false;
+    let retriedRateLimit = false;
+
+    while (!chunkDone) {
+      try {
+        await write(
+          `https://api.spotify.com/v1/playlists/${encodeURIComponent(externalPlaylistId)}/items`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              uris: chunk.map((item) => `spotify:track:${item.external_id}`),
+            }),
+            timeoutMs: WRITE_TIMEOUT_MS,
+            operation: 'spotify.playlist_items.add',
+          },
+          PROVIDER
+        );
+        attemptedCount += chunk.length;
+        exportedCount += chunk.length;
+        chunkDone = true;
+      } catch (err) {
+        if (err?.code === 'RATE_LIMITED' && err.retryAfterSeconds != null && !retriedRateLimit) {
+          const waitMs = Math.max(0, Number(err.retryAfterSeconds) * 1000);
+          if (aggregateWaitedMs + waitMs <= maxRetryBudgetMs) {
+            retriedRateLimit = true;
+            aggregateWaitedMs += waitMs;
+            if (waitMs > 0) await sleep(waitMs);
+            continue;
+          }
+        }
+
+        // Never replay ambiguous failed POST writes (timeouts/5xx/network resets).
+        attemptedCount += chunk.length;
+        const code = err?.code || 'UPSTREAM_ERROR';
+        for (const item of chunk) {
+          failedTracks.push({
+            master_track_id: item.master_track_id,
+            title: item.title,
+            code,
+          });
+        }
+        if (code === 'RATE_LIMITED' || code === 'QUOTA_EXCEEDED') {
+          rateLimited = true;
+          retryAfterSeconds = err?.retryAfterSeconds ?? null;
+        }
+        writeError = err?.message || `Spotify failed while adding tracks (${code})`;
+        deferredCount = Math.max(0, entries.length - (offset + chunk.length));
+        return {
+          external_playlist_id: externalPlaylistId,
+          external_playlist_url: externalPlaylistUrl,
+          exported_count: exportedCount,
+          attempted_count: attemptedCount,
+          deferred_count: deferredCount,
+          failed_tracks: failedTracks,
+          rate_limited: rateLimited,
+          retry_after_seconds: retryAfterSeconds,
+          write_error: writeError,
+        };
+      }
+    }
+  }
+
+  return {
+    external_playlist_id: externalPlaylistId,
+    external_playlist_url: externalPlaylistUrl,
+    exported_count: exportedCount,
+    attempted_count: attemptedCount,
+    deferred_count: deferredCount,
+    failed_tracks: failedTracks,
+    rate_limited: rateLimited,
+    retry_after_seconds: retryAfterSeconds,
+    write_error: writeError,
+  };
 }
 
 module.exports = {

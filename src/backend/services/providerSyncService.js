@@ -1,16 +1,23 @@
 const db = require('../config/db');
 const { decryptToken, encryptToken } = require('./tokenCrypto');
 const { getProviderAdapter, ProviderError, normalizeArtworkUrl } = require('../providers');
+const spotifyAdapter = require('../providers/spotifyAdapter');
+const youtubeAdapter = require('../providers/youtubeAdapter');
 const { getSearchTrie } = require('./dsaRegistry');
-const { findBestCandidateMatch } = require('./trackMatcher');
-const { verifyPlatformSourceRow } = require('./playbackResolver');
+const { findBestCandidateMatch, findBestPlaybackMatch } = require('./trackMatcher');
+const { MIN_FALLBACK_CONFIDENCE, verifyPlatformSourceRow } = require('./playbackResolver');
 const { scheduleTrackGenreEnrichment } = require('./musicBrainzService');
 const {
   withTokenRefreshLock,
   recordAuditLog,
 } = require('./operationalSafety');
 
-async function getValidAccessToken(userId, platform) {
+const EXPORT_PLATFORMS = new Set(['Spotify', 'YouTube']);
+const MAX_EXPORT_SEARCH_LOOKUPS = 10;
+const MAX_EXPORT_SEARCH_BUDGET_MS = 8_000;
+
+async function getValidAccessToken(userId, platform, options = {}) {
+  const forceRefresh = Boolean(options.forceRefresh);
   const adapter = getProviderAdapter(platform);
   if (!adapter) {
     throw new ProviderError(400, platform, 'UNSUPPORTED', 'Unsupported platform');
@@ -18,7 +25,7 @@ async function getValidAccessToken(userId, platform) {
   adapter.assertConfigured();
 
   const rows = await db.query(
-    `SELECT connection_id, access_token, refresh_token, token_expires_at
+    `SELECT connection_id, access_token, refresh_token, token_expires_at, granted_scopes
      FROM Connected_Accounts
      WHERE user_id = ? AND platform_name = ?
      LIMIT 1`,
@@ -31,9 +38,10 @@ async function getValidAccessToken(userId, platform) {
   }
 
   const expiresAt = conn.token_expires_at ? new Date(conn.token_expires_at).getTime() : 0;
+  const isExpired = expiresAt > 0 && expiresAt <= Date.now();
   const isExpiringSoon = expiresAt > 0 && expiresAt - Date.now() < 60_000;
 
-  if (isExpiringSoon && conn.refresh_token) {
+  if ((isExpiringSoon || forceRefresh) && conn.refresh_token) {
     return withTokenRefreshLock(`${userId}:${platform}`, async () => {
       const plainRefresh = decryptToken(conn.refresh_token);
       const refreshed = await adapter.refreshAccessToken(plainRefresh);
@@ -45,9 +53,10 @@ async function getValidAccessToken(userId, platform) {
 
       await db.query(
         `UPDATE Connected_Accounts
-         SET access_token = ?, refresh_token = ?, token_expires_at = DATE_ADD(NOW(), INTERVAL ? SECOND)
+         SET access_token = ?, refresh_token = ?, token_expires_at = DATE_ADD(NOW(), INTERVAL ? SECOND),
+             granted_scopes = COALESCE(?, granted_scopes)
          WHERE connection_id = ? AND user_id = ?`,
-        [encAccess, encRefresh, expiresIn, conn.connection_id, userId]
+        [encAccess, encRefresh, expiresIn, refreshed.scope || null, conn.connection_id, userId]
       );
       await recordAuditLog({
         userId,
@@ -56,11 +65,32 @@ async function getValidAccessToken(userId, platform) {
         resourceId: conn.connection_id,
         outcome: 'Success',
       });
-      return { adapter, accessToken: refreshed.access_token };
+      return {
+        adapter,
+        accessToken: refreshed.access_token,
+        grantedScopes: refreshed.scope || conn.granted_scopes || null,
+        refreshed: true,
+      };
     });
   }
 
-  return { adapter, accessToken: decryptToken(conn.access_token) };
+  if ((forceRefresh || isExpired) && !conn.refresh_token) {
+    throw new ProviderError(
+      502,
+      platform,
+      'TOKEN_EXPIRED',
+      `${platform} authorization expired and cannot be refreshed. Reconnect the ${platform} account.`,
+      null,
+      { recovery: `Reconnect the ${platform} account and try again.` }
+    );
+  }
+
+  return {
+    adapter,
+    accessToken: decryptToken(conn.access_token),
+    grantedScopes: conn.granted_scopes || null,
+    refreshed: false,
+  };
 }
 
 async function matchTracksAgainstCatalog(platform, items) {
@@ -627,6 +657,74 @@ async function importProviderPlaylistPage(
   }
 }
 
+function hasRequiredExportScope(platform, grantedScopes) {
+  if (typeof grantedScopes !== 'string' || !grantedScopes.trim()) {
+    return true; // Backwards-compatible when legacy rows have NULL scope metadata
+  }
+  const scopes = new Set(grantedScopes.trim().split(/\s+/).filter(Boolean));
+  if (platform === 'Spotify') {
+    return scopes.has('playlist-modify-private');
+  }
+  if (platform === 'YouTube') {
+    return (
+      scopes.has('https://www.googleapis.com/auth/youtube') ||
+      scopes.has('https://www.googleapis.com/auth/youtube.force-ssl')
+    );
+  }
+  return false;
+}
+
+function extractValidExportId(platform, externalTrackId, streamUri) {
+  if (platform === 'Spotify') {
+    return spotifyAdapter.extractSpotifyTrackId(externalTrackId, streamUri);
+  }
+  if (platform === 'YouTube') {
+    return youtubeAdapter.extractYouTubeVideoId(externalTrackId, streamUri);
+  }
+  return null;
+}
+
+function buildExportSearchQuery(platform, track) {
+  const isrc = typeof track.isrc_code === 'string' ? track.isrc_code.trim() : '';
+  if (platform === 'Spotify' && isrc) {
+    return `isrc:${isrc}`;
+  }
+  const title = String(track.title || '').trim();
+  const artists = String(track.artists || '').trim();
+  return `${title} ${artists}`.trim();
+}
+
+function buildExportErrorMessage({
+  platform,
+  unmatchedCount,
+  deferredCount,
+  failedCount,
+  rateLimited,
+  retryAfterSeconds,
+  writeError,
+}) {
+  const parts = [];
+  if (unmatchedCount > 0) {
+    parts.push(`${unmatchedCount} track(s) lacked a valid ${platform} mapping`);
+  }
+  if (deferredCount > 0) {
+    parts.push(`${deferredCount} track(s) deferred`);
+  }
+  if (failedCount > 0) {
+    parts.push(`${failedCount} track(s) failed during export`);
+  }
+  if (rateLimited) {
+    parts.push(
+      retryAfterSeconds != null
+        ? `${platform} rate limit reached (retry after ${retryAfterSeconds}s)`
+        : `${platform} rate limit or quota reached`
+    );
+  } else if (writeError && failedCount === 0) {
+    parts.push(writeError);
+  }
+  return parts.length > 0 ? parts.join('; ') : null;
+}
+
 async function exportOmniStreamPlaylist(userId, platform, omniPlaylistId, approved) {
   if (approved !== true) {
     throw new ProviderError(
@@ -636,19 +734,59 @@ async function exportOmniStreamPlaylist(userId, platform, omniPlaylistId, approv
       'User approval is required before modifying an external playlist'
     );
   }
+  if (!EXPORT_PLATFORMS.has(platform)) {
+    throw new ProviderError(
+      400,
+      platform,
+      'UNSUPPORTED',
+      'Playlist export is supported only for Spotify and YouTube'
+    );
+  }
 
-  const { adapter, accessToken } = await getValidAccessToken(userId, platform);
-
+  // Enforce ownership before any remote OAuth refresh or provider API calls.
   const playlists = await db.query(
     `SELECT playlist_id, owner_id, title FROM Playlists WHERE playlist_id = ? LIMIT 1`,
     [omniPlaylistId]
   );
-  if (!playlists.length || playlists[0].owner_id !== userId) {
+  if (!playlists.length || Number(playlists[0].owner_id) !== Number(userId)) {
     throw new ProviderError(403, platform, 'FORBIDDEN', 'Playlist not found or not owned by user');
   }
 
-  const tracks = await db.query(
-    `SELECT pt.master_track_id, mt.title, ps.external_track_id
+  const tokenInfo = await getValidAccessToken(userId, platform);
+  const { adapter, accessToken } = tokenInfo;
+
+  function requireExportScope(grantedScopes) {
+    if (hasRequiredExportScope(platform, grantedScopes)) return;
+    throw new ProviderError(
+      403,
+      platform,
+      'MISSING_SCOPE',
+      `${platform} export permission was not granted. Reconnect ${platform} for export and approve playlist permissions.`,
+      null,
+      {
+        reason: 'missing_scope',
+        recovery: `Reconnect ${platform} with export permissions and try again.`,
+      }
+    );
+  }
+  requireExportScope(tokenInfo.grantedScopes);
+
+  const rows = await db.query(
+    `SELECT pt.order_index, pt.master_track_id, mt.title, mt.duration_seconds, mt.isrc_code, mt.is_demo,
+            ps.source_id, ps.external_track_id, ps.stream_uri,
+            (
+              SELECT sp.origin_type
+              FROM Source_Provenance sp
+              WHERE sp.source_id = ps.source_id
+              ORDER BY sp.provenance_id DESC
+              LIMIT 1
+            ) AS origin_type,
+            (
+              SELECT GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ')
+              FROM Track_Artists ta
+              INNER JOIN Artists a ON a.artist_id = ta.artist_id
+              WHERE ta.master_track_id = mt.master_track_id
+            ) AS artists
      FROM Playlist_Tracks pt
      INNER JOIN Master_Tracks mt ON mt.master_track_id = pt.master_track_id
      LEFT JOIN Platform_Sources ps
@@ -656,55 +794,227 @@ async function exportOmniStreamPlaylist(userId, platform, omniPlaylistId, approv
       AND ps.platform = ?
       AND ps.is_available = TRUE
      WHERE pt.playlist_id = ?
-     ORDER BY pt.order_index ASC`,
+     ORDER BY pt.order_index ASC, ps.source_id ASC`,
     [platform, omniPlaylistId]
   );
 
-  const matchedIds = tracks.filter((t) => t.external_track_id).map((t) => t.external_track_id);
-  const unmatchedTracks = tracks
-    .filter((t) => !t.external_track_id)
-    .map((t) => ({ master_track_id: t.master_track_id, title: t.title }));
+  // Deduplicate to one deterministic entry per master_track_id in playlist order.
+  const tracksById = new Map();
+  for (const row of rows) {
+    const id = Number(row.master_track_id);
+    if (!tracksById.has(id)) {
+      tracksById.set(id, {
+        master_track_id: id,
+        title: row.title || '',
+        duration_seconds: Number(row.duration_seconds) || 0,
+        isrc_code: row.isrc_code || null,
+        is_demo: Boolean(row.is_demo),
+        artists: row.artists || '',
+        sources: [],
+      });
+    }
+    if (row.external_track_id || row.stream_uri) {
+      tracksById.get(id).sources.push({
+        source_id: row.source_id ?? null,
+        external_track_id: row.external_track_id || null,
+        stream_uri: row.stream_uri || null,
+        origin_type: row.origin_type || null,
+      });
+    }
+  }
 
-  if (matchedIds.length === 0) {
-    await db.query(
-      `INSERT INTO Sync_Logs (user_id, platform, sync_direction, tracks_processed, status, error_message)
-       VALUES (?, ?, 'Export', 0, 'Rolled_Back', ?)`,
-      [userId, platform, `No tracks have an available ${platform} mapping`]
-    );
+  const orderedTracks = [...tracksById.values()];
+  const matchedEntries = [];
+  const unmatchedTracks = [];
+  let searchLookupsUsed = 0;
+  const searchDeadlineMs = Date.now() + MAX_EXPORT_SEARCH_BUDGET_MS;
+
+  for (const track of orderedTracks) {
+    if (track.is_demo) {
+      unmatchedTracks.push({ master_track_id: track.master_track_id, title: track.title });
+      continue;
+    }
+
+    let validExternalId = null;
+    for (const src of track.sources) {
+      if (src.origin_type === 'demo_fixture') continue;
+      const extracted = extractValidExportId(platform, src.external_track_id, src.stream_uri);
+      if (extracted) {
+        validExternalId = extracted;
+        break;
+      }
+    }
+
+    // Bounded high-confidence lookup for tracks missing a valid destination mapping.
+    const hasViableMetadata =
+      Boolean(String(track.title || '').trim()) &&
+      (Boolean(String(track.artists || '').trim()) || track.duration_seconds > 0 || Boolean(track.isrc_code));
+
+    if (
+      !validExternalId &&
+      hasViableMetadata &&
+      typeof adapter.searchTracks === 'function' &&
+      searchLookupsUsed < MAX_EXPORT_SEARCH_LOOKUPS &&
+      Date.now() < searchDeadlineMs
+    ) {
+      searchLookupsUsed += 1;
+      const remainingMs = Math.max(250, searchDeadlineMs - Date.now());
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.min(remainingMs, 3500));
+      try {
+        const query = buildExportSearchQuery(platform, track);
+        if (query) {
+          const candidates = await adapter.searchTracks(query, 5, {
+            accessToken,
+            signal: controller.signal,
+          });
+          const validCandidates = (candidates || [])
+            .map((cand) => {
+              const extracted = extractValidExportId(platform, cand.external_id, cand.canonical_url);
+              if (!extracted || cand.playable === false) return null;
+              return { ...cand, external_id: extracted };
+            })
+            .filter(Boolean);
+
+          const match = findBestPlaybackMatch(
+            {
+              title: track.title,
+              artists: track.artists,
+              duration_seconds: track.duration_seconds,
+              isrc: track.isrc_code,
+            },
+            validCandidates,
+            { minConfidence: MIN_FALLBACK_CONFIDENCE }
+          );
+          if (match.matched && match.candidate?.external_id) {
+            validExternalId = match.candidate.external_id;
+          }
+        }
+      } catch {
+        // Non-fatal: leave track unmatched if fallback lookup fails.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (validExternalId) {
+      matchedEntries.push({
+        master_track_id: track.master_track_id,
+        title: track.title,
+        external_id: validExternalId,
+      });
+    } else {
+      unmatchedTracks.push({
+        master_track_id: track.master_track_id,
+        title: track.title,
+      });
+    }
+  }
+
+  if (orderedTracks.length === 0 || matchedEntries.length === 0) {
+    const errorMessage =
+      orderedTracks.length === 0
+        ? 'Playlist has no tracks to export'
+        : `No tracks have an available ${platform} mapping`;
+    try {
+      await db.query(
+        `INSERT INTO Sync_Logs (user_id, platform, sync_direction, tracks_processed, status, error_message)
+         VALUES (?, ?, 'Export', 0, 'Rolled_Back', ?)`,
+        [userId, platform, errorMessage]
+      );
+    } catch {
+      // Non-fatal logging failure on preflight rollback
+    }
     return {
       status: 'Rolled_Back',
+      external_playlist_id: null,
+      external_playlist_url: null,
       tracks_processed: 0,
+      total_count: orderedTracks.length,
+      attempted_count: 0,
+      deferred_count: 0,
       unmatched_tracks: unmatchedTracks,
-      error_message: `No tracks have an available ${platform} mapping`,
+      failed_tracks: [],
+      rate_limited: false,
+      retry_after_seconds: null,
+      error_message: errorMessage,
     };
   }
 
-  const exported = await adapter.exportPlaylistTracks(
-    accessToken,
-    playlists[0].title,
-    matchedIds
-  );
+  const exported = await adapter.exportPlaylistTracks(accessToken, playlists[0].title, matchedEntries, {
+    refreshAccessToken: tokenInfo.refreshed ? undefined : async () => {
+      const refreshedTokenInfo = await getValidAccessToken(userId, platform, { forceRefresh: true });
+      requireExportScope(refreshedTokenInfo.grantedScopes);
+      return refreshedTokenInfo.accessToken;
+    },
+  });
 
-  const status = unmatchedTracks.length > 0 ? 'Partial_Failure' : 'Success';
-  const errorMessage =
-    unmatchedTracks.length > 0
-      ? `${unmatchedTracks.length} track(s) lacked a ${platform} mapping`
-      : null;
+  const tracksProcessed = Number(exported.exported_count || 0);
+  const attemptedCount = Number(exported.attempted_count ?? tracksProcessed);
+  const deferredCount = Number(exported.deferred_count || 0);
+  const failedTracks = Array.isArray(exported.failed_tracks) ? exported.failed_tracks : [];
+  const rateLimited = Boolean(exported.rate_limited);
+  const retryAfterSeconds = exported.retry_after_seconds ?? null;
+  const externalPlaylistId = exported.external_playlist_id || null;
+  const externalPlaylistUrl =
+    exported.external_playlist_url ||
+    (externalPlaylistId
+      ? platform === 'Spotify'
+        ? `https://open.spotify.com/playlist/${encodeURIComponent(externalPlaylistId)}`
+        : `https://www.youtube.com/playlist?list=${encodeURIComponent(externalPlaylistId)}`
+      : null);
 
-  await db.query(`UPDATE Playlists SET last_exported_at = NOW() WHERE playlist_id = ?`, [
-    omniPlaylistId,
-  ]);
-  await db.query(
-    `INSERT INTO Sync_Logs (user_id, platform, sync_direction, tracks_processed, status, error_message)
-     VALUES (?, ?, 'Export', ?, ?, ?)`,
-    [userId, platform, exported.exported_count, status, errorMessage]
-  );
+  const isIncomplete =
+    unmatchedTracks.length > 0 ||
+    deferredCount > 0 ||
+    failedTracks.length > 0 ||
+    rateLimited ||
+    Boolean(exported.write_error) ||
+    tracksProcessed < matchedEntries.length;
+
+  const status = isIncomplete ? 'Partial_Failure' : 'Success';
+  const errorMessage = isIncomplete
+    ? buildExportErrorMessage({
+        platform,
+        unmatchedCount: unmatchedTracks.length,
+        deferredCount,
+        failedCount: failedTracks.length,
+        rateLimited,
+        retryAfterSeconds,
+        writeError: exported.write_error || null,
+      }) || `Export completed with incomplete writes (${tracksProcessed}/${matchedEntries.length} added)`
+    : null;
+
+  // Remote playlist already exists; DB log failures must not erase external_playlist_id/url.
+  try {
+    await db.query(`UPDATE Playlists SET last_exported_at = NOW() WHERE playlist_id = ?`, [
+      omniPlaylistId,
+    ]);
+  } catch (logErr) {
+    console.warn('[export-playlist-timestamp-error]', logErr.code || logErr.message);
+  }
+  try {
+    await db.query(
+      `INSERT INTO Sync_Logs (user_id, platform, sync_direction, tracks_processed, status, error_message)
+       VALUES (?, ?, 'Export', ?, ?, ?)`,
+      [userId, platform, tracksProcessed, status, errorMessage]
+    );
+  } catch (logErr) {
+    console.warn('[export-sync-log-error]', logErr.code || logErr.message);
+  }
 
   return {
     status,
-    external_playlist_id: exported.external_playlist_id,
-    tracks_processed: exported.exported_count,
+    external_playlist_id: externalPlaylistId,
+    external_playlist_url: externalPlaylistUrl,
+    tracks_processed: tracksProcessed,
+    total_count: orderedTracks.length,
+    attempted_count: attemptedCount,
+    deferred_count: deferredCount,
     unmatched_tracks: unmatchedTracks,
+    failed_tracks: failedTracks,
+    rate_limited: rateLimited,
+    retry_after_seconds: retryAfterSeconds,
     error_message: errorMessage,
   };
 }

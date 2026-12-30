@@ -28,12 +28,17 @@ export default function NowPlayingPanel({
   track,
   stream,
   loading,
+  fallbackLoading = false,
   error,
+  fallbackExhausted = null,
   localAudioSrc,
   localNotice,
   preferredPlatform,
+  sources = [],
   onChangePlatform,
   onUseAutoSource,
+  onRetryPlayback,
+  onEmbedFailure,
   queue,
   queueIndex,
   onPlayQueueIndex,
@@ -131,11 +136,15 @@ export default function NowPlayingPanel({
             track={track}
             stream={stream}
             loading={loading}
+            fallbackLoading={fallbackLoading}
             error={error}
+            fallbackExhausted={fallbackExhausted}
             localAudioSrc={localAudioSrc}
             localNotice={localNotice}
             preferredPlatform={preferredPlatform}
             onUseAutoSource={onUseAutoSource}
+            onRetryPlayback={onRetryPlayback}
+            onEmbedFailure={onEmbedFailure}
             isPlaying={isPlaying}
             playbackIdentity={playbackIdentity}
             onTrackEnded={onTrackEnded}
@@ -157,10 +166,17 @@ export default function NowPlayingPanel({
                 <div className="flex flex-wrap items-center gap-1.5">
                   {platform && <ProviderMark platform={platform} />}
                   {stream?.fallback_triggered && (
-                    <span className="badge badge-demo">Alternate source</span>
+                    <span className="badge badge-demo">
+                      Fallback · {providerLabel(platform) || platform}
+                    </span>
                   )}
                   {track.is_demo && <span className="badge badge-demo">Demo</span>}
                 </div>
+                {stream?.fallback_triggered && stream?.fallback_from_platform && (
+                  <p className="text-xs text-muted mt-1">
+                    Switched from {providerLabel(stream.fallback_from_platform) || stream.fallback_from_platform}
+                  </p>
+                )}
                 <h2 className="np-track-title mt-1.5">{track.title}</h2>
                 <p className="np-track-artist">
                   {artists}
@@ -180,16 +196,29 @@ export default function NowPlayingPanel({
                 style={{ width: 'auto' }}
               >
                 <option value="">Auto source</option>
-                <option value="Spotify">Spotify</option>
-                <option value="YouTube">YouTube</option>
-                <option value="SoundCloud">SoundCloud</option>
-                <option value="Local_Upload">Local upload</option>
+                {sources.length > 0 ? (
+                  [...new Map(sources.map((source) => [source.platform, source])).values()].map((source) => {
+                    const available = source?.is_available === true || source?.is_available === 1 || source?.is_available === '1';
+                    return (
+                      <option key={source.platform} value={source.platform} disabled={!available}>
+                        {providerLabel(source.platform) || source.platform}{available ? '' : ' · unavailable'}
+                      </option>
+                    );
+                  })
+                ) : (
+                  <>
+                    <option value="Spotify">Spotify</option>
+                    <option value="YouTube">YouTube</option>
+                    <option value="SoundCloud">SoundCloud</option>
+                    <option value="Local_Upload">Local upload</option>
+                  </>
+                )}
               </select>
               {openUrl && (
                 <a
                   href={openUrl}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="btn btn-secondary btn-sm"
                 >
                   Open on {providerLabel(platform) || 'provider'}

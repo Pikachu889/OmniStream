@@ -1,4 +1,3 @@
-require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
 const mysql = require('mysql2/promise');
@@ -17,9 +16,11 @@ const MIGRATIONS = [
   'db/13_login_otp.sql',
   'db/14_track_genre_backfill.sql',
   'db/15_profile_password_recovery.sql',
+  'db/16_email_change.sql',
 ];
 
 async function main() {
+  require('dotenv').config();
   const conn = await mysql.createConnection({
     ...buildConnectionOptions(),
     multipleStatements: true,
@@ -52,7 +53,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('Migration failed:', err.message);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((err) => {
+    console.error('Migration failed:', err.message);
+    process.exitCode = 1;
+  });
+}

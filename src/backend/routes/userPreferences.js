@@ -2,6 +2,7 @@ const express = require('express');
 const db = require('../config/db');
 const { requireAuth } = require('../middleware/auth');
 const { recordAuditLog } = require('../services/operationalSafety');
+const { requestEmailChange, confirmEmailChange } = require('../services/emailChange');
 const {
   MAX_AVATAR_BYTES,
   detectAvatarMimeType,
@@ -59,6 +60,46 @@ router.patch('/me/profile', async (req, res, next) => {
   } catch (error) {
     if (error.code === 'ER_DUP_ENTRY') {
       return res.status(409).json({ error: 'That display name is already in use.' });
+    }
+    next(error);
+  }
+});
+
+router.post('/me/email-change/request', async (req, res, next) => {
+  try {
+    const result = await requestEmailChange({
+      userId: req.user.user_id,
+      email: req.body?.email,
+      currentPassword: req.body?.current_password,
+      ip: req.ip,
+    });
+    return res.status(202).json(result);
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        error: error.message,
+        ...(error.retryAfterSeconds ? { retry_after_seconds: error.retryAfterSeconds } : {}),
+      });
+    }
+    next(error);
+  }
+});
+
+router.post('/me/email-change/confirm', async (req, res, next) => {
+  try {
+    const result = await confirmEmailChange({
+      userId: req.user.user_id,
+      challengeId: req.body?.challenge_id,
+      code: req.body?.code,
+      ip: req.ip,
+    });
+    return res.json(result);
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        error: error.message,
+        ...(error.retryAfterSeconds ? { retry_after_seconds: error.retryAfterSeconds } : {}),
+      });
     }
     next(error);
   }

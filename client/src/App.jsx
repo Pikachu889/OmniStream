@@ -7,6 +7,8 @@ import {
   fetchSavedTracks,
   fetchTrackSources,
   removeSavedTrack,
+  removeTrackFromPlaylist,
+  resolvePlaybackFallback,
   addTracksToPlaylistBatch,
   recordListeningHistory,
   addTrackToPlaylist,
@@ -27,6 +29,7 @@ import NowPlayingPanel from './components/NowPlayingPanel';
 import AudioPlayer from './components/AudioPlayer';
 import ImportExportModal from './components/ImportExportModal';
 import BlendDialog from './components/BlendDialog';
+import CreatePlaylistDialog from './components/CreatePlaylistDialog';
 import UploadModal from './components/UploadModal';
 import AuthModal from './components/AuthModal';
 import HistoryPanel from './components/HistoryPanel';
@@ -102,7 +105,13 @@ export default function App() {
   const [playlistDetail, setPlaylistDetail] = useState(null);
   const [playlistDetailLoading, setPlaylistDetailLoading] = useState(false);
   const [playlistDetailError, setPlaylistDetailError] = useState('');
+  const [playlistActionError, setPlaylistActionError] = useState('');
   const [playlistShuffled, setPlaylistShuffled] = useState(false);
+  const [removingTrackIds, setRemovingTrackIds] = useState(() => new Set());
+  const selectedPlaylistIdRef = useRef(selectedPlaylistId);
+  selectedPlaylistIdRef.current = selectedPlaylistId;
+  const playlistDetailSeqRef = useRef(0);
+  const playlistMutationEpochRef = useRef(0);
 
   // Search state synced from SearchBar for SearchResultsView
   const [searchState, setSearchState] = useState({
@@ -146,16 +155,36 @@ export default function App() {
     setIsPlaying(true);
   }, [playbackIdentity]);
   const [streamLoading, setStreamLoading] = useState(false);
+  const [fallbackLoading, setFallbackLoading] = useState(false);
   const [streamError, setStreamError] = useState('');
+  const [fallbackExhausted, setFallbackExhausted] = useState(null);
   const [preferredPlatform, setPreferredPlatform] = useState('');
   const [queueState, setQueueState] = useState({ queue: [], queueIndex: -1 });
   const [playHistory, setPlayHistory] = useState([]);
+  const activeTrackRef = useRef(activeTrack);
+  activeTrackRef.current = activeTrack;
+  const streamRef = useRef(stream);
+  streamRef.current = stream;
+  const playSessionRef = useRef({
+    sessionId: 0,
+    excludedPlatforms: new Set(),
+    inFlight: false,
+    fallbackAbortController: null,
+    streamAbortController: null,
+    autoplay: false,
+  });
+
+  useEffect(() => () => {
+    playSessionRef.current.fallbackAbortController?.abort();
+    playSessionRef.current.streamAbortController?.abort();
+  }, []);
 
   // Modals
   const [syncOpen, setSyncOpen] = useState(false);
   const [syncWelcome, setSyncWelcome] = useState(false);
   const [syncInitialMode, setSyncInitialMode] = useState('import');
   const [syncExportPlaylistId, setSyncExportPlaylistId] = useState('');
+  const [createPlaylistOpen, setCreatePlaylistOpen] = useState(false);
   const [blendOpen, setBlendOpen] = useState(false);
   const [blendTargetUserId, setBlendTargetUserId] = useState('');
   const [uploadOpen, setUploadOpen] = useState(false);
@@ -233,9 +262,11 @@ export default function App() {
     }
   }, [authToken, libraryScope]);
 
-  const loadPlaylists = useCallback(async () => {
-    setPlaylistsLoading(Boolean(authToken));
-    setPlaylistsError('');
+  const loadPlaylists = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) {
+      setPlaylistsLoading(Boolean(authToken));
+      setPlaylistsError('');
+    }
     if (!authToken) {
       setPlaylists([]);
       setPlaylistsLoading(false);
@@ -245,9 +276,9 @@ export default function App() {
       const data = await fetchPlaylists(authToken);
       setPlaylists(data.playlists || []);
     } catch (err) {
-      setPlaylistsError(err.message);
+      if (!silent) setPlaylistsError(err.message);
     } finally {
-      setPlaylistsLoading(false);
+      if (!silent) setPlaylistsLoading(false);
     }
   }, [authToken]);
 
@@ -278,17 +309,35 @@ export default function App() {
   const fetchDetailForId = useCallback(
     async (playlistId) => {
       if (!playlistId) return;
+      const reqSeq = ++playlistDetailSeqRef.current;
+      const reqEpoch = playlistMutationEpochRef.current;
       setPlaylistDetailLoading(true);
       setPlaylistDetailError('');
+      setPlaylistActionError('');
       setPlaylistShuffled(false);
       try {
         const detail = await fetchPlaylistDetail(playlistId, authToken);
+        if (
+          reqSeq !== playlistDetailSeqRef.current ||
+          reqEpoch !== playlistMutationEpochRef.current ||
+          Number(selectedPlaylistIdRef.current) !== Number(playlistId)
+        ) {
+          return;
+        }
         setPlaylistDetail(detail);
       } catch (err) {
+        if (
+          reqSeq !== playlistDetailSeqRef.current ||
+          Number(selectedPlaylistIdRef.current) !== Number(playlistId)
+        ) {
+          return;
+        }
         setPlaylistDetail(null);
         setPlaylistDetailError(err.message);
       } finally {
-        setPlaylistDetailLoading(false);
+        if (reqSeq === playlistDetailSeqRef.current) {
+          setPlaylistDetailLoading(false);
+        }
       }
     },
     [authToken]
@@ -297,6 +346,8 @@ export default function App() {
   const loadPlaylistDetail = useCallback(
     (playlistId) => {
       if (!playlistId) return;
+      selectedPlaylistIdRef.current = playlistId;
+      setPlaylistActionError('');
       navigateTo({ view: 'playlist', playlistId, artistName: '' });
       fetchDetailForId(playlistId);
     },
@@ -376,8 +427,15 @@ export default function App() {
   }
 
   function handleSignOut() {
+    playlistDetailSeqRef.current += 1;
+    playlistMutationEpochRef.current += 1;
     setTracks([]);
     setPlaylists([]);
+    setPlaylistDetail(null);
+    setPlaylistDetailError('');
+    setPlaylistActionError('');
+    setRemovingTrackIds(new Set());
+    setCreatePlaylistOpen(false);
     setLibraryScope('saved');
     setTrackSources([]);
     setAuth(null);
@@ -410,9 +468,170 @@ export default function App() {
     });
   }
 
+  function handleEmailChanged(result) {
+    if (!result?.token && !result?.user) return;
+    setAuth((current) => {
+      const prevUser = current?.user || {};
+      const nextUser = {
+        ...prevUser,
+        ...(result.user || {}),
+        ...(result.profile && 'avatar_url' in result.profile
+          ? { avatar_url: result.profile.avatar_url }
+          : {}),
+      };
+      const next = {
+        user: nextUser,
+        token: result.token || current?.token || '',
+      };
+      try {
+        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }
+
+  const triggerPlaybackFallback = useCallback(
+    async (track, failedPlatform, failedExternalTrackId, reason, options = {}) => {
+      if (!track) return;
+      const session = playSessionRef.current;
+      if (options.sessionId != null && options.sessionId !== session.sessionId) return;
+      if (session.inFlight) return;
+
+      const normalizedFailed = failedPlatform ? String(failedPlatform) : '';
+      if (normalizedFailed) {
+        session.excludedPlatforms.add(normalizedFailed);
+      }
+
+      session.fallbackAbortController?.abort();
+      const controller = new AbortController();
+      session.fallbackAbortController = controller;
+      session.inFlight = true;
+
+      const sessionId = session.sessionId;
+      const fallbackOpenUrl = options.fallbackOpenUrl || streamRef.current?.canonical_url || track.canonical_url || null;
+      const fallbackOpenPlatform = normalizedFailed || streamRef.current?.platform || track.provider || '';
+
+      setFallbackLoading(true);
+      setStreamLoading(false);
+      setStreamError('');
+      setFallbackExhausted(null);
+
+      const isLive = track._kind === 'live';
+      const payload = {
+        ...(isLive
+          ? {
+              track: {
+                title: track.title,
+                artists: Array.isArray(track.artists)
+                  ? track.artists
+                  : String(track.artists || '')
+                      .split(',')
+                      .map((part) => part.trim())
+                      .filter(Boolean),
+                duration_ms:
+                  Number(track.duration_ms) ||
+                  (Number(track.duration_seconds) ? Math.round(Number(track.duration_seconds) * 1000) : 0),
+                ...(track.isrc ? { isrc: track.isrc } : {}),
+              },
+            }
+          : { master_track_id: track.master_track_id }),
+        failed_platform: normalizedFailed || null,
+        ...(failedExternalTrackId ? { failed_external_track_id: String(failedExternalTrackId) } : {}),
+        excluded_platforms: Array.from(session.excludedPlatforms),
+        reason,
+      };
+
+      try {
+        const resolved = await resolvePlaybackFallback(payload, authToken, controller.signal);
+        if (controller.signal.aborted || sessionId !== playSessionRef.current.sessionId) return;
+
+        if (resolved?.platform) {
+          session.excludedPlatforms.add(resolved.platform);
+        }
+
+        const isLocal = resolved?.platform === 'Local_Upload';
+        const validEmbed = isLocal || (Boolean(resolved?.embed_url) && resolved?.embed_valid !== false);
+        if (!resolved || !validEmbed) {
+          wantsAutoplayRef.current = false;
+          autoplayConfirmedRef.current = false;
+          setIsPlaying(false);
+          setStream(null);
+          setFallbackExhausted({
+            code: 'NO_PLAYBACK_FALLBACK',
+            message: 'No playable alternate source was found on another provider.',
+            triedPlatforms: Array.from(session.excludedPlatforms),
+            openUrl: resolved?.canonical_url || fallbackOpenUrl,
+            openPlatform: resolved?.platform || fallbackOpenPlatform,
+          });
+          setStreamError('No playable alternate source was found on another provider.');
+          return;
+        }
+
+        if (session.autoplay) {
+          wantsAutoplayRef.current = true;
+          autoplayConfirmedRef.current = false;
+          suppressPauseIdentityRef.current = playbackIdentityRef.current;
+          setIsPlaying(true);
+        }
+        setStream(resolved);
+        setStreamError('');
+        setFallbackExhausted(null);
+      } catch (err) {
+        if (
+          err?.name === 'AbortError' ||
+          controller.signal.aborted ||
+          sessionId !== playSessionRef.current.sessionId
+        ) {
+          return;
+        }
+        wantsAutoplayRef.current = false;
+        autoplayConfirmedRef.current = false;
+        setIsPlaying(false);
+        setStream(null);
+
+        if (err.status === 404 || err.code === 'NO_PLAYBACK_FALLBACK') {
+          const message = err.message || 'No playable alternate source was found on another provider.';
+          setFallbackExhausted({
+            code: err.code || 'NO_PLAYBACK_FALLBACK',
+            message,
+            triedPlatforms: Array.from(session.excludedPlatforms),
+            openUrl: fallbackOpenUrl,
+            openPlatform: fallbackOpenPlatform,
+          });
+          setStreamError(message);
+        } else {
+          setStreamError(err.message || 'Could not resolve an alternate playback source.');
+        }
+      } finally {
+        if (sessionId === playSessionRef.current.sessionId) {
+          session.inFlight = false;
+          setFallbackLoading(false);
+        }
+      }
+    },
+    [authToken]
+  );
+
   const resolveAndPlay = useCallback(
     async (track, platformOverride, autoplay = false) => {
       if (!track) return;
+
+      // Cancel any in-flight stream or fallback requests from the previous selection.
+      playSessionRef.current.fallbackAbortController?.abort();
+      playSessionRef.current.streamAbortController?.abort();
+      const streamController = new AbortController();
+      const sessionId = playSessionRef.current.sessionId + 1;
+      playSessionRef.current = {
+        sessionId,
+        excludedPlatforms: new Set(),
+        inFlight: false,
+        fallbackAbortController: null,
+        streamAbortController: streamController,
+        autoplay,
+      };
+
       setRightPanelMode((prev) => (prev === 'closed' ? 'now-playing' : prev));
       if (autoplay) {
         wantsAutoplayRef.current = true;
@@ -424,6 +643,8 @@ export default function App() {
         suppressPauseIdentityRef.current = null;
       }
       setIsPlaying(autoplay);
+      setFallbackLoading(false);
+      setFallbackExhausted(null);
 
       if (track._kind === 'live') {
         setActiveTrack(track);
@@ -435,13 +656,24 @@ export default function App() {
         }]);
         setStreamLoading(false);
         setStreamError('');
+
+        if (track.playable === false || !track.embed_url) {
+          setStream(null);
+          triggerPlaybackFallback(track, track.provider, track.external_id, 'source_unavailable', {
+            sessionId,
+            fallbackOpenUrl: track.canonical_url,
+          });
+          return;
+        }
+
+        playSessionRef.current.excludedPlatforms.add(track.provider);
         setStream({
           platform: track.provider,
           external_track_id: track.external_id,
           stream_uri: track.canonical_url,
           canonical_url: track.canonical_url,
           embed_url: track.embed_url,
-          embed_valid: Boolean(track.playable && track.embed_url),
+          embed_valid: true,
           fallback_triggered: false,
           cached: false,
         });
@@ -456,30 +688,103 @@ export default function App() {
       setStreamError('');
       try {
         if (authToken && track.master_track_id) {
-          const sourceData = await fetchTrackSources(track.master_track_id, authToken);
-          setTrackSources(sourceData.sources || []);
+          fetchTrackSources(track.master_track_id, authToken)
+            .then((sourceData) => {
+              if (playSessionRef.current.sessionId === sessionId) {
+                setTrackSources(sourceData.sources || []);
+              }
+            })
+            .catch(() => {});
         }
         const resolved = await fetchTrackStream(
           track.master_track_id,
-          platformToUse
+          platformToUse,
+          streamController.signal
         );
+        if (streamController.signal.aborted || playSessionRef.current.sessionId !== sessionId) return;
+
+        const isLocal = resolved?.platform === 'Local_Upload';
+        if (!isLocal && !track.is_demo && (!resolved?.embed_url || resolved?.embed_valid === false)) {
+          setStream(null);
+          setStreamLoading(false);
+          triggerPlaybackFallback(
+            track,
+            resolved?.platform || platformToUse || '',
+            resolved?.external_track_id,
+            'source_unavailable',
+            {
+              sessionId,
+              fallbackOpenUrl: resolved?.canonical_url || resolved?.stream_uri || null,
+            }
+          );
+          return;
+        }
+
+        if (resolved?.platform) {
+          playSessionRef.current.excludedPlatforms.add(resolved.platform);
+        }
         setStream(resolved);
       } catch (err) {
+        if (
+          err?.name === 'AbortError' ||
+          streamController.signal.aborted ||
+          playSessionRef.current.sessionId !== sessionId
+        ) {
+          return;
+        }
+        if (!track.is_demo && (
+          err.status == null || [401, 403, 404, 408, 409, 429].includes(err.status) || err.status >= 500
+        )) {
+          setStream(null);
+          setStreamLoading(false);
+          triggerPlaybackFallback(
+            track,
+            platformToUse || '',
+            '',
+            'source_unavailable',
+            { sessionId }
+          );
+          return;
+        }
         wantsAutoplayRef.current = false;
         autoplayConfirmedRef.current = false;
         setIsPlaying(false);
         setStream(null);
-        setStreamError(
-          platformToUse && err.status >= 500
-            ? 'This source could not be opened. Switch to Auto to use the available source.'
-            : err.message
-        );
+        setStreamError(err.message);
       } finally {
-        setStreamLoading(false);
+        if (playSessionRef.current.sessionId === sessionId) {
+          setStreamLoading(false);
+        }
       }
     },
-    [preferredPlatform, authToken]
+    [preferredPlatform, authToken, triggerPlaybackFallback]
   );
+
+  const handleEmbedFailure = useCallback(
+    (reason, details = {}) => {
+      if (!details.playbackIdentity || details.playbackIdentity !== playbackIdentityRef.current) {
+        return;
+      }
+      const track = activeTrackRef.current;
+      if (!track) return;
+      triggerPlaybackFallback(
+        track,
+        details.platform || streamRef.current?.platform || '',
+        details.externalTrackId || streamRef.current?.external_track_id || '',
+        reason,
+        {
+          sessionId: playSessionRef.current.sessionId,
+          fallbackOpenUrl: streamRef.current?.canonical_url || track.canonical_url || null,
+        }
+      );
+    },
+    [triggerPlaybackFallback]
+  );
+
+  const handleRetryPlayback = useCallback(() => {
+    if (!activeTrack) return;
+    resolveAndPlay(activeTrack, preferredPlatform, true);
+  }, [activeTrack, preferredPlatform, resolveAndPlay]);
 
   function handlePlayTrackDirect(track) {
     if (!track) return;
@@ -514,9 +819,157 @@ export default function App() {
 
   async function handleBatchAddToPlaylist(trackIds, playlistId) {
     if (!playlistId || !trackIds.length) return;
+    playlistMutationEpochRef.current += 1;
     await addTracksToPlaylistBatch(playlistId, trackIds, authToken);
-    await loadPlaylists();
-    if (activeView === 'playlist' && selectedPlaylistId === Number(playlistId)) await fetchDetailForId(selectedPlaylistId);
+    playlistMutationEpochRef.current += 1;
+    await loadPlaylists({ silent: true });
+    if (activeView === 'playlist' && Number(selectedPlaylistId) === Number(playlistId)) {
+      await fetchDetailForId(selectedPlaylistId);
+    }
+  }
+
+  function handlePlaylistCreated(playlist) {
+    if (!playlist?.playlist_id) return;
+    playlistMutationEpochRef.current += 1;
+    playlistDetailSeqRef.current += 1;
+    selectedPlaylistIdRef.current = playlist.playlist_id;
+    setPlaylists((prev) => {
+      const exists = prev.some((p) => Number(p.playlist_id) === Number(playlist.playlist_id));
+      if (exists) {
+        return prev.map((p) =>
+          Number(p.playlist_id) === Number(playlist.playlist_id) ? { ...p, ...playlist } : p
+        );
+      }
+      return [playlist, ...prev];
+    });
+    setPlaylistDetailError('');
+    setPlaylistActionError('');
+    setPlaylistDetailLoading(false);
+    setPlaylistShuffled(false);
+    setPlaylistDetail({ ...playlist, tracks: [] });
+    navigateTo({ view: 'playlist', playlistId: playlist.playlist_id, artistName: '' });
+    loadPlaylists({ silent: true });
+  }
+
+  async function handleRemoveTrackFromPlaylist(playlistId, track) {
+    if (!playlistId || !track?.master_track_id) return;
+    const removeKey = `${playlistId}:${track.master_track_id}`;
+    if (removingTrackIds.has(removeKey)) return;
+
+    const durationDelta = Number(track.duration_seconds) || 0;
+    const previousIndex =
+      playlistDetail && Number(playlistDetail.playlist_id) === Number(playlistId)
+        ? (playlistDetail.tracks || []).findIndex(
+            (item) => Number(item.master_track_id) === Number(track.master_track_id)
+          )
+        : -1;
+
+    playlistMutationEpochRef.current += 1;
+    setPlaylistActionError('');
+    setRemovingTrackIds((prev) => {
+      const next = new Set(prev);
+      next.add(removeKey);
+      return next;
+    });
+
+    // Optimistic removal without clobbering concurrent mutations on other rows.
+    setPlaylistDetail((prev) => {
+      if (!prev || Number(prev.playlist_id) !== Number(playlistId)) return prev;
+      const prevTracks = prev.tracks || [];
+      if (!prevTracks.some((item) => Number(item.master_track_id) === Number(track.master_track_id))) {
+        return prev;
+      }
+      return {
+        ...prev,
+        tracks: prevTracks.filter(
+          (item) => Number(item.master_track_id) !== Number(track.master_track_id)
+        ),
+        track_count: Math.max((Number(prev.track_count) || prevTracks.length) - 1, 0),
+        total_duration_seconds: Math.max(
+          (Number(prev.total_duration_seconds) || 0) - durationDelta,
+          0
+        ),
+      };
+    });
+    setPlaylists((prev) =>
+      prev.map((pl) => {
+        if (Number(pl.playlist_id) !== Number(playlistId)) return pl;
+        return {
+          ...pl,
+          track_count: Math.max((Number(pl.track_count) || 0) - 1, 0),
+          total_duration_seconds: Math.max(
+            (Number(pl.total_duration_seconds) || 0) - durationDelta,
+            0
+          ),
+        };
+      })
+    );
+
+    try {
+      const res = await removeTrackFromPlaylist(playlistId, track.master_track_id, authToken);
+      playlistMutationEpochRef.current += 1;
+      const serverCount = typeof res?.track_count === 'number' ? res.track_count : null;
+      const serverDuration =
+        typeof res?.total_duration_seconds === 'number' ? res.total_duration_seconds : null;
+
+      if (serverCount != null || serverDuration != null) {
+        setPlaylistDetail((prev) => {
+          if (!prev || Number(prev.playlist_id) !== Number(playlistId)) return prev;
+          return {
+            ...prev,
+            ...(serverCount != null ? { track_count: serverCount } : {}),
+            ...(serverDuration != null ? { total_duration_seconds: serverDuration } : {}),
+          };
+        });
+        setPlaylists((prev) =>
+          prev.map((pl) => {
+            if (Number(pl.playlist_id) !== Number(playlistId)) return pl;
+            return {
+              ...pl,
+              ...(serverCount != null ? { track_count: serverCount } : {}),
+              ...(serverDuration != null ? { total_duration_seconds: serverDuration } : {}),
+            };
+          })
+        );
+      }
+    } catch (err) {
+      playlistMutationEpochRef.current += 1;
+      // Roll back ONLY this specific row/delta so concurrent mutations stay intact.
+      setPlaylistDetail((prev) => {
+        if (!prev || Number(prev.playlist_id) !== Number(playlistId)) return prev;
+        const prevTracks = prev.tracks || [];
+        if (prevTracks.some((item) => Number(item.master_track_id) === Number(track.master_track_id))) {
+          return prev;
+        }
+        const nextTracks = [...prevTracks];
+        const insertAt = previousIndex >= 0 ? Math.min(previousIndex, nextTracks.length) : nextTracks.length;
+        nextTracks.splice(insertAt, 0, track);
+        return {
+          ...prev,
+          tracks: nextTracks,
+          track_count: (Number(prev.track_count) || 0) + 1,
+          total_duration_seconds: (Number(prev.total_duration_seconds) || 0) + durationDelta,
+        };
+      });
+      setPlaylists((prev) =>
+        prev.map((pl) => {
+          if (Number(pl.playlist_id) !== Number(playlistId)) return pl;
+          return {
+            ...pl,
+            track_count: (Number(pl.track_count) || 0) + 1,
+            total_duration_seconds: (Number(pl.total_duration_seconds) || 0) + durationDelta,
+          };
+        })
+      );
+      setPlaylistActionError(err.message || 'Could not remove this track from the playlist.');
+    } finally {
+      setRemovingTrackIds((prev) => {
+        if (!prev.has(removeKey)) return prev;
+        const next = new Set(prev);
+        next.delete(removeKey);
+        return next;
+      });
+    }
   }
 
   function handlePlayNext(track) {
@@ -804,14 +1257,16 @@ export default function App() {
   }
 
   async function handleAddTrackToPlaylist(track, playlistId) {
+    playlistMutationEpochRef.current += 1;
     let masterTrackId = track?.master_track_id;
     if (track?._kind === 'live' || !masterTrackId) {
       const saved = await saveCatalogTrack(track, authToken);
       masterTrackId = saved.master_track_id;
     }
     await addTrackToPlaylist(playlistId, masterTrackId, authToken);
-    await loadPlaylists();
-    if (activeView === 'playlist' && selectedPlaylistId === Number(playlistId)) {
+    playlistMutationEpochRef.current += 1;
+    await loadPlaylists({ silent: true });
+    if (activeView === 'playlist' && Number(selectedPlaylistId) === Number(playlistId)) {
       await fetchDetailForId(selectedPlaylistId);
     }
     await loadLibrary();
@@ -875,6 +1330,13 @@ export default function App() {
           onSelectPlaylist={loadPlaylistDetail}
           onNavigateLibrary={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
           onRetry={loadPlaylists}
+          onCreatePlaylist={() => {
+            if (!authToken) {
+              setAuthOpen(true);
+              return;
+            }
+            setCreatePlaylistOpen(true);
+          }}
           onCreateBlend={() => {
             setBlendTargetUserId('');
             setBlendOpen(true);
@@ -960,6 +1422,10 @@ export default function App() {
               onSmartShuffle={handleSmartShuffle}
               onRefresh={() => fetchDetailForId(selectedPlaylistId)}
               onExport={(playlistId) => openSyncModal('export', playlistId)}
+              onRemoveTrack={handleRemoveTrackFromPlaylist}
+              removingTrackIds={removingTrackIds}
+              actionError={playlistActionError}
+              onDismissActionError={() => setPlaylistActionError('')}
               onSelectArtist={(name) =>
                 navigateTo({ view: 'artist', playlistId: null, artistName: name })
               }
@@ -1003,6 +1469,7 @@ export default function App() {
               section={currentNav.profileSection || 'profile'}
               onSectionChange={(profileSection) => navigateTo({ view: 'profile', profileSection, playlistId: null, artistName: '' })}
               onProfileUpdated={handleProfileUpdated}
+              onEmailChanged={handleEmailChanged}
               onDeleted={() => {
                 handleSignOut();
                 navigateTo({ view: 'home', playlistId: null, artistName: '' });
@@ -1040,13 +1507,17 @@ export default function App() {
           track={activeTrack}
           stream={stream}
           loading={streamLoading}
+          fallbackLoading={fallbackLoading}
           error={streamError}
+          fallbackExhausted={fallbackExhausted}
           localAudioSrc={localAudioSrc}
           localNotice={localNotice}
           preferredPlatform={preferredPlatform}
           sources={trackSources}
           onChangePlatform={handleChangePlatform}
           onUseAutoSource={() => handleChangePlatform('')}
+          onRetryPlayback={handleRetryPlayback}
+          onEmbedFailure={handleEmbedFailure}
           queue={queueState.queue}
           queueIndex={queueState.queueIndex}
           onPlayQueueIndex={handlePlayQueueIndex}
@@ -1066,11 +1537,15 @@ export default function App() {
         track={activeTrack}
         stream={stream}
         loading={streamLoading}
+        fallbackLoading={fallbackLoading}
         error={streamError}
+        fallbackExhausted={fallbackExhausted}
         localAudioSrc={localAudioSrc}
         localNotice={localNotice}
         preferredPlatform={preferredPlatform}
+        sources={trackSources}
         onChangePlatform={handleChangePlatform}
+        onRetryPlayback={handleRetryPlayback}
         rightPanelMode={rightPanelMode}
         stageExpanded={stageExpanded}
         onToggleRightPanel={handleToggleRightPanel}
@@ -1195,6 +1670,7 @@ export default function App() {
           setSyncWelcome(false);
         }}
         playlists={playlists}
+        currentUserId={currentUserId}
         authToken={authToken}
         initialMode={syncInitialMode}
         initialExportPlaylistId={syncExportPlaylistId}
@@ -1203,6 +1679,14 @@ export default function App() {
           loadPlaylists();
         }}
         onRequestSignIn={() => requestSignIn(() => setSyncOpen(false))}
+      />
+
+      <CreatePlaylistDialog
+        open={createPlaylistOpen}
+        authToken={authToken}
+        onClose={() => setCreatePlaylistOpen(false)}
+        onCreated={handlePlaylistCreated}
+        onRequestSignIn={() => requestSignIn(() => setCreatePlaylistOpen(false))}
       />
 
       <BlendDialog
@@ -1230,6 +1714,13 @@ export default function App() {
         playlists={playlists.filter((playlist) => ['Owner', 'Editor'].includes(playlist.user_permission))}
         onClose={() => setPlaylistTrack(null)}
         onAddTrack={handleAddTrackToPlaylist}
+        onCreatePlaylist={() => {
+          if (!authToken) {
+            setAuthOpen(true);
+            return;
+          }
+          setCreatePlaylistOpen(true);
+        }}
       />
 
       <HistoryPanel

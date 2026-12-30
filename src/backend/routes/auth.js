@@ -449,17 +449,21 @@ router.get('/:platform/callback', async (req, res) => {
     const encAccess = encryptToken(tokenData.access_token);
     const encRefresh = tokenData.refresh_token ? encryptToken(tokenData.refresh_token) : null;
     const expiresIn = Math.max(Number(tokenData.expires_in) || 3600, 60);
+    const grantedScopes = typeof tokenData.scope === 'string' && tokenData.scope.trim()
+      ? tokenData.scope.trim().slice(0, 512)
+      : null;
 
     await db.query(
       `INSERT INTO Connected_Accounts
-         (user_id, platform_name, external_user_id, access_token, refresh_token, token_expires_at)
-       VALUES (?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND))
+         (user_id, platform_name, external_user_id, access_token, refresh_token, token_expires_at, granted_scopes)
+       VALUES (?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND), ?)
        ON DUPLICATE KEY UPDATE
          external_user_id = VALUES(external_user_id),
          access_token = VALUES(access_token),
          refresh_token = COALESCE(VALUES(refresh_token), refresh_token),
-         token_expires_at = VALUES(token_expires_at)`,
-      [verifiedState.user_id, platform, profile.external_user_id, encAccess, encRefresh, expiresIn]
+         token_expires_at = VALUES(token_expires_at),
+         granted_scopes = VALUES(granted_scopes)`,
+      [verifiedState.user_id, platform, profile.external_user_id, encAccess, encRefresh, expiresIn, grantedScopes]
     );
 
     return sendOAuthCallbackResult(res, {
@@ -537,9 +541,10 @@ router.post('/:platform/refresh', requireAuth, async (req, res, next) => {
 
     await db.query(
       `UPDATE Connected_Accounts
-       SET access_token = ?, refresh_token = ?, token_expires_at = DATE_ADD(NOW(), INTERVAL ? SECOND)
+       SET access_token = ?, refresh_token = ?, token_expires_at = DATE_ADD(NOW(), INTERVAL ? SECOND),
+           granted_scopes = COALESCE(?, granted_scopes)
        WHERE connection_id = ? AND user_id = ?`,
-      [encAccess, encRefresh, expiresIn, conn.connection_id, req.user.user_id]
+      [encAccess, encRefresh, expiresIn, refreshed.scope || null, conn.connection_id, req.user.user_id]
     );
 
     return res.json({ refreshed: true, platform, expires_in: expiresIn });

@@ -10,6 +10,37 @@ const { ProviderError, requestProviderJson } = require('../../src/backend/provid
 const { decryptToken } = require('../../src/backend/services/tokenCrypto');
 const { storePkceVerifier, consumePkceVerifier } = require('../../src/backend/services/oauthStateStore');
 const youtubeAdapter = require('../../src/backend/providers/youtubeAdapter');
+const spotifyAdapter = require('../../src/backend/providers/spotifyAdapter');
+
+test('Spotify and YouTube refresh a rejected item write without recreating the playlist', async (t) => {
+  for (const [adapter, isCreate, ids] of [
+    [spotifyAdapter, (url) => url.endsWith('/me/playlists'), ['spotify-track']],
+    [youtubeAdapter, (url) => url.includes('/playlists?'), ['video-one', 'video-two']],
+  ]) {
+    await t.test(adapter.provider, async (t) => {
+      const requests = [];
+      t.mock.method(global, 'fetch', async (url, options) => {
+        requests.push({ url: String(url), authorization: options.headers.Authorization });
+        if (isCreate(String(url))) return Response.json({ id: 'destination' });
+        if (options.headers.Authorization === 'Bearer old-token') {
+          return Response.json({ error: { message: 'Expired token' } }, { status: 401 });
+        }
+        return Response.json({ id: 'inserted' });
+      });
+
+      const refreshAccessToken = t.mock.fn(async () => 'new-token');
+      const result = await adapter.exportPlaylistTracks('old-token', 'Test playlist', ids, { refreshAccessToken });
+      assert.equal(result.external_playlist_id, 'destination');
+      assert.equal(result.exported_count, ids.length);
+      assert.deepEqual(result.failed_tracks, []);
+      assert.equal(refreshAccessToken.mock.callCount(), 1);
+      assert.equal(requests.filter(({ url }) => isCreate(url)).length, 1);
+      assert.equal(requests[1].url, requests[2].url);
+      assert.equal(requests[1].authorization, 'Bearer old-token');
+      assert.ok(requests.slice(2).every(({ authorization }) => authorization === 'Bearer new-token'));
+    });
+  }
+});
 
 function withServer(fn) {
   return new Promise((resolve, reject) => {

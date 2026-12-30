@@ -2,6 +2,8 @@ const { LRUCache, TrieSearch } = require('../../dsa');
 const db = require('../config/db');
 
 const streamCache = new LRUCache(200);
+const fallbackCache = new LRUCache(200);
+const FALLBACK_CACHE_TTL_MS = 5 * 60 * 1000;
 let searchTrie = new TrieSearch();
 let trieLoaded = false;
 
@@ -9,11 +11,43 @@ function getStreamCacheKey(trackId, preferredPlatform) {
   return `${trackId}:${preferredPlatform || 'ANY'}`;
 }
 
+function getCachedFallback(key) {
+  const entry = fallbackCache.get(key);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    fallbackCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function putCachedFallback(key, value, ttlMs = FALLBACK_CACHE_TTL_MS) {
+  const safeTtl = Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : FALLBACK_CACHE_TTL_MS;
+  fallbackCache.put(key, {
+    value,
+    expiresAt: Date.now() + safeTtl,
+  });
+}
+
+function invalidateTrackFallbackCache(trackId) {
+  const prefix = `mt:${trackId}|`;
+  const keysToDelete = [];
+  for (const key of fallbackCache.map.keys()) {
+    if (typeof key === 'string' && key.startsWith(prefix)) {
+      keysToDelete.push(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    fallbackCache.delete(key);
+  }
+}
+
 function invalidateTrackStreamCache(trackId) {
   const platforms = ['ANY', 'Spotify', 'YouTube', 'SoundCloud', 'Local_Upload'];
   for (const p of platforms) {
     streamCache.delete(getStreamCacheKey(trackId, p));
   }
+  invalidateTrackFallbackCache(trackId);
 }
 
 async function getSearchTrie(forceReload = false) {
@@ -59,6 +93,7 @@ async function getSearchTrie(forceReload = false) {
 
 function resetDsaRegistry() {
   streamCache.clear();
+  fallbackCache.clear();
   searchTrie = new TrieSearch();
   trieLoaded = false;
 }
@@ -69,7 +104,12 @@ function invalidateSearchTrie() {
 
 module.exports = {
   streamCache,
+  fallbackCache,
+  FALLBACK_CACHE_TTL_MS,
   getStreamCacheKey,
+  getCachedFallback,
+  putCachedFallback,
+  invalidateTrackFallbackCache,
   invalidateTrackStreamCache,
   getSearchTrie,
   invalidateSearchTrie,

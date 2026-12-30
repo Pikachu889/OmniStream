@@ -2,6 +2,7 @@ const {
   ProviderError,
   normalizeProviderTrack,
   requestProviderJson,
+  createPlaylistExportWriter,
 } = require('./baseAdapter');
 
 const PROVIDER = 'YouTube';
@@ -98,6 +99,7 @@ async function exchangeCode(code, options = {}) {
     access_token: data.access_token,
     refresh_token: data.refresh_token || null,
     expires_in: Number(data.expires_in) || 3600,
+    scope: typeof data.scope === 'string' && data.scope.trim() ? data.scope.trim() : null,
   };
 }
 
@@ -139,6 +141,7 @@ async function refreshAccessToken(refreshToken) {
     access_token: data.access_token,
     refresh_token: data.refresh_token || refreshToken,
     expires_in: Number(data.expires_in) || 3600,
+    scope: typeof data.scope === 'string' && data.scope.trim() ? data.scope.trim() : null,
   };
 }
 
@@ -469,13 +472,36 @@ async function fetchPlaylistTracksPage(accessToken, playlistId, cursor = '', lim
   return { items, nextCursor: data.nextPageToken || null };
 }
 
-async function exportPlaylistTracks(accessToken, title, externalVideoIds) {
-  const created = await requestProviderJson(
+const DEFAULT_MAX_RETRY_AFTER_BUDGET_MS = 10_000;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeExportEntries(items) {
+  return (Array.isArray(items) ? items : []).map((entry) =>
+    typeof entry === 'string'
+      ? { master_track_id: null, title: '', external_id: entry }
+      : {
+          master_track_id: entry.master_track_id ?? null,
+          title: entry.title || '',
+          external_id: entry.external_id,
+        }
+  );
+}
+
+async function exportPlaylistTracks(accessToken, title, externalVideoItems, options = {}) {
+  const entries = normalizeExportEntries(externalVideoItems);
+  const write = createPlaylistExportWriter(accessToken, options.refreshAccessToken);
+  const maxRetryBudgetMs = Number.isFinite(Number(options.maxRetryBudgetMs))
+    ? Math.max(0, Number(options.maxRetryBudgetMs))
+    : DEFAULT_MAX_RETRY_AFTER_BUDGET_MS;
+
+  const created = await write(
     'https://www.googleapis.com/youtube/v3/playlists?part=snippet,status',
     {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
@@ -483,35 +509,123 @@ async function exportPlaylistTracks(accessToken, title, externalVideoIds) {
         status: { privacyStatus: 'private' },
       }),
       timeoutMs: WRITE_TIMEOUT_MS,
-      retry: false,
       operation: 'youtube.playlists.create',
     },
     PROVIDER
   );
 
-  for (const videoId of externalVideoIds) {
-    await requestProviderJson(
-      'https://www.googleapis.com/youtube/v3/playlistItems?part=snippet',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          snippet: {
-            playlistId: created.id,
-            resourceId: { kind: 'youtube#video', videoId },
-          },
-        }),
-        timeoutMs: WRITE_TIMEOUT_MS,
-        retry: false,
-        operation: 'youtube.playlist_items.add',
-      },
-      PROVIDER
+  if (!created?.id) {
+    throw new ProviderError(
+      502,
+      PROVIDER,
+      'INVALID_RESPONSE',
+      'YouTube did not return a playlist ID during playlist creation.',
+      null,
+      { operation: 'youtube.playlists.create', recovery: 'Retry the playlist export.' }
     );
   }
-  return { external_playlist_id: created.id, exported_count: externalVideoIds.length };
+
+  const externalPlaylistId = String(created.id);
+  const externalPlaylistUrl = `https://www.youtube.com/playlist?list=${encodeURIComponent(externalPlaylistId)}`;
+  let exportedCount = 0;
+  let attemptedCount = 0;
+  const failedTracks = [];
+  let rateLimited = false;
+  let retryAfterSeconds = null;
+  let writeError = null;
+  let aggregateWaitedMs = 0;
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const item = entries[i];
+    let itemDone = false;
+    let retriedRateLimit = false;
+
+    while (!itemDone) {
+      try {
+        await write(
+          'https://www.googleapis.com/youtube/v3/playlistItems?part=snippet',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              snippet: {
+                playlistId: externalPlaylistId,
+                resourceId: { kind: 'youtube#video', videoId: item.external_id },
+              },
+            }),
+            timeoutMs: WRITE_TIMEOUT_MS,
+            operation: 'youtube.playlist_items.add',
+          },
+          PROVIDER
+        );
+        attemptedCount += 1;
+        exportedCount += 1;
+        itemDone = true;
+      } catch (err) {
+        if (err?.code === 'RATE_LIMITED' && err.retryAfterSeconds != null && !retriedRateLimit) {
+          const waitMs = Math.max(0, Number(err.retryAfterSeconds) * 1000);
+          if (aggregateWaitedMs + waitMs <= maxRetryBudgetMs) {
+            retriedRateLimit = true;
+            aggregateWaitedMs += waitMs;
+            if (waitMs > 0) await sleep(waitMs);
+            continue;
+          }
+        }
+
+        // Never replay ambiguous failed POST writes (timeouts/5xx/network resets).
+        attemptedCount += 1;
+        const code = err?.code || 'UPSTREAM_ERROR';
+        failedTracks.push({
+          master_track_id: item.master_track_id,
+          title: item.title,
+          code,
+        });
+        writeError = err?.message || `YouTube failed while adding video (${code})`;
+
+        const isFatalStop =
+          code === 'RATE_LIMITED' ||
+          code === 'QUOTA_EXCEEDED' ||
+          code === 'TOKEN_EXPIRED' ||
+          code === 'MISSING_SCOPE' ||
+          code === 'TIMEOUT' ||
+          code === 'NETWORK_ERROR';
+
+        if (code === 'RATE_LIMITED' || code === 'QUOTA_EXCEEDED') {
+          rateLimited = true;
+          retryAfterSeconds = err?.retryAfterSeconds ?? null;
+        }
+
+        if (isFatalStop) {
+          return {
+            external_playlist_id: externalPlaylistId,
+            external_playlist_url: externalPlaylistUrl,
+            exported_count: exportedCount,
+            attempted_count: attemptedCount,
+            deferred_count: entries.length - i - 1,
+            failed_tracks: failedTracks,
+            rate_limited: rateLimited,
+            retry_after_seconds: retryAfterSeconds,
+            write_error: writeError,
+          };
+        }
+        itemDone = true;
+      }
+    }
+  }
+
+  return {
+    external_playlist_id: externalPlaylistId,
+    external_playlist_url: externalPlaylistUrl,
+    exported_count: exportedCount,
+    attempted_count: attemptedCount,
+    deferred_count: 0,
+    failed_tracks: failedTracks,
+    rate_limited: rateLimited,
+    retry_after_seconds: retryAfterSeconds,
+    write_error: writeError,
+  };
 }
 
 module.exports = {
