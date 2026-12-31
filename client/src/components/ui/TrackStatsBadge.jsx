@@ -35,11 +35,12 @@ export default function TrackStatsBadge({ stats, compact = false }) {
         const providerName = providerLabel(entry.provider) || entry.provider;
         const kindLabel = entry.kind === 'views' ? 'views' : 'plays';
         const asOf = entry.as_of ? ` (as of ${new Date(entry.as_of).toLocaleDateString()})` : '';
+        const tooltipPrefix = entry.provider === 'Spotify' ? 'Reported' : 'Official';
         return (
           <span
             key={`${entry.provider}:${entry.external_id || ''}:${entry.kind}`}
             className="stat-chip stat-chip-reported"
-            title={`Official ${providerName} ${kindLabel}${asOf}`}
+            title={`${tooltipPrefix} ${providerName} ${kindLabel}${asOf}`}
           >
             <span className="stat-chip-source">{providerName}</span>
             <span className="stat-chip-value tabular">{formatted}</span>

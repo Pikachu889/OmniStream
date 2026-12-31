@@ -98,6 +98,7 @@ function LocalAudio({
   src,
   isPlaying,
   volume = 1,
+  muted = false,
   initialSeekSeconds = null,
   onSeekApplied,
   replayToken = 0,
@@ -120,8 +121,10 @@ function LocalAudio({
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
-    audio.volume = Math.min(Math.max(Number.isFinite(volume) ? volume : 1, 0), 1);
-  }, [src, volume]);
+    const clamped = Math.min(Math.max(Number.isFinite(volume) ? volume : 1, 0), 1);
+    audio.volume = clamped;
+    audio.muted = Boolean(muted || clamped === 0);
+  }, [src, volume, muted]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -203,6 +206,7 @@ function YouTubePlayer({
   stream,
   isPlaying,
   volume = 1,
+  muted = false,
   initialSeekSeconds = null,
   onSeekApplied,
   replayToken = 0,
@@ -216,8 +220,10 @@ function YouTubePlayer({
   const title = track?.title || 'Selected track';
   const targetRef = useRef(null);
   const playerRef = useRef(null);
+  const readyRef = useRef(false);
   const isPlayingRef = useRef(isPlaying);
   const volumeRef = useRef(volume);
+  const mutedRef = useRef(muted);
   const initialSeekRef = useRef(initialSeekSeconds);
   const seekAppliedRef = useRef(false);
   const lastReplayRef = useRef(replayToken);
@@ -234,6 +240,7 @@ function YouTubePlayer({
 
   isPlayingRef.current = isPlaying;
   volumeRef.current = volume;
+  mutedRef.current = muted;
   initialSeekRef.current = initialSeekSeconds;
   handlersRef.current = { onEnded, onPlaybackStateChange, onEmbedFailure, onProgress, onSeekApplied, playbackIdentity, sourceGeneration };
 
@@ -280,9 +287,14 @@ function YouTubePlayer({
           },
           events: {
             onReady: (event) => {
+              if (cancelled) return;
+              readyRef.current = true;
               const target = event.target;
               try {
-                target.setVolume?.(Math.round(Math.min(Math.max(Number(volumeRef.current) || 0, 0), 1) * 100));
+                const eff = Math.min(Math.max(Number(volumeRef.current) || 0, 0), 1);
+                target.setVolume?.(Math.round(eff * 100));
+                if (mutedRef.current || eff === 0) target.mute?.();
+                else target.unMute?.();
               } catch {
                 // Ignore volume error
               }
@@ -366,6 +378,7 @@ function YouTubePlayer({
       }
       playerRef.current?.destroy?.();
       playerRef.current = null;
+      readyRef.current = false;
       endedRef.current = false;
       hasStartedRef.current = false;
       reportedFailureRef.current = false;
@@ -374,13 +387,16 @@ function YouTubePlayer({
 
   useEffect(() => {
     const player = playerRef.current;
-    if (!player) return;
+    if (!player || !readyRef.current) return;
     try {
-      player.setVolume?.(Math.round(Math.min(Math.max(Number(volume) || 0, 0), 1) * 100));
+      const eff = Math.min(Math.max(Number(volume) || 0, 0), 1);
+      player.setVolume?.(Math.round(eff * 100));
+      if (muted || eff === 0) player.mute?.();
+      else player.unMute?.();
     } catch {
       // Ignore volume error
     }
-  }, [volume]);
+  }, [volume, muted]);
 
   useEffect(() => {
     const player = playerRef.current;
@@ -749,6 +765,7 @@ function SoundCloudPlayer({
   stream,
   isPlaying,
   volume = 1,
+  muted = false,
   initialSeekSeconds = null,
   onSeekApplied,
   replayToken = 0,
@@ -761,8 +778,9 @@ function SoundCloudPlayer({
 }) {
   const iframeRef = useRef(null);
   const widgetRef = useRef(null);
+  const readyRef = useRef(false);
   const isPlayingRef = useRef(isPlaying);
-  const volumeRef = useRef(volume);
+  const volumeRef = useRef(muted ? 0 : volume);
   const initialSeekRef = useRef(initialSeekSeconds);
   const seekAppliedRef = useRef(false);
   const lastReplayRef = useRef(replayToken);
@@ -773,7 +791,7 @@ function SoundCloudPlayer({
   const [apiFailed, setApiFailed] = useState(false);
 
   isPlayingRef.current = isPlaying;
-  volumeRef.current = volume;
+  volumeRef.current = muted ? 0 : volume;
   initialSeekRef.current = initialSeekSeconds;
   handlersRef.current = { onEnded, onPlaybackStateChange, onEmbedFailure, onProgress, onSeekApplied, playbackIdentity, sourceGeneration };
 
@@ -802,6 +820,7 @@ function SoundCloudPlayer({
         widgetRef.current = widget;
         widget.bind(SC.Widget.Events.READY, () => {
           if (cancelled) return;
+          readyRef.current = true;
           try {
             widget.setVolume?.(Math.round(Math.min(Math.max(Number(volumeRef.current) || 0, 0), 1) * 100));
           } catch {
@@ -878,18 +897,20 @@ function SoundCloudPlayer({
         Object.values(window.SC.Widget.Events).forEach((event) => widget.unbind(event));
       }
       widgetRef.current = null;
+      readyRef.current = false;
     };
   }, [stream.embed_url]);
 
   useEffect(() => {
     const widget = widgetRef.current;
-    if (!widget) return;
+    if (!widget || !readyRef.current) return;
     try {
-      widget.setVolume?.(Math.round(Math.min(Math.max(Number(volume) || 0, 0), 1) * 100));
+      const eff = muted ? 0 : Math.min(Math.max(Number(volume) || 0, 0), 1);
+      widget.setVolume?.(Math.round(eff * 100));
     } catch {
       // Ignore volume error
     }
-  }, [volume]);
+  }, [volume, muted]);
 
   useEffect(() => {
     const widget = widgetRef.current;
@@ -929,6 +950,7 @@ function ProviderEmbed({
   stream,
   isPlaying,
   volume,
+  muted,
   initialSeekSeconds,
   onSeekApplied,
   replayToken,
@@ -950,6 +972,7 @@ function ProviderEmbed({
         stream={stream}
         isPlaying={isPlaying}
         volume={volume}
+        muted={muted}
         initialSeekSeconds={initialSeekSeconds}
         onSeekApplied={onSeekApplied}
         replayToken={replayToken}
@@ -988,6 +1011,7 @@ function ProviderEmbed({
         stream={stream}
         isPlaying={isPlaying}
         volume={volume}
+        muted={muted}
         initialSeekSeconds={initialSeekSeconds}
         onSeekApplied={onSeekApplied}
         replayToken={replayToken}
@@ -1040,6 +1064,7 @@ export default function PersistentPlayerHost({
   onEmbedFailure,
   isPlaying,
   volume = 1,
+  muted = false,
   initialSeekSeconds = null,
   onSeekApplied,
   replayToken = 0,
@@ -1164,6 +1189,7 @@ export default function PersistentPlayerHost({
             src={localAudioSrc}
             isPlaying={isPlaying}
             volume={volume}
+            muted={muted}
             initialSeekSeconds={initialSeekSeconds}
             onSeekApplied={onSeekApplied}
             replayToken={replayToken}
@@ -1185,6 +1211,7 @@ export default function PersistentPlayerHost({
           stream={stream}
           isPlaying={isPlaying}
           volume={volume}
+          muted={muted}
           initialSeekSeconds={initialSeekSeconds}
           onSeekApplied={onSeekApplied}
           replayToken={replayToken}

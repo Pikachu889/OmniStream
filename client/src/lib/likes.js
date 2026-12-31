@@ -51,6 +51,34 @@ export function getTrackLikePayload(track, liked) {
   return base;
 }
 
+export function getTrackAliasKeys(track) {
+  if (!track) return [];
+  const keys = [];
+  const seen = new Set();
+  const push = (k) => {
+    if (k && !seen.has(k)) {
+      seen.add(k);
+      keys.push(k);
+    }
+  };
+  if (track.master_track_id != null) {
+    push(`local:${Number(track.master_track_id)}`);
+  }
+  if (track.provider && track.external_id) {
+    push(`live:${track.provider}:${track.external_id}`);
+  }
+  if (Array.isArray(track.sources)) {
+    for (const src of track.sources) {
+      const p = src?.provider || src?.platform;
+      const ext = src?.external_id || src?.external_track_id;
+      if (p && ext) push(`live:${p}:${ext}`);
+    }
+  }
+  return keys;
+}
+
+const LIKES_SYNC_CHANNEL = 'omnistream.likes.sync.v1';
+
 function createLikesStore() {
   let state = {
     userId: null,
@@ -64,10 +92,13 @@ function createLikesStore() {
     lastError: '',
   };
   const listeners = new Set();
+  const confirmedByKey = new Map();
+  const mutationGenByKey = new Map();
   const opGenByKey = new Map();
-  const chainByKey = new Map();
   const aliasToLocalKey = new Map();
-  let hydrateController = null;
+  const hydrateControllers = new Set();
+  let accountWriteChain = Promise.resolve();
+  let syncChannel = null;
 
   function emit() {
     state = { ...state, version: state.version + 1 };
@@ -82,15 +113,120 @@ function createLikesStore() {
     return aliasToLocalKey.get(key) || key;
   }
 
+  function resolveAllKeys(track) {
+    const rawKeys = getTrackAliasKeys(track);
+    const all = new Set();
+    for (const raw of rawKeys) {
+      all.add(raw);
+      const mapped = aliasToLocalKey.get(raw);
+      if (mapped) all.add(mapped);
+    }
+    return Array.from(all);
+  }
+
+  function resolveCanonicalForTrack(track) {
+    const rawKeys = getTrackAliasKeys(track);
+    for (const k of rawKeys) {
+      if (k.startsWith('local:')) return k;
+    }
+    for (const k of rawKeys) {
+      const mapped = aliasToLocalKey.get(k);
+      if (mapped && mapped.startsWith('local:')) return mapped;
+    }
+    return rawKeys[0] || '';
+  }
+
+  function linkAliases(localKey, aliasKeys = []) {
+    if (!localKey || !localKey.startsWith('local:')) return;
+    for (const k of aliasKeys) {
+      if (k && k !== localKey) aliasToLocalKey.set(k, localKey);
+    }
+  }
+
+  function setupSyncChannel() {
+    if (syncChannel || typeof BroadcastChannel === 'undefined') return;
+    try {
+      syncChannel = new BroadcastChannel(LIKES_SYNC_CHANNEL);
+      syncChannel.unref?.();
+      syncChannel.addEventListener('message', (event) => {
+        const msg = event?.data;
+        if (!msg || msg.type !== 'like_confirmed') return;
+        if (!state.userId || String(msg.userId) !== String(state.userId)) return;
+        const row = {
+          master_track_id: msg.master_track_id ?? null,
+          provider: msg.provider || '',
+          external_id: msg.external_id || '',
+          liked: Boolean(msg.liked),
+        };
+        const keys = getTrackAliasKeys(row);
+        if (!keys.length) return;
+        if (keys.some((k) => state.pendingByKey.has(resolveKey(k)) || state.pendingByKey.has(k))) return;
+
+        const canonical = resolveCanonicalForTrack(row);
+        if (row.master_track_id != null) {
+          linkAliases(`local:${Number(row.master_track_id)}`, keys);
+        }
+        const liked = Boolean(row.liked);
+        const prevConfirmed = confirmedByKey.has(canonical) ? confirmedByKey.get(canonical) : undefined;
+        let changed = false;
+        const nextMap = new Map(state.likedByKey);
+        for (const k of keys) {
+          confirmedByKey.set(k, liked);
+          if (nextMap.get(k) !== liked) {
+            nextMap.set(k, liked);
+            changed = true;
+          }
+        }
+        if (canonical && nextMap.get(canonical) !== liked) {
+          nextMap.set(canonical, liked);
+          changed = true;
+        }
+        if (changed) {
+          const delta = state.countLoaded && prevConfirmed !== undefined && prevConfirmed !== liked
+            ? (liked ? 1 : -1)
+            : 0;
+          state = {
+            ...state,
+            likedByKey: nextMap,
+            totalCount: state.countLoaded ? Math.max(0, state.totalCount + delta) : state.totalCount,
+          };
+          emit();
+        }
+      });
+    } catch {
+      syncChannel = null;
+    }
+  }
+
+  function broadcastConfirmed(row) {
+    if (!state.userId || !syncChannel) return;
+    try {
+      syncChannel.postMessage({
+        type: 'like_confirmed',
+        userId: state.userId,
+        master_track_id: row.master_track_id ?? null,
+        provider: row.provider || '',
+        external_id: row.external_id || '',
+        liked: Boolean(row.liked),
+      });
+    } catch {
+      // Ignore BroadcastChannel errors
+    }
+  }
+
   function setAccount(token, userId) {
     const nextToken = token || '';
     const nextUserId = userId != null ? String(userId) : null;
     if (state.token === nextToken && state.userId === nextUserId) return;
-    hydrateController?.abort();
-    hydrateController = null;
+    for (const controller of hydrateControllers) {
+      controller.abort();
+    }
+    hydrateControllers.clear();
+    confirmedByKey.clear();
+    mutationGenByKey.clear();
     opGenByKey.clear();
-    chainByKey.clear();
     aliasToLocalKey.clear();
+    accountWriteChain = Promise.resolve();
     state = {
       userId: nextUserId,
       token: nextToken,
@@ -102,6 +238,12 @@ function createLikesStore() {
       version: state.version + 1,
       lastError: '',
     };
+    if (nextUserId) {
+      setupSyncChannel();
+    } else if (syncChannel) {
+      try { syncChannel.close(); } catch {}
+      syncChannel = null;
+    }
     for (const listener of listeners) {
       listener();
     }
@@ -115,54 +257,54 @@ function createLikesStore() {
   }
 
   function getLiked(track) {
-    const rawKey = getLikeKey(track);
-    if (!rawKey) return false;
-    const resolved = aliasToLocalKey.get(rawKey) || rawKey;
-    if (state.likedByKey.has(resolved)) return state.likedByKey.get(resolved) === true;
-    return state.likedByKey.get(rawKey) === true;
+    const canonical = resolveCanonicalForTrack(track);
+    if (canonical && state.likedByKey.has(canonical)) {
+      return state.likedByKey.get(canonical) === true;
+    }
+    for (const k of resolveAllKeys(track)) {
+      if (state.likedByKey.has(k)) return state.likedByKey.get(k) === true;
+    }
+    return false;
   }
 
   function isPending(track) {
-    const rawKey = getLikeKey(track);
-    if (!rawKey) return false;
-    const resolved = aliasToLocalKey.get(rawKey) || rawKey;
-    return state.pendingByKey.has(resolved) || state.pendingByKey.has(rawKey);
+    for (const k of resolveAllKeys(track)) {
+      if (state.pendingByKey.has(k)) return true;
+    }
+    return false;
   }
 
-  function hydrateRows(rows = [], previousSnapshot = state) {
+  function hydrateRows(rows = [], previousSnapshot = state, startMutationGens = null) {
     if (previousSnapshot.epoch !== state.epoch) return;
     let changed = false;
     const nextMap = new Map(state.likedByKey);
     for (const row of rows) {
       if (!row) continue;
-      const keys = [getLikeKey(row)];
-      if (row.master_track_id != null && row.provider && row.external_id) {
-        keys.push(`live:${row.provider}:${row.external_id}`);
-      }
-      if (keys.some((rawKey) => {
-        const key = resolveKey(rawKey);
-        return state.pendingByKey.has(key) || previousSnapshot.pendingByKey.has(key) ||
-          state.likedByKey.get(key) !== previousSnapshot.likedByKey.get(key);
-      })) continue;
-      const liked = Boolean(row.liked);
+      const keys = getTrackAliasKeys(row);
+      if (!keys.length) continue;
       if (row.master_track_id != null) {
-        const localKey = `local:${Number(row.master_track_id)}`;
-        if (nextMap.get(localKey) !== liked) {
-          nextMap.set(localKey, liked);
-          changed = true;
+        linkAliases(`local:${Number(row.master_track_id)}`, keys);
+      }
+      const allKeys = new Set(keys);
+      for (const k of keys) {
+        const mapped = aliasToLocalKey.get(k);
+        if (mapped) allKeys.add(mapped);
+      }
+      const blocked = Array.from(allKeys).some((key) => {
+        if (state.pendingByKey.has(key) || previousSnapshot.pendingByKey.has(key)) return true;
+        if (startMutationGens) {
+          const startedAt = startMutationGens.get(key) || 0;
+          if ((mutationGenByKey.get(key) || 0) !== startedAt) return true;
         }
-        if (row.provider && row.external_id) {
-          const liveKey = `live:${row.provider}:${row.external_id}`;
-          aliasToLocalKey.set(liveKey, localKey);
-          if (nextMap.get(liveKey) !== liked) {
-            nextMap.set(liveKey, liked);
-            changed = true;
-          }
-        }
-      } else if (row.provider && row.external_id) {
-        const liveKey = `live:${row.provider}:${row.external_id}`;
-        if (nextMap.get(liveKey) !== liked) {
-          nextMap.set(liveKey, liked);
+        return state.likedByKey.get(key) !== previousSnapshot.likedByKey.get(key);
+      });
+      if (blocked) continue;
+
+      const liked = Boolean(row.liked);
+      for (const k of allKeys) {
+        confirmedByKey.set(k, liked);
+        if (nextMap.get(k) !== liked) {
+          nextMap.set(k, liked);
           changed = true;
         }
       }
@@ -177,36 +319,41 @@ function createLikesStore() {
     if (!token || !Array.isArray(tracks) || tracks.length === 0) return;
     const queries = [];
     const seen = new Set();
+    const startMutationGens = new Map();
     for (const track of tracks) {
-      const key = getLikeKey(track);
-      if (!key || seen.has(key) || opGenByKey.has(key)) continue;
+      const key = resolveCanonicalForTrack(track);
+      if (!key || seen.has(key)) continue;
+      const allKeys = resolveAllKeys(track);
+      if (allKeys.some((k) => state.pendingByKey.has(k))) continue;
       const q = getTrackLikeQuery(track);
       if (!q) continue;
       seen.add(key);
+      for (const k of allKeys) {
+        startMutationGens.set(k, mutationGenByKey.get(k) || 0);
+      }
       queries.push(q);
       if (queries.length >= 100) break;
     }
     if (!queries.length) return;
 
     const snapshot = state;
-    hydrateController?.abort();
     const controller = new AbortController();
-    hydrateController = controller;
+    hydrateControllers.add(controller);
 
     try {
       const res = await fetchLikedStates(queries, token, controller.signal);
       if (controller.signal.aborted || snapshot.epoch !== state.epoch) return;
-      hydrateRows(res?.tracks || [], snapshot);
+      hydrateRows(res?.tracks || [], snapshot, startMutationGens);
     } catch {
       // Ignore silent hydration errors
     } finally {
-      if (hydrateController === controller) hydrateController = null;
+      hydrateControllers.delete(controller);
     }
   }
 
-  function applyLocalLiked(key, value, deltaCount = 0) {
+  function applyLocalKeysLiked(keys, value, deltaCount = 0) {
     const nextMap = new Map(state.likedByKey);
-    nextMap.set(key, value);
+    for (const k of keys) nextMap.set(k, value);
     const nextCount = state.countLoaded ? Math.max(0, state.totalCount + deltaCount) : state.totalCount;
     state = { ...state, likedByKey: nextMap, totalCount: nextCount };
   }
@@ -218,29 +365,29 @@ function createLikesStore() {
       onError?.(err);
       return Promise.reject(err);
     }
-    const rawKey = getLikeKey(track);
-    if (!rawKey) return Promise.resolve(false);
-    const key = resolveKey(rawKey);
+    const rawKeys = getTrackAliasKeys(track);
+    if (!rawKeys.length) return Promise.resolve(false);
+    const canonical = resolveCanonicalForTrack(track);
+    const allKeys = new Set([...rawKeys, ...resolveAllKeys(track), canonical]);
     const capturedEpoch = state.epoch;
     const prevLiked = getLiked(track);
     const desired = !prevLiked;
-    const gen = (opGenByKey.get(key) || 0) + 1;
-    opGenByKey.set(key, gen);
+    const gen = (opGenByKey.get(canonical) || 0) + 1;
+    for (const k of allKeys) {
+      opGenByKey.set(k, gen);
+      mutationGenByKey.set(k, (mutationGenByKey.get(k) || 0) + 1);
+    }
+    if (!confirmedByKey.has(canonical)) {
+      confirmedByKey.set(canonical, prevLiked);
+    }
 
     const nextPending = new Set(state.pendingByKey);
-    nextPending.add(key);
-    if (key !== rawKey) nextPending.add(rawKey);
+    for (const k of allKeys) nextPending.add(k);
     state = { ...state, pendingByKey: nextPending, lastError: '' };
-    applyLocalLiked(key, desired, desired === prevLiked ? 0 : (desired ? 1 : -1));
-    if (key !== rawKey) {
-      const nextMap = new Map(state.likedByKey);
-      nextMap.set(rawKey, desired);
-      state = { ...state, likedByKey: nextMap };
-    }
+    applyLocalKeysLiked(allKeys, desired, desired === prevLiked ? 0 : (desired ? 1 : -1));
     emit();
 
-    const prevChain = chainByKey.get(key) || Promise.resolve();
-    const run = prevChain
+    const run = accountWriteChain
       .catch(() => {})
       .then(async () => {
         if (capturedEpoch !== state.epoch) return null;
@@ -248,24 +395,33 @@ function createLikesStore() {
           const payload = getTrackLikePayload(track, desired);
           const res = await setTrackLiked(payload, token);
           if (capturedEpoch !== state.epoch) return null;
-          if (opGenByKey.get(key) !== gen) return res;
 
           const serverLiked = Boolean(res?.liked);
-          const nextMap = new Map(state.likedByKey);
-          nextMap.set(key, serverLiked);
-          if (rawKey !== key) nextMap.set(rawKey, serverLiked);
+          const updatedKeys = new Set(allKeys);
           if (res?.master_track_id != null) {
             const localKey = `local:${Number(res.master_track_id)}`;
-            nextMap.set(localKey, serverLiked);
-            if (track?.provider && track?.external_id) {
-              aliasToLocalKey.set(`live:${track.provider}:${track.external_id}`, localKey);
-            }
+            updatedKeys.add(localKey);
+            linkAliases(localKey, Array.from(updatedKeys));
+            opGenByKey.set(localKey, opGenByKey.get(localKey) || gen);
           }
+          for (const k of updatedKeys) {
+            confirmedByKey.set(k, serverLiked);
+          }
+          broadcastConfirmed({
+            master_track_id: res?.master_track_id ?? track?.master_track_id ?? null,
+            provider: track?.provider || '',
+            external_id: track?.external_id || '',
+            liked: serverLiked,
+          });
+
+          if (opGenByKey.get(canonical) !== gen) return res;
+
+          const nextMap = new Map(state.likedByKey);
+          for (const k of updatedKeys) nextMap.set(k, serverLiked);
           const deltaCorrection = serverLiked === desired ? 0 : (serverLiked ? 1 : -1);
           const nextCount = state.countLoaded ? Math.max(0, state.totalCount + deltaCorrection) : state.totalCount;
           const nextPend = new Set(state.pendingByKey);
-          nextPend.delete(key);
-          nextPend.delete(rawKey);
+          for (const k of updatedKeys) nextPend.delete(k);
           state = {
             ...state,
             likedByKey: nextMap,
@@ -276,21 +432,18 @@ function createLikesStore() {
           return res;
         } catch (err) {
           if (capturedEpoch !== state.epoch) return null;
-          if (opGenByKey.get(key) === gen) {
+          if (opGenByKey.get(canonical) === gen) {
+            const rollbackValue = confirmedByKey.has(canonical) ? confirmedByKey.get(canonical) : prevLiked;
+            const currentOptimistic = state.likedByKey.get(canonical) === true;
+            const deltaRollback = rollbackValue === currentOptimistic ? 0 : (rollbackValue ? 1 : -1);
             const nextPend = new Set(state.pendingByKey);
-            nextPend.delete(key);
-            nextPend.delete(rawKey);
+            for (const k of allKeys) nextPend.delete(k);
             state = {
               ...state,
               pendingByKey: nextPend,
               lastError: err?.message || 'Could not update like state.',
             };
-            applyLocalLiked(key, prevLiked, prevLiked === desired ? 0 : (prevLiked ? 1 : -1));
-            if (key !== rawKey) {
-              const nextMap = new Map(state.likedByKey);
-              nextMap.set(rawKey, prevLiked);
-              state = { ...state, likedByKey: nextMap };
-            }
+            applyLocalKeysLiked(allKeys, rollbackValue, deltaRollback);
             emit();
             onError?.(err);
           }
@@ -298,7 +451,7 @@ function createLikesStore() {
         }
       });
 
-    chainByKey.set(key, run);
+    accountWriteChain = run;
     return run;
   }
 

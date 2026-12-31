@@ -1,11 +1,13 @@
 const {
   ProviderError,
   normalizeProviderTrack,
+  normalizeArtworkUrl,
   requestProviderJson,
   createPlaylistExportWriter,
 } = require('./baseAdapter');
 
 const PROVIDER = 'Spotify';
+const SPOTIFY_ID_RE = /^[A-Za-z0-9]{22}$/;
 const SCOPES = 'user-library-read playlist-read-private playlist-modify-private';
 const OAUTH_TIMEOUT_MS = 12_000;
 const PROFILE_TIMEOUT_MS = 8_000;
@@ -215,16 +217,95 @@ async function getAppAccessToken() {
   return appTokenCache.token;
 }
 
-async function searchTracksPage(query, limit = 5, options = {}) {
+function normalizeSpotifyArtistEntity(artist) {
+  const id = String(artist?.id || '').trim();
+  if (!SPOTIFY_ID_RE.test(id)) return null;
+  const name = String(artist?.name || '').trim() || 'Unknown Artist';
+  const canonicalUrl = artist?.external_urls?.spotify || `https://open.spotify.com/artist/${id}`;
+  return {
+    key: `${PROVIDER}:artist:${id}`,
+    kind: 'artist',
+    name,
+    title: name,
+    artists: [name],
+    artist: name,
+    artwork_url: normalizeArtworkUrl(artist?.images?.[0]?.url || null),
+    provider: PROVIDER,
+    providers: [PROVIDER],
+    external_id: id,
+    canonical_url: canonicalUrl,
+    track_count: null,
+    sources: [
+      {
+        provider: PROVIDER,
+        kind: 'artist',
+        external_id: id,
+        canonical_url: canonicalUrl,
+      },
+    ],
+  };
+}
+
+function normalizeSpotifyAlbumEntity(album) {
+  const id = String(album?.id || '').trim();
+  if (!SPOTIFY_ID_RE.test(id)) return null;
+  const title = String(album?.name || '').trim() || 'Untitled Album';
+  const artistNames = Array.isArray(album?.artists)
+    ? album.artists.map((a) => String(a?.name || '').trim()).filter(Boolean)
+    : [];
+  const canonicalUrl = album?.external_urls?.spotify || `https://open.spotify.com/album/${id}`;
+  const rawTotal = Number(album?.total_tracks);
+  return {
+    key: `${PROVIDER}:album:${id}`,
+    kind: 'album',
+    name: title,
+    title,
+    artists: artistNames,
+    artist: artistNames[0] || null,
+    artwork_url: normalizeArtworkUrl(album?.images?.[0]?.url || null),
+    provider: PROVIDER,
+    providers: [PROVIDER],
+    external_id: id,
+    canonical_url: canonicalUrl,
+    track_count: Number.isInteger(rawTotal) && rawTotal >= 0 ? rawTotal : null,
+    sources: [
+      {
+        provider: PROVIDER,
+        kind: 'album',
+        external_id: id,
+        canonical_url: canonicalUrl,
+      },
+    ],
+  };
+}
+
+function normalizeSpotifyAlbumTrack(item, albumMeta = {}) {
+  return normalizeProviderTrack({
+    provider: PROVIDER,
+    external_id: item.id,
+    title: item.name,
+    artists: (item.artists || []).map((a) => a.name).filter(Boolean),
+    album_title: item.album?.name || albumMeta.title || null,
+    duration_ms: item.duration_ms,
+    isrc: item.external_ids?.isrc || null,
+    artwork_url: item.album?.images?.[0]?.url || albumMeta.artwork_url || null,
+    canonical_url: item.external_urls?.spotify || `https://open.spotify.com/track/${item.id}`,
+    embed_url: `https://open.spotify.com/embed/track/${item.id}`,
+    playable: item.is_playable !== false,
+  });
+}
+
+async function searchCatalogPage(query, limit = 5, options = {}) {
   assertConfigured();
   const token = options.accessToken || (await getAppAccessToken());
   // Spotify /v1/search caps limit at 10 per request (Feb 2026 API specification).
   const safeLimit = Math.min(Math.max(Number(limit) || 5, 1), 10);
   const rawOffset = options.cursor != null ? Number(options.cursor) : Number(options.offset || 0);
   const safeOffset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.min(Math.floor(rawOffset), 50) : 0;
+  const includeEntities = Boolean(options.includeEntities) && safeOffset === 0;
   const params = new URLSearchParams({
     q: query,
-    type: 'track',
+    type: includeEntities ? 'track,artist,album' : 'track',
     limit: String(safeLimit),
   });
   if (safeOffset > 0) {
@@ -243,27 +324,272 @@ async function searchTracksPage(query, limit = 5, options = {}) {
   );
 
   const rawItems = data.tracks?.items || [];
-  const items = rawItems.map((item) =>
-    normalizeProviderTrack({
-      provider: PROVIDER,
-      external_id: item.id,
-      title: item.name,
-      artists: (item.artists || []).map((a) => a.name),
-      album_title: item.album?.name || null,
-      duration_ms: item.duration_ms,
-      isrc: item.external_ids?.isrc || null,
-      artwork_url: item.album?.images?.[0]?.url || null,
-      canonical_url: item.external_urls?.spotify || `https://open.spotify.com/track/${item.id}`,
-      embed_url: `https://open.spotify.com/embed/track/${item.id}`,
-      playable: item.is_playable !== false,
-    })
-  );
+  const items = rawItems
+    .filter((item) => item && item.id && item.name)
+    .map((item) =>
+      normalizeProviderTrack({
+        provider: PROVIDER,
+        external_id: item.id,
+        title: item.name,
+        artists: (item.artists || []).map((a) => a.name),
+        album_title: item.album?.name || null,
+        duration_ms: item.duration_ms,
+        isrc: item.external_ids?.isrc || null,
+        artwork_url: item.album?.images?.[0]?.url || null,
+        canonical_url: item.external_urls?.spotify || `https://open.spotify.com/track/${item.id}`,
+        embed_url: `https://open.spotify.com/embed/track/${item.id}`,
+        playable: item.is_playable !== false,
+      })
+    );
+
+  const artists = includeEntities
+    ? (data.artists?.items || []).map(normalizeSpotifyArtistEntity).filter(Boolean)
+    : [];
+  const albums = includeEntities
+    ? (data.albums?.items || []).map(normalizeSpotifyAlbumEntity).filter(Boolean)
+    : [];
 
   const nextOffset = safeOffset + rawItems.length;
   const hasMore = Boolean(data.tracks?.next) && rawItems.length > 0 && nextOffset <= 50;
   return {
     items,
     nextCursor: hasMore ? String(nextOffset) : null,
+    artists,
+    albums,
+  };
+}
+
+async function searchTracksPage(query, limit = 5, options = {}) {
+  const page = await searchCatalogPage(query, limit, { ...options, includeEntities: false });
+  return {
+    items: page.items,
+    nextCursor: page.nextCursor,
+  };
+}
+
+async function getAlbumTracksPage(albumId, options = {}) {
+  const cleanId = String(albumId || '').trim();
+  if (!SPOTIFY_ID_RE.test(cleanId)) {
+    throw new ProviderError(400, PROVIDER, 'INVALID_ENTITY_ID', 'Invalid Spotify album ID');
+  }
+  if (!options.accessToken) assertConfigured();
+  const token = options.accessToken || (await getAppAccessToken());
+  const safeLimit = Math.min(Math.max(Number(options.limit) || 20, 1), 25);
+  const rawOffset = options.cursor != null && options.cursor !== '' ? Number(options.cursor) : 0;
+  const safeOffset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.min(Math.floor(rawOffset), 500) : 0;
+
+  const albumData = await requestProviderJson(
+    `https://api.spotify.com/v1/albums/${cleanId}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: options.signal,
+      timeoutMs: LIST_TIMEOUT_MS,
+      operation: 'spotify.album.get',
+    },
+    PROVIDER
+  );
+
+  const entity = normalizeSpotifyAlbumEntity({ ...albumData, id: albumData?.id || cleanId });
+  const albumMeta = {
+    title: entity?.title || albumData?.name || null,
+    artwork_url: entity?.artwork_url || null,
+  };
+
+  let rawTracks = [];
+  let nextCursor = null;
+
+  if (safeOffset === 0 && Array.isArray(albumData?.tracks?.items) && albumData.tracks.items.length > 0) {
+    rawTracks = albumData.tracks.items.slice(0, safeLimit);
+    const total = Number(albumData.tracks?.total ?? albumData.total_tracks ?? rawTracks.length);
+    const hasMore =
+      (rawTracks.length < albumData.tracks.items.length) ||
+      (safeOffset + rawTracks.length < total) ||
+      Boolean(albumData.tracks?.next);
+    if (hasMore && rawTracks.length > 0) {
+      nextCursor = String(safeOffset + rawTracks.length);
+    }
+  } else {
+    const params = new URLSearchParams({
+      limit: String(safeLimit),
+      offset: String(safeOffset),
+    });
+    const tracksData = await requestProviderJson(
+      `https://api.spotify.com/v1/albums/${cleanId}/tracks?${params.toString()}`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: options.signal,
+        timeoutMs: LIST_TIMEOUT_MS,
+        operation: 'spotify.album_tracks.list',
+      },
+      PROVIDER
+    );
+    rawTracks = tracksData?.items || [];
+    const nextOffset = safeOffset + rawTracks.length;
+    if (tracksData?.next && rawTracks.length > 0 && nextOffset <= 500) {
+      nextCursor = String(nextOffset);
+    }
+  }
+
+  const tracks = rawTracks
+    .filter((item) => item && item.id && item.name)
+    .map((item) => normalizeSpotifyAlbumTrack(item, albumMeta));
+
+  return {
+    entity,
+    tracks,
+    albums: [],
+    next_cursor: nextCursor,
+    availability: {
+      status: 'available',
+      reason: null,
+      retry_after_seconds: null,
+      recovery: '',
+    },
+  };
+}
+
+async function getArtistCatalog(artistId, options = {}) {
+  const cleanId = String(artistId || '').trim();
+  if (!SPOTIFY_ID_RE.test(cleanId)) {
+    throw new ProviderError(400, PROVIDER, 'INVALID_ENTITY_ID', 'Invalid Spotify artist ID');
+  }
+  if (!options.accessToken) assertConfigured();
+  const token = options.accessToken || (await getAppAccessToken());
+  const safeLimit = Math.min(Math.max(Number(options.limit) || 20, 1), 25);
+
+  const artistData = await requestProviderJson(
+    `https://api.spotify.com/v1/artists/${cleanId}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: options.signal,
+      timeoutMs: LIST_TIMEOUT_MS,
+      operation: 'spotify.artist.get',
+    },
+    PROVIDER
+  );
+
+  const entity = normalizeSpotifyArtistEntity({ ...artistData, id: artistData?.id || cleanId });
+
+  const [albumsOutcome, topTracksOutcome] = await Promise.allSettled([
+    requestProviderJson(
+      `https://api.spotify.com/v1/artists/${cleanId}/albums?include_groups=album,single&limit=10`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: options.signal,
+        timeoutMs: LIST_TIMEOUT_MS,
+        operation: 'spotify.artist_albums.list',
+      },
+      PROVIDER
+    ),
+    requestProviderJson(
+      `https://api.spotify.com/v1/artists/${cleanId}/top-tracks`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: options.signal,
+        timeoutMs: LIST_TIMEOUT_MS,
+        operation: 'spotify.artist_top_tracks.list',
+      },
+      PROVIDER
+    ),
+  ]);
+
+  const seenAlbums = new Set();
+  const albums = [];
+  if (albumsOutcome.status === 'fulfilled') {
+    for (const rawAlbum of albumsOutcome.value?.items || []) {
+      const normalized = normalizeSpotifyAlbumEntity(rawAlbum);
+      if (normalized && !seenAlbums.has(normalized.external_id)) {
+        seenAlbums.add(normalized.external_id);
+        albums.push(normalized);
+      }
+    }
+  }
+
+  let tracks = [];
+  let availability = {
+    status: 'available',
+    reason: null,
+    retry_after_seconds: null,
+    recovery: '',
+  };
+
+  if (topTracksOutcome.status === 'fulfilled' && Array.isArray(topTracksOutcome.value?.tracks) && topTracksOutcome.value.tracks.length > 0) {
+    tracks = topTracksOutcome.value.tracks
+      .filter((t) => t && t.id && t.name)
+      .slice(0, safeLimit)
+      .map((t) => normalizeSpotifyAlbumTrack(t));
+  } else {
+    const topErr = topTracksOutcome.status === 'rejected' ? topTracksOutcome.reason : null;
+    const isTransientLimit = topErr && ['RATE_LIMITED', 'QUOTA_EXCEEDED', 'TIMEOUT'].includes(topErr.code);
+
+    if (!isTransientLimit && albums.length > 0) {
+      const sampleAlbums = albums.slice(0, 2);
+      const albumTrackOutcomes = await Promise.allSettled(
+        sampleAlbums.map((alb) =>
+          requestProviderJson(
+            `https://api.spotify.com/v1/albums/${alb.external_id}/tracks?limit=10`,
+            {
+              headers: { Authorization: `Bearer ${token}` },
+              signal: options.signal,
+              timeoutMs: LIST_TIMEOUT_MS,
+              operation: 'spotify.album_tracks.list',
+            },
+            PROVIDER
+          ).then((data) => ({ album: alb, items: data?.items || [] }))
+        )
+      );
+
+      const seenTracks = new Set();
+      for (const outcome of albumTrackOutcomes) {
+        if (outcome.status !== 'fulfilled') continue;
+        const { album, items } = outcome.value;
+        for (const item of items) {
+          if (!item?.id || !item?.name || seenTracks.has(item.id)) continue;
+          seenTracks.add(item.id);
+          tracks.push(normalizeSpotifyAlbumTrack(item, { title: album.title, artwork_url: album.artwork_url }));
+          if (tracks.length >= safeLimit) break;
+        }
+        if (tracks.length >= safeLimit) break;
+      }
+
+      if (tracks.length > 0) {
+        availability = {
+          status: topErr ? 'partial' : 'available',
+          reason: topErr ? 'Spotify top-tracks is restricted; showing tracks from official artist releases.' : null,
+          retry_after_seconds: null,
+          recovery: '',
+        };
+      } else if (topErr) {
+        availability = {
+          status: 'partial',
+          reason: topErr.message || 'Spotify artist tracks are currently restricted.',
+          retry_after_seconds: topErr.retryAfterSeconds ?? null,
+          recovery: topErr.recovery || '',
+        };
+      }
+    } else if (topErr) {
+      let status = 'error';
+      if (topErr.code === 'RATE_LIMITED') status = 'rate_limited';
+      else if (topErr.code === 'QUOTA_EXCEEDED') status = 'quota_exceeded';
+      else if (topErr.code === 'TIMEOUT') status = 'timeout';
+      else if (['ACCESS_DENIED', 'ACCOUNT_NOT_ALLOWED', 'MISSING_SCOPE', 'PROVIDER_NOT_ENABLED'].includes(topErr.code)) {
+        status = 'forbidden';
+      }
+      availability = {
+        status: albums.length > 0 && status === 'forbidden' ? 'partial' : status,
+        reason: topErr.message || 'Spotify artist tracks could not be loaded.',
+        retry_after_seconds: topErr.retryAfterSeconds ?? null,
+        recovery: topErr.recovery || '',
+      };
+    }
+  }
+
+  return {
+    entity,
+    tracks,
+    albums,
+    next_cursor: null,
+    availability,
   };
 }
 
@@ -625,6 +951,11 @@ module.exports = {
   revokeToken,
   searchTracks,
   searchTracksPage,
+  searchCatalogPage,
+  getAlbumTracksPage,
+  getArtistCatalog,
+  normalizeSpotifyArtistEntity,
+  normalizeSpotifyAlbumEntity,
   verifySource,
   extractSpotifyTrackId,
   listUserPlaylists,

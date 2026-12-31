@@ -1,11 +1,13 @@
 const {
   ProviderError,
   normalizeProviderTrack,
+  normalizeArtworkUrl,
   requestProviderJson,
   createPlaylistExportWriter,
 } = require('./baseAdapter');
 
 const PROVIDER = 'YouTube';
+const YOUTUBE_CHANNEL_ID_RE = /^[A-Za-z0-9_-]{10,64}$/;
 const SCOPES = 'https://www.googleapis.com/auth/youtube.readonly';
 const OAUTH_TIMEOUT_MS = 12_000;
 const PROFILE_TIMEOUT_MS = 8_000;
@@ -196,6 +198,247 @@ function parseIso8601DurationMs(iso) {
   return (hours * 3600 + mins * 60 + secs) * 1000;
 }
 
+function normalizeYouTubeChannelEntity(item) {
+  const channelId = String(
+    item?.id?.channelId || (typeof item?.id === 'string' ? item.id : '') || ''
+  ).trim();
+  if (!YOUTUBE_CHANNEL_ID_RE.test(channelId)) return null;
+  const name = String(item?.snippet?.title || '').trim() || 'YouTube Channel';
+  const canonicalUrl = `https://www.youtube.com/channel/${channelId}`;
+  return {
+    key: `${PROVIDER}:channel:${channelId}`,
+    kind: 'channel',
+    name,
+    title: name,
+    artists: [name],
+    artist: name,
+    artwork_url: normalizeArtworkUrl(
+      item?.snippet?.thumbnails?.medium?.url || item?.snippet?.thumbnails?.default?.url || null
+    ),
+    provider: PROVIDER,
+    providers: [PROVIDER],
+    external_id: channelId,
+    canonical_url: canonicalUrl,
+    track_count: null,
+    sources: [
+      {
+        provider: PROVIDER,
+        kind: 'channel',
+        external_id: channelId,
+        canonical_url: canonicalUrl,
+      },
+    ],
+  };
+}
+
+function normalizeYouTubeVideoItem(v) {
+  const track = normalizeProviderTrack({
+    provider: PROVIDER,
+    external_id: v.id,
+    title: v.snippet?.title || 'Untitled Video',
+    artists: v.snippet?.channelTitle ? [v.snippet.channelTitle] : [],
+    duration_ms: parseIso8601DurationMs(v.contentDetails?.duration),
+    isrc: null,
+    artwork_url: v.snippet?.thumbnails?.medium?.url || v.snippet?.thumbnails?.default?.url || null,
+    canonical_url: `https://www.youtube.com/watch?v=${v.id}`,
+    embed_url: `https://www.youtube.com/embed/${v.id}`,
+    playable: v.status?.embeddable !== false && v.status?.privacyStatus !== 'private',
+  });
+  if (v.snippet?.channelId) {
+    track.channel_id = String(v.snippet.channelId);
+  }
+  return track;
+}
+
+async function searchChannels(query, limit = 5, options = {}) {
+  const apiKey = getApiKey();
+  if (!apiKey && !options.accessToken) {
+    throw new ProviderError(503, PROVIDER, 'NOT_CONFIGURED', 'YouTube search API key is not configured');
+  }
+
+  // NEVER pass videoCategoryId when type=channel (unsupported by YouTube Data API v3).
+  const safeLimit = Math.min(Math.max(Number(limit) || 5, 1), 5);
+  const params = new URLSearchParams({
+    part: 'snippet',
+    type: 'channel',
+    maxResults: String(safeLimit),
+    q: query,
+  });
+  if (apiKey) params.set('key', apiKey);
+
+  const headers = options.accessToken ? { Authorization: `Bearer ${options.accessToken}` } : {};
+  const data = await requestProviderJson(
+    `https://www.googleapis.com/youtube/v3/search?${params.toString()}`,
+    {
+      headers,
+      signal: options.signal,
+      timeoutMs: SEARCH_LIST_TIMEOUT_MS,
+      operation: 'youtube.search.channels',
+    },
+    PROVIDER
+  );
+
+  const seen = new Set();
+  const channels = [];
+  for (const item of data.items || []) {
+    const entity = normalizeYouTubeChannelEntity(item);
+    if (entity && !seen.has(entity.external_id)) {
+      seen.add(entity.external_id);
+      channels.push(entity);
+    }
+  }
+  return channels;
+}
+
+async function searchCatalogPage(query, limit = 5, options = {}) {
+  const includeEntities = Boolean(options.includeEntities) && !options.cursor;
+  if (!includeEntities) {
+    const page = await searchTracksPage(query, limit, options);
+    return { items: page.items, nextCursor: page.nextCursor, channels: [] };
+  }
+
+  const [videoOutcome, channelOutcome] = await Promise.allSettled([
+    searchTracksPage(query, limit, options),
+    searchChannels(query, 5, options),
+  ]);
+
+  if (videoOutcome.status === 'rejected') {
+    throw videoOutcome.reason;
+  }
+
+  const channels = channelOutcome.status === 'fulfilled' ? channelOutcome.value : [];
+  return {
+    items: videoOutcome.value.items,
+    nextCursor: videoOutcome.value.nextCursor,
+    channels,
+  };
+}
+
+async function getChannelTracksPage(channelId, options = {}) {
+  const cleanId = String(channelId || '').trim();
+  if (!YOUTUBE_CHANNEL_ID_RE.test(cleanId)) {
+    throw new ProviderError(400, PROVIDER, 'INVALID_ENTITY_ID', 'Invalid YouTube channel ID');
+  }
+
+  const apiKey = getApiKey();
+  if (!apiKey && !options.accessToken) {
+    throw new ProviderError(503, PROVIDER, 'NOT_CONFIGURED', 'YouTube search API key is not configured');
+  }
+
+  const safeLimit = Math.min(Math.max(Number(options.limit) || 20, 1), 25);
+  const headers = options.accessToken ? { Authorization: `Bearer ${options.accessToken}` } : {};
+
+  const channelParams = new URLSearchParams({
+    part: 'snippet',
+    id: cleanId,
+  });
+  if (apiKey) channelParams.set('key', apiKey);
+
+  const searchParams = new URLSearchParams({
+    part: 'snippet',
+    type: 'video',
+    videoCategoryId: '10',
+    channelId: cleanId,
+    maxResults: String(safeLimit),
+  });
+  if (options.cursor && typeof options.cursor === 'string') {
+    searchParams.set('pageToken', options.cursor);
+  }
+  if (apiKey) searchParams.set('key', apiKey);
+
+  const [channelsData, searchData] = await Promise.all([
+    requestProviderJson(
+      `https://www.googleapis.com/youtube/v3/channels?${channelParams.toString()}`,
+      {
+        headers,
+        signal: options.signal,
+        timeoutMs: VIDEO_DETAILS_TIMEOUT_MS,
+        operation: 'youtube.channels.list',
+      },
+      PROVIDER
+    ),
+    requestProviderJson(
+      `https://www.googleapis.com/youtube/v3/search?${searchParams.toString()}`,
+      {
+        headers,
+        signal: options.signal,
+        timeoutMs: SEARCH_LIST_TIMEOUT_MS,
+        operation: 'youtube.search.list',
+      },
+      PROVIDER
+    ),
+  ]);
+
+  const channelItem = channelsData?.items?.[0];
+  if (!channelItem) {
+    return {
+      entity: null,
+      notFound: true,
+      tracks: [],
+      albums: [],
+      next_cursor: null,
+      availability: {
+        status: 'unavailable',
+        reason: 'YouTube channel not found',
+        retry_after_seconds: null,
+        recovery: '',
+      },
+    };
+  }
+
+  const entity = normalizeYouTubeChannelEntity(channelItem);
+  const videoIds = (searchData?.items || [])
+    .map((item) => item.id?.videoId)
+    .filter(Boolean);
+
+  if (videoIds.length === 0) {
+    return {
+      entity,
+      tracks: [],
+      albums: [],
+      next_cursor: searchData?.nextPageToken ? String(searchData.nextPageToken) : null,
+      availability: {
+        status: 'available',
+        reason: null,
+        retry_after_seconds: null,
+        recovery: '',
+      },
+    };
+  }
+
+  const videoParams = new URLSearchParams({
+    part: 'contentDetails,status,snippet',
+    id: videoIds.join(','),
+  });
+  if (apiKey) videoParams.set('key', apiKey);
+
+  const videosData = await requestProviderJson(
+    `https://www.googleapis.com/youtube/v3/videos?${videoParams.toString()}`,
+    {
+      headers,
+      signal: options.signal,
+      timeoutMs: VIDEO_DETAILS_TIMEOUT_MS,
+      operation: 'youtube.videos.list',
+    },
+    PROVIDER
+  );
+
+  const tracks = (videosData.items || []).map(normalizeYouTubeVideoItem);
+
+  return {
+    entity,
+    tracks,
+    albums: [],
+    next_cursor: searchData?.nextPageToken ? String(searchData.nextPageToken) : null,
+    availability: {
+      status: 'available',
+      reason: null,
+      retry_after_seconds: null,
+      recovery: '',
+    },
+  };
+}
+
 async function searchTracksPage(query, limit = 5, options = {}) {
   const apiKey = getApiKey();
   if (!apiKey && !options.accessToken) {
@@ -252,20 +495,7 @@ async function searchTracksPage(query, limit = 5, options = {}) {
     PROVIDER
   );
 
-  const items = (videosData.items || []).map((v) =>
-    normalizeProviderTrack({
-      provider: PROVIDER,
-      external_id: v.id,
-      title: v.snippet?.title || 'Untitled Video',
-      artists: v.snippet?.channelTitle ? [v.snippet.channelTitle] : [],
-      duration_ms: parseIso8601DurationMs(v.contentDetails?.duration),
-      isrc: null,
-      artwork_url: v.snippet?.thumbnails?.medium?.url || v.snippet?.thumbnails?.default?.url || null,
-      canonical_url: `https://www.youtube.com/watch?v=${v.id}`,
-      embed_url: `https://www.youtube.com/embed/${v.id}`,
-      playable: v.status?.embeddable !== false && v.status?.privacyStatus !== 'private',
-    })
-  );
+  const items = (videosData.items || []).map(normalizeYouTubeVideoItem);
 
   return {
     items,
@@ -737,6 +967,10 @@ module.exports = {
   revokeToken,
   searchTracks,
   searchTracksPage,
+  searchChannels,
+  searchCatalogPage,
+  getChannelTracksPage,
+  normalizeYouTubeChannelEntity,
   verifySource,
   extractYouTubeVideoId,
   listUserPlaylists,

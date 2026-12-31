@@ -701,6 +701,130 @@ async function getLocalSearchSuggestions({ query, limit = 8, userId = 0 }) {
   };
 }
 
+const ENTITY_PROVIDER_ORDER = {
+  Local: 0,
+  Spotify: 1,
+  YouTube: 2,
+  SoundCloud: 3,
+};
+
+function normalizeEntityItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const provider = String(raw.provider || '').trim();
+  const kind = String(raw.kind || '').trim().toLowerCase();
+  const externalId = String(raw.external_id ?? '').trim();
+  if (!provider || !kind || !externalId) return null;
+
+  const key = `${provider}:${kind}:${externalId}`;
+  const name = String(raw.name || raw.title || '').trim();
+  const title = String(raw.title || raw.name || '').trim();
+  if (!name && !title) return null;
+
+  const artists = Array.isArray(raw.artists)
+    ? raw.artists.map((a) => String(a || '').trim()).filter(Boolean)
+    : (raw.artist ? [String(raw.artist).trim()].filter(Boolean) : []);
+  const artist = raw.artist != null
+    ? (String(raw.artist).trim() || null)
+    : (artists[0] || null);
+  const canonicalUrl = typeof raw.canonical_url === 'string' && raw.canonical_url.trim()
+    ? raw.canonical_url.trim()
+    : null;
+  const artworkUrl = typeof raw.artwork_url === 'string' && raw.artwork_url.trim()
+    ? raw.artwork_url.trim()
+    : null;
+  const rawCount = raw.track_count;
+  const trackCount = rawCount != null && Number.isFinite(Number(rawCount)) && Number(rawCount) >= 0
+    ? Math.floor(Number(rawCount))
+    : null;
+
+  return {
+    key,
+    kind,
+    name: name || title,
+    title: title || name,
+    artists,
+    artist,
+    artwork_url: artworkUrl,
+    provider,
+    providers: [provider],
+    external_id: externalId,
+    canonical_url: canonicalUrl,
+    track_count: trackCount,
+    sources: [
+      {
+        provider,
+        kind,
+        external_id: externalId,
+        canonical_url: canonicalUrl,
+      },
+    ],
+  };
+}
+
+function mergeCatalogEntities({
+  query = '',
+  localArtists = [],
+  localAlbums = [],
+  providerArtists = [],
+  providerAlbums = [],
+  providerChannels = [],
+  maxPerKind = 15,
+} = {}) {
+  const qFold = foldSearchText(query);
+
+  function entityRelevance(label) {
+    const f = foldSearchText(label);
+    if (!qFold) return 3;
+    if (f === qFold) return 0;
+    if (f.startsWith(qFold)) return 1;
+    if (f.includes(qFold)) return 2;
+    return 3;
+  }
+
+  function dedupeAndSort(items, expectedKind) {
+    // Merge/dedupe strictly by authoritative exact (provider, kind, external_id) — never merge homonyms.
+    const byKey = new Map();
+    for (const raw of items || []) {
+      const normalized = normalizeEntityItem({ ...raw, kind: expectedKind });
+      if (!normalized) continue;
+      const existing = byKey.get(normalized.key);
+      if (!existing) {
+        byKey.set(normalized.key, normalized);
+      } else {
+        if (!existing.artwork_url && normalized.artwork_url) existing.artwork_url = normalized.artwork_url;
+        if (!existing.canonical_url && normalized.canonical_url) {
+          existing.canonical_url = normalized.canonical_url;
+          existing.sources[0].canonical_url = normalized.canonical_url;
+        }
+        if (existing.track_count == null && normalized.track_count != null) {
+          existing.track_count = normalized.track_count;
+        }
+      }
+    }
+
+    return [...byKey.values()]
+      .sort((a, b) => {
+        const relDiff = entityRelevance(a.name) - entityRelevance(b.name);
+        if (relDiff !== 0) return relDiff;
+        const pDiff = (ENTITY_PROVIDER_ORDER[a.provider] ?? 99) - (ENTITY_PROVIDER_ORDER[b.provider] ?? 99);
+        if (pDiff !== 0) return pDiff;
+        const countA = a.track_count ?? -1;
+        const countB = b.track_count ?? -1;
+        if (countB !== countA) return countB - countA;
+        const nameDiff = a.name.localeCompare(b.name);
+        if (nameDiff !== 0) return nameDiff;
+        return a.key.localeCompare(b.key);
+      })
+      .slice(0, maxPerKind);
+  }
+
+  return {
+    artist_results: dedupeAndSort([...(localArtists || []), ...(providerArtists || [])], 'artist'),
+    album_results: dedupeAndSort([...(localAlbums || []), ...(providerAlbums || [])], 'album'),
+    channel_results: dedupeAndSort([...(providerChannels || [])], 'channel'),
+  };
+}
+
 module.exports = {
   escapeSqlLike,
   foldSearchText,
@@ -708,5 +832,6 @@ module.exports = {
   encodeSearchPageToken,
   decodeSearchPageToken,
   buildGroupedCatalogResults,
+  mergeCatalogEntities,
   getLocalSearchSuggestions,
 };

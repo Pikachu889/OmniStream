@@ -66,6 +66,12 @@
   gap: 0.3rem;
   margin: 0.8rem 0 1.1rem;
   border-bottom: 1px solid var(--color-line);
+  overflow-x: auto;
+  scrollbar-width: none;
+  white-space: nowrap;
+}
+.profile-tabs::-webkit-scrollbar {
+  display: none;
 }
 .profile-tab {
   min-height: 2.5rem;
@@ -155,6 +161,7 @@
   font-size: 0.9rem;
   font-weight: 600;
   color: var(--color-paper);
+  overflow-wrap: anywhere;
 }
 .profile-email-form {
   padding-top: 0.85rem;
@@ -183,7 +190,7 @@
 
 @media (max-width: 767px) {
   .profile-page {
-    padding: 1rem 0.9rem 6.25rem;
+    padding: 1rem max(0.9rem, env(safe-area-inset-right)) calc(8.4rem + env(safe-area-inset-bottom)) max(0.9rem, env(safe-area-inset-left));
   }
   .profile-photo-row {
     grid-template-columns: 1fr;

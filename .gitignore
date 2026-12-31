@@ -19,3 +19,10 @@ Thumbs.db
 
 # Local uploaded media storage
 storage/
+
+# Local Python virtualenv & caches (Spotify play-count helper)
+.venv-spotify-counts/
+.venv/
+__pycache__/
+*.pyc
+.pip-cache/

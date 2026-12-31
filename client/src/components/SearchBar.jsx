@@ -94,6 +94,8 @@ export default function SearchBar({
   const [error, setError] = useState('');
   const [open, setOpen] = useState(false);
   const [activeIdx, setActiveIdx] = useState(-1);
+  const [hoverIdx, setHoverIdx] = useState(-1);
+  const isComposingRef = useRef(false);
 
   const containerRef = useRef(null);
   const inputRef = useRef(null);
@@ -119,6 +121,7 @@ export default function SearchBar({
     setError('');
     setLoading(false);
     setActiveIdx(-1);
+    setHoverIdx(-1);
     setRecents(loadRecents(userId));
   }, [userId, token]);
 
@@ -139,6 +142,7 @@ export default function SearchBar({
       setError('');
       setLoading(false);
       setActiveIdx(-1);
+      setHoverIdx(-1);
       return undefined;
     }
 
@@ -170,6 +174,7 @@ export default function SearchBar({
         setSuggestions(rows);
         setDidYouMean(data?.did_you_mean || null);
         setActiveIdx(-1);
+        setHoverIdx(-1);
       } catch (err) {
         if (err?.name !== 'AbortError' && !controller.signal.aborted && gen === suggestGenRef.current) {
           setError(apiErrorText(err, 'Suggestions unavailable. Press Enter to search.'));
@@ -212,6 +217,7 @@ export default function SearchBar({
     setRecents(saveRecent(userId, trimmed));
     setOpen(false);
     setActiveIdx(-1);
+    setHoverIdx(-1);
     if (trimmed !== query) {
       skipInitialQueryRef.current = trimmed;
       setQuery(trimmed);
@@ -248,14 +254,26 @@ export default function SearchBar({
     : suggestions;
 
   function handleKeyDown(e) {
+    if (isComposingRef.current || e.nativeEvent?.isComposing || e.keyCode === 229) {
+      return;
+    }
     if (e.key === 'Escape') {
       setOpen(false);
       setActiveIdx(-1);
+      setHoverIdx(-1);
       return;
     }
-    if (e.key === 'Enter' && activeIdx < 0 && trimmedQuery) {
-      e.preventDefault();
-      commitSearch(trimmedQuery);
+    if (e.key === 'Enter') {
+      if (activeIdx >= 0 && open && navItems[activeIdx]) {
+        e.preventDefault();
+        const chosen = navItems[activeIdx];
+        if (chosen.kind === 'recent') commitSearch(chosen.query);
+        else selectSuggestion(chosen);
+      } else if (trimmedQuery) {
+        // Full Enter always submits full catalog search (include_entities=1), even if pointer hovered a suggestion.
+        e.preventDefault();
+        commitSearch(trimmedQuery);
+      }
       return;
     }
     if (!open || navItems.length === 0) return;
@@ -271,11 +289,6 @@ export default function SearchBar({
     } else if (e.key === 'End') {
       e.preventDefault();
       setActiveIdx(navItems.length - 1);
-    } else if (e.key === 'Enter' && activeIdx >= 0) {
-      e.preventDefault();
-      const chosen = navItems[activeIdx];
-      if (chosen.kind === 'recent') commitSearch(chosen.query);
-      else selectSuggestion(chosen);
     }
   }
 
@@ -311,11 +324,18 @@ export default function SearchBar({
           value={query}
           onChange={(e) => {
             setQuery(e.target.value);
+            setActiveIdx(-1);
+            setHoverIdx(-1);
             setOpen(true);
           }}
           onFocus={() => {
-            if (trimmedQuery || recents.length > 0) setOpen(true);
+            if (trimmedQuery || recents.length > 0) {
+              setActiveIdx(-1);
+              setOpen(true);
+            }
           }}
+          onCompositionStart={() => { isComposingRef.current = true; }}
+          onCompositionEnd={() => { isComposingRef.current = false; }}
           onKeyDown={handleKeyDown}
           placeholder="What do you want to play?"
           aria-autocomplete="list"
@@ -374,9 +394,10 @@ export default function SearchBar({
                   type="button"
                   role="option"
                   aria-selected={idx === activeIdx}
-                  onMouseEnter={() => setActiveIdx(idx)}
+                  onMouseEnter={() => setHoverIdx(idx)}
+                  onMouseLeave={() => setHoverIdx((prev) => (prev === idx ? -1 : prev))}
                   onClick={() => commitSearch(item)}
-                  className="result-row"
+                  className={`result-row ${idx === hoverIdx ? 'is-hovered' : ''}`.trim()}
                 >
                   <SearchIcon width={15} height={15} className="text-muted" />
                   <span className="min-w-0">
@@ -462,7 +483,12 @@ export default function SearchBar({
                     {groupLabel}
                   </div>
                 )}
-                <div className="result-option-wrap" role="presentation" onMouseEnter={() => setActiveIdx(idx)}>
+                <div
+                  className={`result-option-wrap ${idx === hoverIdx ? 'is-hovered' : ''}`.trim()}
+                  role="presentation"
+                  onMouseEnter={() => setHoverIdx(idx)}
+                  onMouseLeave={() => setHoverIdx((prev) => (prev === idx ? -1 : prev))}
+                >
                   <button
                     id={optionId(idx)}
                     type="button"

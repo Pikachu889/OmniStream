@@ -291,10 +291,25 @@ export function searchCatalog(query, signal, token, providers, options = {}) {
   if (options?.pageToken) {
     params.set('page_token', options.pageToken);
   }
+  if (options?.includeEntities) {
+    params.set('include_entities', '1');
+  }
   return request(`/api/catalog/search?${params.toString()}`, {
     signal,
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
+}
+
+export function fetchCatalogEntityTracks(provider, kind, id, { limit = 20, cursor = '' } = {}, token = '', signal) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (cursor) params.set('cursor', cursor);
+  return request(
+    `/api/catalog/entities/${encodeURIComponent(provider)}/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/tracks?${params.toString()}`,
+    {
+      ...(signal ? { signal } : {}),
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    }
+  );
 }
 
 export function fetchSearchSuggestions(query, limit = 8, signal, token = '') {
@@ -497,11 +512,15 @@ export function fetchListeningHistory(token, limit = 30) {
   });
 }
 
-export function fetchListeningCounts(tracks, token = '', signal) {
+export function fetchListeningCounts(tracks, token = '', signal, options = {}) {
+  const includeReported = options?.includeReported !== false;
   return request('/api/history/counts', {
     method: 'POST',
     headers: token ? { Authorization: `Bearer ${token}` } : {},
-    body: JSON.stringify({ tracks: (tracks || []).slice(0, 50) }),
+    body: JSON.stringify({
+      tracks: (tracks || []).slice(0, 50),
+      include_reported: includeReported,
+    }),
     ...(signal ? { signal } : {}),
   });
 }

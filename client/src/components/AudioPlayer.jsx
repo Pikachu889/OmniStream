@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { providerLabel } from './ui/ProviderMark';
 import TrackArtwork from './ui/TrackArtwork';
 import LikeButton from './ui/LikeButton';
@@ -45,7 +46,9 @@ export default function AudioPlayer({
   shuffle = false,
   onToggleShuffle,
   volume = 1,
+  muted = false,
   onVolumeChange,
+  onToggleMute,
   positionSeconds = 0,
   durationSeconds = 0,
   restoredPaused = false,
@@ -60,6 +63,25 @@ export default function AudioPlayer({
     isLocal ||
     (hasEmbed && (platform === 'YouTube' || platform === 'SoundCloud'));
   const isSpotify = hasEmbed && platform === 'Spotify';
+  const effectiveVolume = muted ? 0 : Math.min(Math.max(Number(volume) || 0, 0), 1);
+  const volumeWrapRef = useRef(null);
+  const volumeStateRef = useRef({ effectiveVolume, supportsVolume, onVolumeChange });
+  volumeStateRef.current = { effectiveVolume, supportsVolume, onVolumeChange };
+
+  useEffect(() => {
+    const el = volumeWrapRef.current;
+    if (!el || !supportsVolume || !onVolumeChange) return undefined;
+    function handleWheel(event) {
+      if (!volumeStateRef.current.supportsVolume || !volumeStateRef.current.onVolumeChange) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const delta = event.deltaY < 0 ? 0.04 : -0.04;
+      const next = Math.min(Math.max(Math.round((volumeStateRef.current.effectiveVolume + delta) * 100) / 100, 0), 1);
+      volumeStateRef.current.onVolumeChange(next);
+    }
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [supportsVolume, onVolumeChange]);
   const openUrl =
     stream?.canonical_url ||
     (stream?.stream_uri?.startsWith('http') ? stream.stream_uri : null) ||
@@ -310,14 +332,15 @@ export default function AudioPlayer({
 
         <div className="dock-actions">
           {supportsVolume && onVolumeChange && (
-            <div className="dock-volume" aria-label="Volume control">
+            <div ref={volumeWrapRef} className="dock-volume" aria-label="Volume control">
               <button
                 type="button"
                 className="icon-btn icon-btn-sm"
-                aria-label={volume === 0 ? 'Unmute volume' : 'Mute volume'}
-                onClick={() => onVolumeChange(volume === 0 ? 0.8 : 0)}
+                aria-label={muted || effectiveVolume === 0 ? 'Unmute volume' : 'Mute volume'}
+                aria-pressed={muted || effectiveVolume === 0}
+                onClick={() => (onToggleMute ? onToggleMute() : onVolumeChange(effectiveVolume === 0 ? 0.8 : 0))}
               >
-                <VolumeIcon muted={volume === 0} low={volume > 0 && volume < 0.5} width={15} height={15} />
+                <VolumeIcon muted={muted || effectiveVolume === 0} low={effectiveVolume > 0 && effectiveVolume < 0.5} width={15} height={15} />
               </button>
               <label htmlFor="dock-volume-slider" className="visually-hidden">
                 Volume
@@ -328,15 +351,17 @@ export default function AudioPlayer({
                 min="0"
                 max="1"
                 step="0.02"
-                value={volume}
+                value={effectiveVolume}
+                aria-label="Volume"
+                aria-valuetext={muted || effectiveVolume === 0 ? 'Muted' : `${Math.round(effectiveVolume * 100)} percent`}
                 onChange={(e) => onVolumeChange(Number(e.target.value))}
                 className="volume-slider"
               />
             </div>
           )}
           {isSpotify && (
-            <span className="dock-spotify-vol-note" title="Spotify Embed does not expose a programmatic volume control">
-              Vol in Spotify
+            <span className="dock-spotify-vol-note" title="Volume is controlled in Spotify or your device">
+              Volume in Spotify / device
             </span>
           )}
 

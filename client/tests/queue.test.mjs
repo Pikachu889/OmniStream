@@ -8,7 +8,9 @@ import {
   playTrackImmediate,
   removeQueueEntry,
   replaceQueueWithTracks,
+  restoreOrderFromBase,
   stepQueue,
+  stepQueueWithOptions,
 } from '../src/lib/queue.js';
 
 const libTrack = (id, title = `Track ${id}`) => ({ master_track_id: id, title });
@@ -90,4 +92,35 @@ test('stepping forward removes the track that was advanced from', () => {
   assert.deepEqual(next.queue.map((e) => e.track.master_track_id), [2, 3]);
   assert.equal(next.queueIndex, 0);
   assert.equal(next.track.master_track_id, 2);
+});
+
+test('shuffle preserves the original base order through queue edits and current UID restoration', () => {
+  const original = replaceQueueWithTracks([libTrack(1), libTrack(2), libTrack(3), libTrack(4)], 1);
+  const shuffled = {
+    queue: [original.queue[0], original.queue[1], original.queue[3], original.queue[2]],
+    queueIndex: 1,
+  };
+  const editedBase = [
+    original.queue[0],
+    original.queue[1],
+    original.queue[3],
+  ];
+  const restored = restoreOrderFromBase(shuffled.queue.slice(0, 3), editedBase, original.queue[1].uid);
+  assert.deepEqual(restored.queue.map((entry) => entry.uid), editedBase.map((entry) => entry.uid));
+  assert.equal(restored.queue[restored.queueIndex].uid, original.queue[1].uid);
+});
+
+test('Repeat One applies only to natural auto-advance and Repeat All wraps in either direction', () => {
+  const state = replaceQueueWithTracks([libTrack(1), libTrack(2)], 0);
+  const repeated = stepQueueWithOptions(state, 1, { repeat: 'one', isAutoAdvance: true });
+  assert.equal(repeated.track.master_track_id, 1);
+  assert.equal(repeated.repeated, true);
+
+  const manualNext = stepQueueWithOptions(state, 1, { repeat: 'one', isAutoAdvance: false });
+  assert.equal(manualNext.track.master_track_id, 2);
+  assert.equal(manualNext.repeated, false);
+  const wrappedForward = stepQueueWithOptions({ ...state, queueIndex: 1 }, 1, { repeat: 'all' });
+  const wrappedBackward = stepQueueWithOptions(state, -1, { repeat: 'all' });
+  assert.equal(wrappedForward.track.master_track_id, 1);
+  assert.equal(wrappedBackward.track.master_track_id, 2);
 });

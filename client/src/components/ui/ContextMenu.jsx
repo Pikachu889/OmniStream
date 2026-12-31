@@ -5,6 +5,7 @@ export default function ContextMenu({ label, items, align = 'right' }) {
   const [open, setOpen] = useState(false);
   const [opensUpward, setOpensUpward] = useState(false);
   const [menuMaxHeight, setMenuMaxHeight] = useState(null);
+  const [horizontalShift, setHorizontalShift] = useState(0);
   const rootRef = useRef(null);
   const triggerRef = useRef(null);
   const menuRef = useRef(null);
@@ -13,6 +14,7 @@ export default function ContextMenu({ label, items, align = 'right' }) {
     if (!open) {
       setOpensUpward(false);
       setMenuMaxHeight(null);
+      setHorizontalShift(0);
       return undefined;
     }
 
@@ -42,8 +44,18 @@ export default function ContextMenu({ label, items, align = 'right' }) {
       const upward = menuRect.height > roomBelow && roomAbove > roomBelow;
       const availableRoom = upward ? roomAbove : roomBelow;
 
+      // Clamp horizontally inside viewport for narrow mobile screens (e.g. 320px).
+      const vw = document.documentElement.clientWidth;
+      let shift = 0;
+      if (menuRect.left < 8) {
+        shift = 8 - menuRect.left;
+      } else if (menuRect.right > vw - 8) {
+        shift = (vw - 8) - menuRect.right;
+      }
+
       setOpensUpward(upward);
       setMenuMaxHeight(menuRect.height > availableRoom ? Math.max(80, availableRoom) : null);
+      setHorizontalShift(shift);
     }
 
     updatePlacement();
@@ -125,7 +137,10 @@ export default function ContextMenu({ label, items, align = 'right' }) {
           role="menu"
           aria-label={label}
           className={`context-menu ${align === 'left' ? 'is-left' : 'is-right'} ${opensUpward ? 'is-up' : ''}`.trim()}
-          style={menuMaxHeight ? { maxHeight: `${menuMaxHeight}px`, overflowY: 'auto' } : undefined}
+          style={{
+            ...(menuMaxHeight ? { maxHeight: `${menuMaxHeight}px`, overflowY: 'auto' } : {}),
+            ...(horizontalShift ? { transform: `translateX(${horizontalShift}px)` } : {}),
+          }}
           onClick={(event) => event.stopPropagation()}
         >
           {items.map((item) => (

@@ -301,6 +301,7 @@
   top: calc(100% + 0.3rem);
   z-index: 70;
   min-width: 12rem;
+  max-width: calc(100vw - 1.5rem);
   padding: 0.35rem;
   border: 1px solid var(--color-line-strong);
   border-radius: 8px;
@@ -469,10 +470,14 @@
   text-align: left;
   transition: background-color 120ms ease;
 }
-.result-option-wrap:hover .result-row,
-.result-row:hover,
+.result-option-wrap.is-hovered .result-row,
+.result-row.is-hovered,
+.result-row:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
 .result-row[aria-selected="true"] {
   background: var(--color-hover);
+  box-shadow: inset 2px 0 0 var(--color-signal);
 }
 .result-hover-tile {
   position: absolute;
@@ -491,6 +496,7 @@
   transform: translateY(-45%);
   transition: opacity 120ms ease, transform 120ms ease, visibility 120ms ease;
 }
+.result-option-wrap.is-hovered .result-hover-tile,
 .result-option-wrap:hover .result-hover-tile,
 .result-option-wrap:focus-within .result-hover-tile {
   opacity: 1;
@@ -1481,6 +1487,8 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 0.3rem 0.4rem;
+  min-width: 0;
+  max-width: 100%;
 }
 .stat-chip {
   display: inline-flex;
@@ -1557,14 +1565,15 @@
 }
 .search-entity-row {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 180px), 1fr));
   gap: 0.55rem;
 }
 .search-entity-card {
   display: flex;
   align-items: center;
   gap: 0.65rem;
-  padding: 0.5rem 0.65rem;
+  min-width: 0;
+  padding: 0.55rem 0.65rem;
   border: 1px solid var(--color-line);
   border-radius: 8px;
   background: var(--color-raised);
@@ -1591,13 +1600,33 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 210px;
-  height: 210px;
+  width: min(210px, 56vw);
+  height: min(210px, 56vw);
   border-radius: 10px;
   border: 1px solid color-mix(in srgb, var(--color-coral) 32%, transparent);
   background: linear-gradient(145deg, color-mix(in srgb, var(--color-coral) 28%, var(--color-raised)) 0%, var(--color-ink-deep) 100%);
   color: var(--color-coral);
   box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
+}
+
+@media (pointer: coarse) {
+  .context-menu-item {
+    min-height: 2.75rem;
+    padding: 0.65rem 0.8rem;
+  }
+  .chip,
+  .source-pill-btn {
+    min-height: 2.4rem;
+  }
+  .icon-btn-sm,
+  .like-btn {
+    min-width: 2.45rem;
+    min-height: 2.45rem;
+  }
+  .result-action-btn {
+    min-width: 2.25rem;
+    min-height: 2.25rem;
+  }
 }
 .liked-state-icon {
   color: var(--color-coral);

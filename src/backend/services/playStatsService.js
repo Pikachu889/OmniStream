@@ -1,14 +1,18 @@
 const db = require('../config/db');
 const { LRUCache } = require('../../dsa');
+const spotifyAdapter = require('../providers/spotifyAdapter');
+const spotifyPlayCountAdapter = require('../providers/spotifyPlayCountAdapter');
 const youtubeAdapter = require('../providers/youtubeAdapter');
 const soundcloudAdapter = require('../providers/soundcloudAdapter');
 
 const REPORTED_COUNTS_CACHE_TTL_MS = 5 * 60 * 1000;
 const reportedCountsCache = new LRUCache(500);
 const VALID_PROVIDERS = new Set(['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload']);
+const DECIMAL_STRING_RE = /^\d+$/;
 
 function resetPlayStatsCache() {
   reportedCountsCache.clear();
+  spotifyPlayCountAdapter.resetSpotifyPlayCountCache();
 }
 
 function getCachedCount(provider, externalId) {
@@ -30,7 +34,22 @@ function putCachedCount(provider, externalId, value, ttlMs = REPORTED_COUNTS_CAC
   });
 }
 
-async function getTrackPlayCounts({ tracks = [], userId = null } = {}) {
+function canonicalizeSourceExternalId(provider, rawExternalId, streamUri = null) {
+  if (provider === 'Spotify') {
+    return spotifyAdapter.extractSpotifyTrackId(rawExternalId, streamUri) || String(rawExternalId || '').trim();
+  }
+  if (provider === 'YouTube') {
+    return youtubeAdapter.extractYouTubeVideoId(rawExternalId, streamUri) || String(rawExternalId || '').trim();
+  }
+  return String(rawExternalId || '').trim();
+}
+
+async function getTrackPlayCounts({ tracks = [], userId = null, includeReported = true } = {}) {
+  if (typeof includeReported !== 'boolean') {
+    const err = new Error('include_reported must be a boolean');
+    err.statusCode = 400;
+    throw err;
+  }
   if (!Array.isArray(tracks) || tracks.length > 50) {
     const err = new Error('tracks must be an array of at most 50 entries');
     err.statusCode = 400;
@@ -89,7 +108,7 @@ async function getTrackPlayCounts({ tracks = [], userId = null } = {}) {
         `SELECT ps.platform, ps.external_track_id, ps.master_track_id
          FROM Platform_Sources ps
          INNER JOIN Master_Tracks mt ON mt.master_track_id = ps.master_track_id
-         WHERE mt.status = 'Active' AND mt.is_demo = FALSE AND (${clauses})`,
+         WHERE mt.status = 'Active' AND mt.is_demo = FALSE AND ps.is_available = TRUE AND (${clauses})`,
         pairParams
       );
       for (const row of rows || []) {
@@ -100,7 +119,7 @@ async function getTrackPlayCounts({ tracks = [], userId = null } = {}) {
     }
   }
 
-  // 2. Enforce private upload ownership across all candidate master_track_ids
+  // 2. Enforce private upload ownership across all candidate master_track_ids (fail-closed)
   const candidateMasterIds = new Set();
   for (const item of normalized) {
     if (item.master_track_id != null) {
@@ -133,16 +152,22 @@ async function getTrackPlayCounts({ tracks = [], userId = null } = {}) {
 
   const accessibleMasterIds = [...candidateMasterIds].filter((id) => !blockedMasterIds.has(id));
 
-  // 3. Query qualified OmniStream local_listens (STRICTLY occurrence_id IS NOT NULL)
+  // 3. Query qualified OmniStream local_listens for active non-demo master_track_ids
   const localCountsByMaster = new Map();
   if (accessibleMasterIds.length > 0) {
     const placeholders = accessibleMasterIds.map(() => '?').join(', ');
     const rows = await db.query(
-      `SELECT master_track_id, COUNT(*) AS local_listens
-       FROM Listening_History
-       WHERE occurrence_id IS NOT NULL
-         AND master_track_id IN (${placeholders})
-       GROUP BY master_track_id`,
+      `SELECT lh.master_track_id, COUNT(*) AS local_listens
+       FROM Listening_History lh
+       WHERE lh.occurrence_id IS NOT NULL
+         AND lh.master_track_id IN (${placeholders})
+         AND EXISTS (
+           SELECT 1 FROM Master_Tracks mt
+           WHERE mt.master_track_id = lh.master_track_id
+             AND mt.status = 'Active'
+             AND mt.is_demo = FALSE
+         )
+       GROUP BY lh.master_track_id`,
       accessibleMasterIds
     );
     for (const row of rows || []) {
@@ -150,22 +175,102 @@ async function getTrackPlayCounts({ tracks = [], userId = null } = {}) {
     }
   }
 
-  const unlinkedPairs = [];
-  const seenUnlinked = new Set();
-  for (const item of normalized) {
-    if (item.provider && item.external_id && item.provider !== 'Local_Upload') {
-      const pk = `${item.provider}:${item.external_id}`;
-      if (!seenUnlinked.has(pk)) {
-        seenUnlinked.add(pk);
-        unlinkedPairs.push({ provider: item.provider, external_id: item.external_id });
+  // 4. Gather verified/available linked Platform_Sources for accessible active non-demo master tracks
+  //    (Executed before null-master history query so canonical alias aggregation is exact in one query.)
+  const sourcesByMaster = new Map();
+  const aliasKeysByMaster = new Map();
+  const addMasterSource = (mtId, provider, rawExternalId, streamUri = null) => {
+    const extId = String(rawExternalId || '').trim();
+    if (!provider || !extId) return;
+    if (!sourcesByMaster.has(mtId)) sourcesByMaster.set(mtId, []);
+    if (!aliasKeysByMaster.has(mtId)) aliasKeysByMaster.set(mtId, new Set());
+    const aliasSet = aliasKeysByMaster.get(mtId);
+    const exactKey = `${provider}:${extId}`;
+    if (!aliasSet.has(exactKey)) {
+      aliasSet.add(exactKey);
+      sourcesByMaster.get(mtId).push({
+        provider,
+        external_id: extId,
+        stream_uri: streamUri || null,
+      });
+    }
+    const canonicalId = canonicalizeSourceExternalId(provider, extId, streamUri);
+    if (canonicalId && canonicalId !== extId) {
+      aliasSet.add(`${provider}:${canonicalId}`);
+    }
+  };
+
+  if (accessibleMasterIds.length > 0) {
+    const placeholders = accessibleMasterIds.map(() => '?').join(', ');
+    try {
+      const srcRows = await db.query(
+        `SELECT master_track_id, platform, external_track_id, stream_uri
+         FROM Platform_Sources
+         WHERE master_track_id IN (${placeholders})
+           AND platform IN ('Spotify', 'YouTube', 'SoundCloud')
+           AND is_available = TRUE
+           AND EXISTS (
+             SELECT 1 FROM Master_Tracks mt
+             WHERE mt.master_track_id = Platform_Sources.master_track_id
+               AND mt.status = 'Active'
+               AND mt.is_demo = FALSE
+           )
+         ORDER BY FIELD(platform, 'Spotify', 'YouTube', 'SoundCloud'), source_id ASC`,
+        accessibleMasterIds
+      );
+      for (const row of srcRows || []) {
+        addMasterSource(Number(row.master_track_id), row.platform, row.external_track_id, row.stream_uri);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  // Also ensure any DB-verified (platform, external_track_id) -> accessible master mapping is tracked
+  const accessibleMasterSet = new Set(accessibleMasterIds);
+  for (const [pairKey, mtId] of pairToMasterId.entries()) {
+    if (!accessibleMasterSet.has(mtId)) continue;
+    const sep = pairKey.indexOf(':');
+    if (sep > 0) {
+      addMasterSource(mtId, pairKey.slice(0, sep), pairKey.slice(sep + 1), null);
+    }
+  }
+
+  // 5. Query disjoint historical qualified listens (master_track_id IS NULL) for:
+  //    (a) all verified/available linked aliases of accessible master tracks, AND
+  //    (b) unmatched live provider tracks (never untrusted caller aliases for a passed master_track_id).
+  const nullMasterPairs = [];
+  const seenNullMasterPairs = new Set();
+  const enqueueNullMasterPair = (provider, externalId) => {
+    if (!provider || !externalId || provider === 'Local_Upload') return;
+    const pk = `${provider}:${externalId}`;
+    if (seenNullMasterPairs.has(pk)) return;
+    seenNullMasterPairs.add(pk);
+    nullMasterPairs.push({ provider, external_id: externalId });
+  };
+
+  for (const mtId of accessibleMasterIds) {
+    for (const pairKey of aliasKeysByMaster.get(mtId) || []) {
+      const sep = pairKey.indexOf(':');
+      if (sep > 0) {
+        enqueueNullMasterPair(pairKey.slice(0, sep), pairKey.slice(sep + 1));
       }
     }
   }
 
+  for (const item of normalized) {
+    const resolvedMasterId = item.master_track_id != null
+      ? item.master_track_id
+      : (item.provider && item.external_id ? pairToMasterId.get(`${item.provider}:${item.external_id}`) ?? null : null);
+    if (resolvedMasterId == null && item.provider && item.external_id) {
+      enqueueNullMasterPair(item.provider, item.external_id);
+    }
+  }
+
   const localCountsByLivePair = new Map();
-  if (unlinkedPairs.length > 0) {
-    const clauses = unlinkedPairs.map(() => '(source_used = ? AND external_id = ?)').join(' OR ');
-    const params = unlinkedPairs.flatMap((p) => [p.provider, p.external_id]);
+  if (nullMasterPairs.length > 0) {
+    const clauses = nullMasterPairs.map(() => '(source_used = ? AND external_id = ?)').join(' OR ');
+    const params = nullMasterPairs.flatMap((p) => [p.provider, p.external_id]);
     const rows = await db.query(
       `SELECT source_used, external_id, COUNT(*) AS local_listens
        FROM Listening_History
@@ -180,37 +285,11 @@ async function getTrackPlayCounts({ tracks = [], userId = null } = {}) {
     }
   }
 
-  // 4. Gather YouTube & SoundCloud source IDs for official per-provider reported_counts
-  //    (Spotify is ALWAYS omitted; NEVER derive/combine counts across providers!)
-  const sourcesByMaster = new Map();
-  if (accessibleMasterIds.length > 0) {
-    const placeholders = accessibleMasterIds.map(() => '?').join(', ');
-    try {
-      const srcRows = await db.query(
-        `SELECT master_track_id, platform, external_track_id, stream_uri
-         FROM Platform_Sources
-         WHERE master_track_id IN (${placeholders})
-           AND platform IN ('YouTube', 'SoundCloud')
-           AND is_available = TRUE
-         ORDER BY FIELD(platform, 'YouTube', 'SoundCloud'), source_id ASC`,
-        accessibleMasterIds
-      );
-      for (const row of srcRows || []) {
-        const mtId = Number(row.master_track_id);
-        if (!sourcesByMaster.has(mtId)) sourcesByMaster.set(mtId, []);
-        sourcesByMaster.get(mtId).push({
-          provider: row.platform,
-          external_id: String(row.external_track_id || ''),
-          stream_uri: row.stream_uri || null,
-        });
-      }
-    } catch {
-      // Non-fatal
-    }
-  }
-
+  // 6. Gather provider targets and fetch per-provider reported_counts only when includeReported === true
+  const spotifyIdsToFetch = new Set();
   const youtubeIdsToFetch = new Set();
   const soundcloudIdsToFetch = new Set();
+
   const entrySources = normalized.map((item) => {
     const resolvedMasterId = item.master_track_id != null
       ? item.master_track_id
@@ -220,10 +299,22 @@ async function getTrackPlayCounts({ tracks = [], userId = null } = {}) {
       return { item, resolvedMasterId, blocked: true, providerTargets: [] };
     }
 
+    if (!includeReported) {
+      return { item, resolvedMasterId, blocked: false, providerTargets: [] };
+    }
+
     const targets = [];
     const seenTarget = new Set();
     const addTarget = (provider, rawExtId, streamUri = null) => {
-      if (provider === 'YouTube') {
+      if (provider === 'Spotify') {
+        const spId = spotifyAdapter.extractSpotifyTrackId(rawExtId, streamUri);
+        if (!spId || seenTarget.has(`Spotify:${spId}`)) return;
+        seenTarget.add(`Spotify:${spId}`);
+        targets.push({ provider: 'Spotify', external_id: spId });
+        if (spotifyPlayCountAdapter.isConfigured()) {
+          spotifyIdsToFetch.add(spId);
+        }
+      } else if (provider === 'YouTube') {
         const vid = youtubeAdapter.extractYouTubeVideoId(rawExtId, streamUri);
         if (!vid || seenTarget.has(`YouTube:${vid}`)) return;
         seenTarget.add(`YouTube:${vid}`);
@@ -242,51 +333,64 @@ async function getTrackPlayCounts({ tracks = [], userId = null } = {}) {
       }
     };
 
-    if (item.provider && item.external_id) {
-      addTarget(item.provider, item.external_id);
-    }
     if (resolvedMasterId != null) {
+      // Only trust verified/available Platform_Sources linked to the master track.
       for (const src of sourcesByMaster.get(resolvedMasterId) || []) {
         addTarget(src.provider, src.external_id, src.stream_uri);
       }
+    } else if (item.provider && item.external_id) {
+      addTarget(item.provider, item.external_id);
     }
 
     return { item, resolvedMasterId, blocked: false, providerTargets: targets };
   });
 
-  // 5. Fetch official per-provider counts (bounded, never scrape, never fetch audio)
-  const fetchTasks = [];
-  if (youtubeIdsToFetch.size > 0 && youtubeAdapter.isSearchConfigured()) {
-    const ids = [...youtubeIdsToFetch];
-    fetchTasks.push(
-      youtubeAdapter
-        .fetchVideoViewCounts(ids, { signal: AbortSignal.timeout(6000) })
-        .then((map) => {
-          for (const id of ids) {
-            putCachedCount('YouTube', id, map.get(id) || null);
-          }
-        })
-        .catch(() => {})
-    );
-  }
-  if (soundcloudIdsToFetch.size > 0 && soundcloudAdapter.isConfigured()) {
-    const ids = [...soundcloudIdsToFetch];
-    fetchTasks.push(
-      soundcloudAdapter
-        .fetchTrackPlayCounts(ids, { signal: AbortSignal.timeout(6000) })
-        .then((map) => {
-          for (const id of ids) {
-            putCachedCount('SoundCloud', id, map.get(id) || null);
-          }
-        })
-        .catch(() => {})
-    );
-  }
-  if (fetchTasks.length > 0) {
-    await Promise.allSettled(fetchTasks);
+  let spotifyCountsMap = new Map();
+  if (includeReported) {
+    const fetchTasks = [];
+    if (spotifyIdsToFetch.size > 0 && spotifyPlayCountAdapter.isConfigured()) {
+      const ids = [...spotifyIdsToFetch];
+      fetchTasks.push(
+        spotifyPlayCountAdapter
+          .fetchTrackPlayCounts(ids, { signal: AbortSignal.timeout(8000) })
+          .then((map) => {
+            spotifyCountsMap = map || new Map();
+          })
+          .catch(() => {})
+      );
+    }
+    if (youtubeIdsToFetch.size > 0 && youtubeAdapter.isSearchConfigured()) {
+      const ids = [...youtubeIdsToFetch];
+      fetchTasks.push(
+        youtubeAdapter
+          .fetchVideoViewCounts(ids, { signal: AbortSignal.timeout(6000) })
+          .then((map) => {
+            for (const id of ids) {
+              putCachedCount('YouTube', id, map.get(id) || null);
+            }
+          })
+          .catch(() => {})
+      );
+    }
+    if (soundcloudIdsToFetch.size > 0 && soundcloudAdapter.isConfigured()) {
+      const ids = [...soundcloudIdsToFetch];
+      fetchTasks.push(
+        soundcloudAdapter
+          .fetchTrackPlayCounts(ids, { signal: AbortSignal.timeout(6000) })
+          .then((map) => {
+            for (const id of ids) {
+              putCachedCount('SoundCloud', id, map.get(id) || null);
+            }
+          })
+          .catch(() => {})
+      );
+    }
+    if (fetchTasks.length > 0) {
+      await Promise.allSettled(fetchTasks);
+    }
   }
 
-  // 6. Assemble response with strict separation of local_listens and per-provider reported_counts
+  // 7. Assemble response with strict separation of local_listens and per-provider reported_counts
   const counts = entrySources.map(({ item, resolvedMasterId, blocked, providerTargets }) => {
     if (blocked) {
       return {
@@ -302,22 +406,31 @@ async function getTrackPlayCounts({ tracks = [], userId = null } = {}) {
     let localListens = 0;
     if (resolvedMasterId != null) {
       localListens += localCountsByMaster.get(resolvedMasterId) || 0;
-    }
-    if (item.provider && item.external_id) {
+      for (const pairKey of aliasKeysByMaster.get(resolvedMasterId) || []) {
+        localListens += localCountsByLivePair.get(pairKey) || 0;
+      }
+    } else if (item.provider && item.external_id) {
       localListens += localCountsByLivePair.get(`${item.provider}:${item.external_id}`) || 0;
     }
 
     const reportedCounts = [];
-    for (const target of providerTargets) {
-      const cached = getCachedCount(target.provider, target.external_id);
-      if (cached && cached.value != null) {
-        reportedCounts.push({
-          provider: cached.provider,
-          external_id: cached.external_id,
-          kind: cached.kind,
-          value: String(cached.value),
-          as_of: cached.as_of,
-        });
+    if (includeReported) {
+      for (const target of providerTargets) {
+        const entry = target.provider === 'Spotify'
+          ? spotifyCountsMap.get(target.external_id)
+          : getCachedCount(target.provider, target.external_id);
+        if (entry && entry.value != null) {
+          const valStr = String(entry.value).trim();
+          if (DECIMAL_STRING_RE.test(valStr)) {
+            reportedCounts.push({
+              provider: entry.provider,
+              external_id: entry.external_id,
+              kind: entry.kind,
+              value: valStr,
+              as_of: entry.as_of,
+            });
+          }
+        }
       }
     }
 

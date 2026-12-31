@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { resolvePlaylistDrift, suppressPlaylistDrift } from '../api';
 import Dialog from './ui/Dialog';
 import ProviderMark from './ui/ProviderMark';
@@ -39,6 +39,49 @@ export default function PlaylistDriftModal({
   const [resultsByLink, setResultsByLink] = useState({});
   const [errorByLink, setErrorByLink] = useState({});
   const [idempotencyKeys, setIdempotencyKeys] = useState({});
+  const prevRevisionsRef = useRef({});
+
+  // Reset approval checkboxes, results, errors, and idempotency keys whenever a link's revision changes.
+  useEffect(() => {
+    const prev = prevRevisionsRef.current;
+    const next = {};
+    const changedLinkIds = [];
+    for (const link of links || []) {
+      if (!link || link.link_id == null) continue;
+      const rev = String(link.revision || '');
+      next[link.link_id] = rev;
+      if (link.link_id in prev && prev[link.link_id] !== rev) {
+        changedLinkIds.push(link.link_id);
+      }
+    }
+    prevRevisionsRef.current = next;
+    if (changedLinkIds.length === 0) return;
+
+    setApprovedRevisionByLink((cur) => {
+      const copy = { ...cur };
+      for (const id of changedLinkIds) delete copy[id];
+      return copy;
+    });
+    setResultsByLink((cur) => {
+      const copy = { ...cur };
+      for (const id of changedLinkIds) delete copy[id];
+      return copy;
+    });
+    setErrorByLink((cur) => {
+      const copy = { ...cur };
+      for (const id of changedLinkIds) delete copy[id];
+      return copy;
+    });
+    setIdempotencyKeys((cur) => {
+      const copy = { ...cur };
+      for (const key of Object.keys(copy)) {
+        if (changedLinkIds.some((id) => key.startsWith(`${id}:`))) {
+          delete copy[key];
+        }
+      }
+      return copy;
+    });
+  }, [links]);
 
   function getOrCreateKey(linkId, action, revision) {
     const cacheId = `${linkId}:${action}:${revision || ''}`;

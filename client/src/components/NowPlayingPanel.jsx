@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import PersistentPlayerHost from './PersistentPlayerHost';
 import ProviderMark, { providerLabel } from './ui/ProviderMark';
@@ -51,7 +51,9 @@ export default function NowPlayingPanel({
   onClearQueue,
   isPlaying,
   volume = 1,
+  muted = false,
   onVolumeChange,
+  onToggleMute,
   initialSeekSeconds = null,
   onSeekApplied,
   replayToken = 0,
@@ -73,12 +75,32 @@ export default function NowPlayingPanel({
 }) {
   const [notesOpen, setNotesOpen] = useState(false);
   const reduceMotion = useReducedMotion();
+  const npVolumeWrapRef = useRef(null);
 
   const isClosed = mode === 'closed' && !expanded;
   const showNowPlaying = mode === 'now-playing' || expanded;
   const showQueue = mode === 'queue' && !expanded;
 
   const platform = stream?.platform || '';
+  const supportsVolume = platform === 'Local_Upload' || platform === 'YouTube' || platform === 'SoundCloud';
+  const effectiveVolume = muted ? 0 : Math.min(Math.max(Number(volume) || 0, 0), 1);
+  const volumeStateRef = useRef({ effectiveVolume, supportsVolume, onVolumeChange });
+  volumeStateRef.current = { effectiveVolume, supportsVolume, onVolumeChange };
+
+  useEffect(() => {
+    const el = npVolumeWrapRef.current;
+    if (!el || !supportsVolume || !onVolumeChange) return undefined;
+    function handleWheel(event) {
+      if (!volumeStateRef.current.supportsVolume || !volumeStateRef.current.onVolumeChange) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const delta = event.deltaY < 0 ? 0.04 : -0.04;
+      const next = Math.min(Math.max(Math.round((volumeStateRef.current.effectiveVolume + delta) * 100) / 100, 0), 1);
+      volumeStateRef.current.onVolumeChange(next);
+    }
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [supportsVolume, onVolumeChange, showNowPlaying]);
   const openUrl =
     stream?.canonical_url ||
     (stream?.stream_uri?.startsWith('http') ? stream.stream_uri : null);
@@ -168,7 +190,8 @@ export default function NowPlayingPanel({
             onRetryPlayback={onRetryPlayback}
             onEmbedFailure={onEmbedFailure}
             isPlaying={isPlaying}
-            volume={volume}
+            volume={effectiveVolume}
+            muted={muted}
             initialSeekSeconds={initialSeekSeconds}
             onSeekApplied={onSeekApplied}
             replayToken={replayToken}
@@ -325,15 +348,16 @@ export default function NowPlayingPanel({
                   {repeatMode === 'one' ? 'Repeat one' : repeatMode === 'all' ? 'Repeat all' : 'Repeat off'}
                 </button>
               )}
-              {(platform === 'Local_Upload' || platform === 'YouTube' || platform === 'SoundCloud') && onVolumeChange && (
-                <div className="np-volume-row">
+              {supportsVolume && onVolumeChange && (
+                <div ref={npVolumeWrapRef} className="np-volume-row" aria-label="Volume control">
                   <button
                     type="button"
                     className="icon-btn icon-btn-sm"
-                    aria-label={volume === 0 ? 'Unmute volume' : 'Mute volume'}
-                    onClick={() => onVolumeChange(volume === 0 ? 0.8 : 0)}
+                    aria-label={muted || effectiveVolume === 0 ? 'Unmute volume' : 'Mute volume'}
+                    aria-pressed={muted || effectiveVolume === 0}
+                    onClick={() => (onToggleMute ? onToggleMute() : onVolumeChange(effectiveVolume === 0 ? 0.8 : 0))}
                   >
-                    <VolumeIcon muted={volume === 0} low={volume > 0 && volume < 0.5} width={15} height={15} />
+                    <VolumeIcon muted={muted || effectiveVolume === 0} low={effectiveVolume > 0 && effectiveVolume < 0.5} width={15} height={15} />
                   </button>
                   <label htmlFor="np-volume-slider" className="visually-hidden">Volume</label>
                   <input
@@ -342,16 +366,20 @@ export default function NowPlayingPanel({
                     min="0"
                     max="1"
                     step="0.02"
-                    value={volume}
+                    value={effectiveVolume}
+                    aria-label="Volume"
+                    aria-valuetext={muted || effectiveVolume === 0 ? 'Muted' : `${Math.round(effectiveVolume * 100)} percent`}
                     onChange={(e) => onVolumeChange(Number(e.target.value))}
                     className="volume-slider"
                   />
-                  <span className="text-xs text-muted tabular">{Math.round(volume * 100)}%</span>
+                  <span className="text-xs text-muted tabular">
+                    {muted || effectiveVolume === 0 ? 'Muted' : `${Math.round(effectiveVolume * 100)}%`}
+                  </span>
                 </div>
               )}
               {platform === 'Spotify' && (
                 <p className="text-xs text-muted">
-                  Spotify Embed controls volume inside its own player.
+                  Volume is controlled in Spotify or your device.
                 </p>
               )}
             </div>

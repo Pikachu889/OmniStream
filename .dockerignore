@@ -6,3 +6,7 @@ storage
 tests
 *.log
 .git
+.venv*
+__pycache__
+*.pyc
+.pip-cache

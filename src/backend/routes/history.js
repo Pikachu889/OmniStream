@@ -260,9 +260,14 @@ router.post('/', requireAuth, async (req, res, next) => {
 
 router.post('/counts', optionalAuth, async (req, res, next) => {
   try {
+    const rawIncludeReported = req.body?.include_reported;
+    if (rawIncludeReported !== undefined && typeof rawIncludeReported !== 'boolean') {
+      return res.status(400).json({ error: 'include_reported must be a boolean' });
+    }
     const result = await getTrackPlayCounts({
       tracks: req.body?.tracks,
       userId: req.user?.user_id || null,
+      includeReported: rawIncludeReported !== undefined ? rawIncludeReported : true,
     });
     return res.json(result);
   } catch (err) {

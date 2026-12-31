@@ -1,8 +1,25 @@
 export const PLAYBACK_SESSION_PREFIX = 'omnistream.playback.v1:';
-export const PLAYBACK_SESSION_VERSION = 1;
+export const PLAYBACK_SESSION_VERSION = 2;
+export const SUPPORTED_SESSION_VERSIONS = new Set([1, 2]);
 export const MAX_QUEUE_ENTRIES = 100;
 export const MAX_SESSION_BYTES = 131072; // 128 KiB UTF-8
 export const MAX_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+const SENSITIVE_QUERY_KEYS = new Set([
+  'token',
+  'access_token',
+  'refresh_token',
+  'auth',
+  'authorization',
+  'ticket',
+  'sig',
+  'signature',
+  'x-amz-signature',
+  'x-amz-credential',
+  'x-amz-security-token',
+  'x-goog-signature',
+  'x-goog-credential',
+]);
 
 const VALID_PLATFORMS = new Set(['', 'Spotify', 'YouTube', 'SoundCloud', 'Local_Upload']);
 const VALID_REPEATS = new Set(['off', 'one', 'all']);
@@ -51,6 +68,11 @@ export function sanitizeSessionUrl(value) {
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      for (const paramKey of parsed.searchParams.keys()) {
+        if (SENSITIVE_QUERY_KEYS.has(paramKey.toLowerCase())) {
+          return undefined;
+        }
+      }
       return parsed.href;
     }
     return undefined;
@@ -148,15 +170,8 @@ function utf8ByteLength(str) {
   return unescape(encodeURIComponent(str)).length;
 }
 
-export function sanitizePlaybackSession(raw, now = Date.now(), options = {}) {
-  if (!raw || typeof raw !== 'object') return null;
-  if (raw.v !== PLAYBACK_SESSION_VERSION) return null;
-  const savedAt = Number(raw.savedAt);
-  if (!Number.isFinite(savedAt) || savedAt <= 0) return null;
-  if (now - savedAt > MAX_SESSION_TTL_MS) return null;
-  if (savedAt > now + 5 * 60 * 1000) return null;
-
-  const queueInput = Array.isArray(raw.queue) ? raw.queue.slice(0, MAX_QUEUE_ENTRIES) : [];
+function sanitizeQueueEntries(input, options = {}) {
+  const queueInput = Array.isArray(input) ? input.slice(0, MAX_QUEUE_ENTRIES) : [];
   const seenUids = new Set();
   const queue = [];
   for (const entry of queueInput) {
@@ -168,6 +183,21 @@ export function sanitizePlaybackSession(raw, now = Date.now(), options = {}) {
     seenUids.add(uid);
     queue.push({ uid, track });
   }
+  return { queue, seenUids };
+}
+
+export function sanitizePlaybackSession(raw, now = Date.now(), options = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (!SUPPORTED_SESSION_VERSIONS.has(raw.v)) return null;
+  const savedAt = Number(raw.savedAt);
+  if (!Number.isFinite(savedAt) || savedAt <= 0) return null;
+  if (now - savedAt > MAX_SESSION_TTL_MS) return null;
+  if (savedAt > now + 5 * 60 * 1000) return null;
+
+  const { queue, seenUids } = sanitizeQueueEntries(raw.queue, options);
+  const baseQueue = !options.omitBaseQueue && Array.isArray(raw.baseQueue)
+    ? sanitizeQueueEntries(raw.baseQueue, { ...options, omitSources: true }).queue
+    : null;
 
   const currentUid = typeof raw.currentUid === 'string' && seenUids.has(raw.currentUid)
     ? raw.currentUid
@@ -183,17 +213,33 @@ export function sanitizePlaybackSession(raw, now = Date.now(), options = {}) {
   const shuffle = Boolean(raw.shuffle);
   const volumeRaw = Number(raw.volume);
   const volume = Number.isFinite(volumeRaw) ? Math.min(Math.max(volumeRaw, 0), 1) : 1;
+  const muted = Boolean(raw.muted);
+  const lastNonZeroRaw = Number(raw.lastNonZeroVolume);
+  const lastNonZeroVolume = Number.isFinite(lastNonZeroRaw) && lastNonZeroRaw >= 0.02
+    ? Math.min(lastNonZeroRaw, 1)
+    : (volume >= 0.02 ? volume : 0.8);
   const occurrenceId = typeof raw.occurrenceId === 'string' && /^[0-9a-f-]{16,64}$/i.test(raw.occurrenceId)
     ? raw.occurrenceId
     : null;
   const measuredSeconds = Number.isFinite(Number(raw.measuredSeconds)) && Number(raw.measuredSeconds) >= 0
     ? Number(raw.measuredSeconds)
     : 0;
+  const ownerTabId = typeof raw.ownerTabId === 'string' && /^[a-zA-Z0-9._:-]{1,80}$/.test(raw.ownerTabId)
+    ? raw.ownerTabId
+    : null;
+  const ownerEpochRaw = Number(raw.ownerEpoch);
+  const ownerEpoch = Number.isInteger(ownerEpochRaw) && ownerEpochRaw >= 0 ? ownerEpochRaw : 0;
+  const writeSeqRaw = Number(raw.writeSeq);
+  const writeSeq = Number.isInteger(writeSeqRaw) && writeSeqRaw >= 0 ? writeSeqRaw : 0;
 
   return {
     v: PLAYBACK_SESSION_VERSION,
     savedAt,
+    ownerTabId,
+    ownerEpoch,
+    writeSeq,
     queue,
+    ...(baseQueue && baseQueue.length > 0 ? { baseQueue } : {}),
     currentUid,
     activeTrack,
     requestedPlatform,
@@ -202,6 +248,8 @@ export function sanitizePlaybackSession(raw, now = Date.now(), options = {}) {
     repeat,
     shuffle,
     volume,
+    muted,
+    lastNonZeroVolume,
     context: sanitizeContext(raw.context),
     occurrenceId,
     measuredSeconds,
@@ -221,6 +269,11 @@ export function serializePlaybackSession(session, now = Date.now()) {
 
   // Strip optional per-track sources first to preserve queue entries
   sanitized = sanitizePlaybackSession(candidate, now, { omitSources: true });
+  encoded = JSON.stringify(sanitized);
+  if (utf8ByteLength(encoded) <= MAX_SESSION_BYTES) return encoded;
+
+  // Drop optional baseQueue copy next to protect active queue
+  sanitized = sanitizePlaybackSession(candidate, now, { omitSources: true, omitBaseQueue: true });
   encoded = JSON.stringify(sanitized);
   if (utf8ByteLength(encoded) <= MAX_SESSION_BYTES) return encoded;
 

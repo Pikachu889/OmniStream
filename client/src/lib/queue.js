@@ -175,13 +175,58 @@ export function shuffleQueueEntries(state, randomFn = Math.random) {
     }
     return { queue: copy, queueIndex };
   }
-  const current = queue[queueIndex];
-  const rest = queue.filter((_, idx) => idx !== queueIndex);
-  for (let i = rest.length - 1; i > 0; i -= 1) {
+  // Keep prefix through the active track pinned, Fisher-Yates shuffle upcoming suffix once.
+  const prefix = queue.slice(0, queueIndex + 1);
+  const suffix = queue.slice(queueIndex + 1);
+  for (let i = suffix.length - 1; i > 0; i -= 1) {
     const j = Math.floor(randomFn() * (i + 1));
-    [rest[i], rest[j]] = [rest[j], rest[i]];
+    [suffix[i], suffix[j]] = [suffix[j], suffix[i]];
   }
-  return { queue: [current, ...rest], queueIndex: 0 };
+  return { queue: [...prefix, ...suffix], queueIndex };
+}
+
+export function insertIntoBaseQueue(baseQueue = [], entry, mode = 'last', anchorUid = null) {
+  if (!entry) return Array.isArray(baseQueue) ? baseQueue : [];
+  const base = Array.isArray(baseQueue) ? [...baseQueue] : [];
+  if (base.some((item) => item?.uid === entry.uid)) return base;
+  if (mode === 'next') {
+    if (anchorUid) {
+      const anchorIdx = base.findIndex((item) => item?.uid === anchorUid);
+      if (anchorIdx >= 0) {
+        base.splice(anchorIdx + 1, 0, entry);
+        return base;
+      }
+    }
+    base.unshift(entry);
+    return base;
+  }
+  base.push(entry);
+  return base;
+}
+
+export function restoreOrderFromBase(activeQueue = [], baseQueue = [], currentUid = null) {
+  const survivingByUid = new Map();
+  for (const entry of activeQueue || []) {
+    if (entry?.uid) survivingByUid.set(entry.uid, entry);
+  }
+  const restored = [];
+  for (const entry of baseQueue || []) {
+    if (entry?.uid && survivingByUid.has(entry.uid)) {
+      restored.push(survivingByUid.get(entry.uid));
+      survivingByUid.delete(entry.uid);
+    }
+  }
+  for (const remaining of survivingByUid.values()) {
+    restored.push(remaining);
+  }
+  if (restored.length === 0) {
+    return { queue: [], queueIndex: -1 };
+  }
+  const idx = currentUid ? restored.findIndex((entry) => entry.uid === currentUid) : -1;
+  return {
+    queue: restored,
+    queueIndex: idx >= 0 ? idx : 0,
+  };
 }
 
 export function stepQueueWithOptions(state, delta, options = {}) {
@@ -189,7 +234,7 @@ export function stepQueueWithOptions(state, delta, options = {}) {
     repeat = 'off',
     shuffle = false,
     isAutoAdvance = false,
-    randomFn = Math.random,
+    preserveHistory = false,
   } = options;
   const queue = state?.queue || [];
   const queueIndex = typeof state?.queueIndex === 'number' ? state.queueIndex : -1;
@@ -204,18 +249,11 @@ export function stepQueueWithOptions(state, delta, options = {}) {
     };
   }
 
-  if (repeat === 'all' || shuffle) {
+  // Always traverse the current active queue order linearly (shuffle already reordered upcoming suffix once).
+  if (repeat === 'all' || shuffle || preserveHistory) {
     if (queueIndex < 0) {
-      const idx = shuffle ? Math.floor(randomFn() * queue.length) : (delta >= 0 ? 0 : queue.length - 1);
+      const idx = delta >= 0 ? 0 : queue.length - 1;
       return { queue, queueIndex: idx, track: queue[idx].track, repeated: false };
-    }
-    if (shuffle && delta > 0 && queue.length > 1) {
-      const candidates = [];
-      for (let i = 0; i < queue.length; i += 1) {
-        if (i !== queueIndex) candidates.push(i);
-      }
-      const nextIndex = candidates[Math.floor(randomFn() * candidates.length)];
-      return { queue, queueIndex: nextIndex, track: queue[nextIndex].track, repeated: false };
     }
     let nextIndex = queueIndex + delta;
     if (repeat === 'all') {

@@ -20,6 +20,7 @@ const TABS = [
 export default function SearchResultsView({
   searchState,
   onSubmitSearch,
+  onOpenEntity,
   onLoadMore,
   loadingMore = false,
   onPlayTrack,
@@ -42,6 +43,7 @@ export default function SearchResultsView({
     groups = [],
     artist_results = [],
     album_results = [],
+    channel_results = [],
     next_page_token = null,
     provider_status = {},
     loading,
@@ -198,28 +200,42 @@ export default function SearchResultsView({
                 <section className="search-entity-section mt-4" aria-label="Matching artists">
                   <h2 className="search-entity-heading">Artists</h2>
                   <div className="search-entity-row">
-                    {artist_results.slice(0, 6).map((artist) => (
-                      <button
-                        key={artist.name}
-                        type="button"
-                        className="search-entity-card"
-                        onClick={() => onSubmitSearch?.(artist.name)}
-                      >
-                        {artist.artwork_url ? (
-                          <TrackArtwork src={artist.artwork_url} title={artist.name} size={40} circle />
-                        ) : (
-                          <span className="search-entity-icon" aria-hidden="true">
-                            <ArtistIcon width={18} height={18} />
+                    {artist_results.slice(0, 8).map((artist, idx) => {
+                      const title = artist.name || artist.title || 'Unknown artist';
+                      const provider = artist.provider || (Array.isArray(artist.providers) && artist.providers[0]) || '';
+                      const entityPayload = {
+                        ...artist,
+                        kind: artist.kind || 'artist',
+                        name: title,
+                        provider,
+                      };
+                      return (
+                        <button
+                          key={artist.key || `${provider}:${artist.external_id || title}:${idx}`}
+                          type="button"
+                          className="search-entity-card"
+                          onClick={() => (onOpenEntity ? onOpenEntity(entityPayload) : onSubmitSearch?.(title))}
+                        >
+                          {artist.artwork_url ? (
+                            <TrackArtwork src={artist.artwork_url} title={title} size={40} circle />
+                          ) : (
+                            <span className="search-entity-icon" aria-hidden="true">
+                              <ArtistIcon width={18} height={18} />
+                            </span>
+                          )}
+                          <span className="min-w-0 flex-1 text-left">
+                            <span className="block truncate text-sm font-semibold">{title}</span>
+                            <span className="flex flex-wrap items-center gap-1 text-xs text-muted mt-0.5">
+                              {provider && <ProviderMark platform={provider} showLabel={false} />}
+                              <span className="truncate">
+                                {provider || 'Artist'}
+                                {artist.track_count ? ` · ${formatCount(artist.track_count)} track${Number(artist.track_count) === 1 ? '' : 's'}` : ''}
+                              </span>
+                            </span>
                           </span>
-                        )}
-                        <span className="min-w-0 text-left">
-                          <span className="block truncate text-sm font-semibold">{artist.name}</span>
-                          <span className="block truncate text-xs text-muted">
-                            {formatCount(artist.track_count || 0)} track{Number(artist.track_count) === 1 ? '' : 's'}
-                          </span>
-                        </span>
-                      </button>
-                    ))}
+                        </button>
+                      );
+                    })}
                   </div>
                 </section>
               )}
@@ -228,28 +244,85 @@ export default function SearchResultsView({
                 <section className="search-entity-section mt-3" aria-label="Matching albums">
                   <h2 className="search-entity-heading">Albums</h2>
                   <div className="search-entity-row">
-                    {album_results.slice(0, 6).map((album) => (
-                      <button
-                        key={`${album.title}:${album.artist || ''}`}
-                        type="button"
-                        className="search-entity-card"
-                        onClick={() => onSubmitSearch?.(`${album.title} ${album.artist || ''}`.trim())}
-                      >
-                        {album.artwork_url ? (
-                          <TrackArtwork src={album.artwork_url} title={album.title} artists={album.artist} size={40} />
-                        ) : (
-                          <span className="search-entity-icon" aria-hidden="true">
-                            <AlbumIcon width={18} height={18} />
+                    {album_results.slice(0, 8).map((album, idx) => {
+                      const title = album.title || album.name || 'Untitled album';
+                      const artistLabel = album.artist || (Array.isArray(album.artists) ? album.artists.join(', ') : album.artists) || '';
+                      const provider = album.provider || (Array.isArray(album.providers) && album.providers[0]) || '';
+                      const entityPayload = {
+                        ...album,
+                        kind: album.kind || 'album',
+                        title,
+                        artist: artistLabel,
+                        provider,
+                      };
+                      return (
+                        <button
+                          key={album.key || `${provider}:${album.external_id || title}:${artistLabel}:${idx}`}
+                          type="button"
+                          className="search-entity-card"
+                          onClick={() => (onOpenEntity ? onOpenEntity(entityPayload) : onSubmitSearch?.(`${title} ${artistLabel}`.trim()))}
+                        >
+                          {album.artwork_url ? (
+                            <TrackArtwork src={album.artwork_url} title={title} artists={artistLabel} size={40} />
+                          ) : (
+                            <span className="search-entity-icon" aria-hidden="true">
+                              <AlbumIcon width={18} height={18} />
+                            </span>
+                          )}
+                          <span className="min-w-0 flex-1 text-left">
+                            <span className="block truncate text-sm font-semibold">{title}</span>
+                            <span className="flex flex-wrap items-center gap-1 text-xs text-muted mt-0.5">
+                              {provider && <ProviderMark platform={provider} showLabel={false} />}
+                              <span className="truncate">
+                                {artistLabel || provider || 'Album'}
+                                {album.track_count ? ` · ${formatCount(album.track_count)} track${Number(album.track_count) === 1 ? '' : 's'}` : ''}
+                              </span>
+                            </span>
                           </span>
-                        )}
-                        <span className="min-w-0 text-left">
-                          <span className="block truncate text-sm font-semibold">{album.title}</span>
-                          <span className="block truncate text-xs text-muted">
-                            {album.artist || 'Album'} · {formatCount(album.track_count || 0)} track{Number(album.track_count) === 1 ? '' : 's'}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              {channel_results.length > 0 && (
+                <section className="search-entity-section mt-3" aria-label="Matching YouTube channels">
+                  <h2 className="search-entity-heading">Channels</h2>
+                  <div className="search-entity-row">
+                    {channel_results.slice(0, 8).map((channel, idx) => {
+                      const title = channel.name || channel.title || 'YouTube channel';
+                      const provider = channel.provider || 'YouTube';
+                      const entityPayload = {
+                        ...channel,
+                        kind: 'channel',
+                        name: title,
+                        provider,
+                      };
+                      return (
+                        <button
+                          key={channel.key || `${provider}:channel:${channel.external_id || title}:${idx}`}
+                          type="button"
+                          className="search-entity-card"
+                          onClick={() => (onOpenEntity ? onOpenEntity(entityPayload) : onSubmitSearch?.(title))}
+                        >
+                          {channel.artwork_url ? (
+                            <TrackArtwork src={channel.artwork_url} title={title} size={40} circle />
+                          ) : (
+                            <span className="search-entity-icon" aria-hidden="true">
+                              <ArtistIcon width={18} height={18} />
+                            </span>
+                          )}
+                          <span className="min-w-0 flex-1 text-left">
+                            <span className="block truncate text-sm font-semibold">{title}</span>
+                            <span className="flex flex-wrap items-center gap-1 text-xs text-muted mt-0.5">
+                              <ProviderMark platform={provider} showLabel={false} />
+                              <span className="truncate">YouTube channel</span>
+                            </span>
                           </span>
-                        </span>
-                      </button>
-                    ))}
+                        </button>
+                      );
+                    })}
                   </div>
                 </section>
               )}

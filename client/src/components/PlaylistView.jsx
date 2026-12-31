@@ -11,6 +11,7 @@ import {
   PlayIcon,
   QueueIcon,
   RefreshIcon,
+  ShuffleIcon,
   SignalBars,
   SparkIcon,
   SyncIcon,
@@ -38,6 +39,7 @@ export default function PlaylistView({
   activeTrackId,
   onPlayTrack,
   onPlayAll,
+  onPlayAllShuffled,
   onPlayNext,
   onAddToQueue,
   onSmartShuffle,
@@ -161,6 +163,17 @@ export default function PlaylistView({
             </button>
 
             <div className="flex flex-wrap items-center justify-center gap-2 mt-1">
+              {onPlayAllShuffled && (
+                <button
+                  type="button"
+                  onClick={() => onPlayAllShuffled(tracks)}
+                  disabled={loading || tracks.length === 0}
+                  className="btn btn-secondary btn-sm"
+                >
+                  <ShuffleIcon width={14} height={14} />
+                  Shuffle
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onSmartShuffle}

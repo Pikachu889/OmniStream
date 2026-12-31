@@ -6,6 +6,7 @@ import {
   clearPlaybackSession,
   getPlaybackSessionKey,
   loadPlaybackSession,
+  sanitizePlaybackSession,
   savePlaybackSession,
 } from '../src/lib/playbackSession.js';
 import {
@@ -21,7 +22,11 @@ const likesSource = (await readFile(likesPath, 'utf8'))
   .replace("import { useSyncExternalStore } from 'react';", 'const useSyncExternalStore = () => {};')
   .replace(
     "import { fetchLikedStates, setTrackLiked } from '../api';",
-    `async function fetchLikedStates() { return { tracks: [] }; }
+    `async function fetchLikedStates() {
+       return globalThis.__testFetchLikedStates
+         ? globalThis.__testFetchLikedStates()
+         : { tracks: [] };
+     }
      async function setTrackLiked(payload, token) {
        const response = await globalThis.fetch('/api/users/me/likes', {
          method: 'PUT',
@@ -122,6 +127,22 @@ test('playback snapshots omit runtime stream data and reject unsafe URL schemes'
   assert.equal(loadPlaybackSession(7, storage, 1_000), null);
 });
 
+test('playback snapshots preserve muted zero volume and the remembered restore level', () => {
+  const sanitized = sanitizePlaybackSession({
+    v: 2,
+    savedAt: 1_000,
+    queue: [],
+    currentUid: null,
+    activeTrack: null,
+    volume: 0,
+    muted: true,
+    lastNonZeroVolume: 0.63,
+  }, 1_000);
+  assert.equal(sanitized.volume, 0);
+  assert.equal(sanitized.muted, true);
+  assert.equal(sanitized.lastNonZeroVolume, 0.63);
+});
+
 test('listen progress counts only bounded forward playing progress and reuses an occurrence id', () => {
   let state = createOccurrenceState({
     occurrenceId: '01234567-89ab-4def-8123-456789abcdef',
@@ -196,5 +217,73 @@ test('likes are account-scoped, queued per track, and roll back failed optimisti
   } finally {
     likesStore.setAccount('', null);
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('like hydration and mutations converge provider aliases without stale hydration undoing a like', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalHydration = globalThis.__testFetchLikedStates;
+  let finishHydration;
+  const track = {
+    master_track_id: 31,
+    title: 'Alias track',
+    provider: 'Spotify',
+    external_id: 'spotify-alias-31',
+    sources: [{ platform: 'YouTube', external_track_id: 'youtube-alias-31' }],
+  };
+  globalThis.__testFetchLikedStates = () => new Promise((resolve) => {
+    finishHydration = () => resolve({
+      tracks: [{ master_track_id: 31, provider: 'Spotify', external_id: 'spotify-alias-31', liked: false }],
+    });
+  });
+  globalThis.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    return new Response(JSON.stringify({
+      master_track_id: body.master_track_id,
+      liked: body.liked,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  try {
+    likesStore.setAccount('token-alias', 303);
+    likesStore.setTotalCount(0);
+    const hydration = likesStore.hydrateFromTracks([track]);
+    await Promise.resolve();
+    await likesStore.toggleLike(track);
+    finishHydration();
+    await hydration;
+    assert.equal(likesStore.getLiked(track), true);
+    assert.equal(likesStore.getLiked({ provider: 'Spotify', external_id: 'spotify-alias-31' }), true);
+    assert.equal(likesStore.getLiked({ provider: 'YouTube', external_id: 'youtube-alias-31' }), true);
+    assert.equal(likesStore.getSnapshot().totalCount, 1);
+  } finally {
+    likesStore.setAccount('', null);
+    globalThis.fetch = originalFetch;
+    if (originalHydration === undefined) delete globalThis.__testFetchLikedStates;
+    else globalThis.__testFetchLikedStates = originalHydration;
+  }
+});
+
+test('late like hydration from a previous account cannot populate the new account', async () => {
+  const originalHydration = globalThis.__testFetchLikedStates;
+  let finishOldHydration;
+  globalThis.__testFetchLikedStates = () => new Promise((resolve) => {
+    finishOldHydration = () => resolve({
+      tracks: [{ master_track_id: 44, liked: true }],
+    });
+  });
+  try {
+    likesStore.setAccount('old-token', 404);
+    const pending = likesStore.hydrateFromTracks([{ master_track_id: 44, title: 'Private old account' }]);
+    await Promise.resolve();
+    likesStore.setAccount('new-token', 505);
+    finishOldHydration();
+    await pending;
+    assert.equal(likesStore.getLiked({ master_track_id: 44 }), false);
+    assert.equal(likesStore.getSnapshot().totalCount, 0);
+  } finally {
+    likesStore.setAccount('', null);
+    if (originalHydration === undefined) delete globalThis.__testFetchLikedStates;
+    else globalThis.__testFetchLikedStates = originalHydration;
   }
 });
