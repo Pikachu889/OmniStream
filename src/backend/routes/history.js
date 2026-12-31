@@ -1,46 +1,270 @@
 const express = require('express');
 const db = require('../config/db');
-const { requireAuth } = require('../middleware/auth');
+const { requireAuth, optionalAuth } = require('../middleware/auth');
+const { getProviderAdapter, normalizeArtworkUrl } = require('../providers');
+const { getTrackPlayCounts } = require('../services/playStatsService');
 
 const router = express.Router();
 const PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload']);
+const LIVE_PROVIDERS = new Set(['Spotify', 'YouTube', 'SoundCloud']);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+async function verifyLiveOfficialSource(platform, externalId, canonicalUrl = null) {
+  if (!LIVE_PROVIDERS.has(platform) || !externalId) return null;
+  const adapter = getProviderAdapter(platform);
+  if (!adapter || typeof adapter.verifySource !== 'function') return null;
+
+  const isOfficialConfigured = platform === 'YouTube'
+    ? Boolean(adapter.isSearchConfigured?.())
+    : Boolean(adapter.isConfigured?.());
+  if (!isOfficialConfigured) return null;
+
+  let streamUri = canonicalUrl || null;
+  if (!streamUri) {
+    if (platform === 'Spotify') streamUri = `https://open.spotify.com/track/${externalId}`;
+    else if (platform === 'YouTube') streamUri = `https://www.youtube.com/watch?v=${externalId}`;
+  }
+
+  try {
+    const verified = await adapter.verifySource(externalId, streamUri, { officialOnly: true });
+    if (!verified || verified.playable === false || !verified.canonical_url) return null;
+    return verified;
+  } catch {
+    return null;
+  }
+}
 
 router.post('/', requireAuth, async (req, res, next) => {
   try {
-    const trackId = Number(req.body?.master_track_id);
-    const source = String(req.body?.source_used || '');
-    const duration = Math.min(Math.max(Number(req.body?.duration_listened_seconds) || 0, 0), 86400);
-    if (!Number.isInteger(trackId) || trackId <= 0 || !PLATFORMS.has(source)) {
-      return res.status(400).json({ error: 'Valid master_track_id and source_used are required' });
+    const rawOccurrenceId = req.body?.occurrence_id;
+    const hasOccurrenceId =
+      rawOccurrenceId !== undefined &&
+      rawOccurrenceId !== null &&
+      String(rawOccurrenceId).trim() !== '';
+
+    // Legacy path (no occurrence_id): preserve exact SQL shape and response for existing callers/tests.
+    if (!hasOccurrenceId) {
+      const trackId = Number(req.body?.master_track_id);
+      const source = String(req.body?.source_used || '');
+      const duration = Math.min(Math.max(Number(req.body?.duration_listened_seconds) || 0, 0), 86400);
+      if (!Number.isInteger(trackId) || trackId <= 0 || !PLATFORMS.has(source)) {
+        return res.status(400).json({ error: 'Valid master_track_id and source_used are required' });
+      }
+
+      const rows = await db.query(
+        `SELECT 1
+         FROM Platform_Sources ps
+         WHERE ps.master_track_id = ? AND ps.platform = ? AND ps.is_available = TRUE
+           AND EXISTS (
+             SELECT 1 FROM User_Saved_Tracks ust
+             WHERE ust.user_id = ? AND ust.master_track_id = ps.master_track_id
+             UNION ALL
+             SELECT 1 FROM Playlist_Tracks pt
+             INNER JOIN Playlists p ON p.playlist_id = pt.playlist_id
+             LEFT JOIN Playlist_Collaborators pc
+               ON pc.playlist_id = p.playlist_id AND pc.user_id = ?
+             WHERE pt.master_track_id = ps.master_track_id
+               AND (p.owner_id = ? OR pc.user_id IS NOT NULL)
+           )
+         LIMIT 1`,
+        [trackId, source, req.user.user_id, req.user.user_id, req.user.user_id]
+      );
+      if (!rows.length) return res.status(404).json({ error: 'Playable account track/source not found' });
+
+      const result = await db.query(
+        `INSERT INTO Listening_History (user_id, master_track_id, source_used, duration_listened_seconds)
+         VALUES (?, ?, ?, ?)`,
+        [req.user.user_id, trackId, source, duration]
+      );
+      try {
+        await db.getPool().query('CALL sp_recalculate_taste_profile(?)', [req.user.user_id]);
+      } catch {
+        // Taste profile recalculation failures must not fail a succeeded history insert
+      }
+      return res.status(201).json({ history_id: result.insertId, master_track_id: trackId });
     }
 
-    const rows = await db.query(
-      `SELECT 1
-       FROM Platform_Sources ps
-       WHERE ps.master_track_id = ? AND ps.platform = ? AND ps.is_available = TRUE
-         AND EXISTS (
-           SELECT 1 FROM User_Saved_Tracks ust
-           WHERE ust.user_id = ? AND ust.master_track_id = ps.master_track_id
-           UNION ALL
-           SELECT 1 FROM Playlist_Tracks pt
-           INNER JOIN Playlists p ON p.playlist_id = pt.playlist_id
-           LEFT JOIN Playlist_Collaborators pc
-             ON pc.playlist_id = p.playlist_id AND pc.user_id = ?
-           WHERE pt.master_track_id = ps.master_track_id
-             AND (p.owner_id = ? OR pc.user_id IS NOT NULL)
-         )
-       LIMIT 1`,
-      [trackId, source, req.user.user_id, req.user.user_id, req.user.user_id]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Playable account track/source not found' });
+    // Strict qualified occurrence path
+    const occurrenceId = String(rawOccurrenceId).trim().toLowerCase();
+    if (!UUID_RE.test(occurrenceId)) {
+      return res.status(400).json({ error: 'occurrence_id must be a valid UUID' });
+    }
 
-    const result = await db.query(
-      `INSERT INTO Listening_History (user_id, master_track_id, source_used, duration_listened_seconds)
-       VALUES (?, ?, ?, ?)`,
-      [req.user.user_id, trackId, source, duration]
+    const source = String(req.body?.source_used || '');
+    if (!PLATFORMS.has(source)) {
+      return res.status(400).json({ error: 'Valid source_used is required' });
+    }
+
+    const rawDuration = Number(req.body?.duration_listened_seconds);
+    if (!Number.isFinite(rawDuration) || rawDuration < 0) {
+      return res.status(400).json({ error: 'duration_listened_seconds must be a non-negative number' });
+    }
+    const duration = Math.min(Math.max(Math.round(rawDuration), 0), 86400);
+
+    const externalId = typeof req.body?.external_id === 'string' && req.body.external_id.trim()
+      ? req.body.external_id.trim().slice(0, 255)
+      : null;
+    const rawMasterTrackId = req.body?.master_track_id;
+    let masterTrackId = null;
+    if (rawMasterTrackId !== undefined && rawMasterTrackId !== null && rawMasterTrackId !== '') {
+      const parsedId = Number(rawMasterTrackId);
+      if (!Number.isInteger(parsedId) || parsedId <= 0) {
+        return res.status(400).json({ error: 'master_track_id must be a positive integer or null' });
+      }
+      masterTrackId = parsedId;
+    }
+
+    // Idempotency fast-path for duplicate (user_id, occurrence_id)
+    const existingRows = await db.query(
+      `SELECT history_id, master_track_id, occurrence_id
+       FROM Listening_History
+       WHERE user_id = ? AND occurrence_id = ?
+       LIMIT 1`,
+      [req.user.user_id, occurrenceId]
     );
-    await db.getPool().query('CALL sp_recalculate_taste_profile(?)', [req.user.user_id]);
-    return res.status(201).json({ history_id: result.insertId, master_track_id: trackId });
+    if (existingRows.length) {
+      return res.status(200).json({
+        history_id: existingRows[0].history_id,
+        master_track_id: existingRows[0].master_track_id ?? null,
+        occurrence_id: existingRows[0].occurrence_id,
+        deduplicated: true,
+      });
+    }
+
+    let verifiedLiveMeta = null;
+
+    if (masterTrackId != null) {
+      const trackRows = await db.query(
+        `SELECT mt.master_track_id, mt.status, mt.is_demo,
+                (SELECT MAX(lu.owner_id) FROM Local_Uploads lu WHERE lu.master_track_id = mt.master_track_id) AS local_upload_owner_id
+         FROM Master_Tracks mt
+         WHERE mt.master_track_id = ?
+         LIMIT 1`,
+        [masterTrackId]
+      );
+      const track = trackRows[0];
+      if (!track || track.status !== 'Active' || Boolean(track.is_demo)) {
+        return res.status(404).json({ error: 'Playable track not found' });
+      }
+      if (track.local_upload_owner_id != null && Number(track.local_upload_owner_id) !== Number(req.user.user_id)) {
+        return res.status(403).json({ error: 'Forbidden: cannot log playback for another user\'s private upload' });
+      }
+
+      if (source === 'Local_Upload') {
+        if (track.local_upload_owner_id == null || Number(track.local_upload_owner_id) !== Number(req.user.user_id)) {
+          return res.status(404).json({ error: 'Local upload source not found for user' });
+        }
+      } else {
+        const srcRows = await db.query(
+          `SELECT 1
+           FROM Platform_Sources ps
+           WHERE ps.master_track_id = ? AND ps.platform = ? AND ps.is_available = TRUE
+           LIMIT 1`,
+          [masterTrackId, source]
+        );
+        if (!srcRows.length) {
+          if (!externalId) {
+            return res.status(404).json({ error: 'Verified source not found for this track' });
+          }
+          verifiedLiveMeta = await verifyLiveOfficialSource(source, externalId, req.body?.canonical_url);
+          if (!verifiedLiveMeta) {
+            return res.status(422).json({ error: 'Live provider source could not be officially verified' });
+          }
+        }
+      }
+    } else {
+      if (source === 'Local_Upload') {
+        return res.status(400).json({ error: 'master_track_id is required for Local_Upload history' });
+      }
+      if (!externalId) {
+        return res.status(400).json({ error: 'external_id is required when master_track_id is null' });
+      }
+      verifiedLiveMeta = await verifyLiveOfficialSource(source, externalId, req.body?.canonical_url);
+      if (!verifiedLiveMeta) {
+        return res.status(422).json({ error: 'Live provider source could not be officially verified' });
+      }
+    }
+
+    const rawTitle = typeof req.body?.track_title === 'string' && req.body.track_title.trim()
+      ? req.body.track_title.trim()
+      : (typeof verifiedLiveMeta?.title === 'string' ? verifiedLiveMeta.title.trim() : '');
+    const trackTitle = rawTitle ? rawTitle.slice(0, 255) : null;
+
+    let rawArtists = '';
+    if (typeof req.body?.track_artists === 'string' && req.body.track_artists.trim()) {
+      rawArtists = req.body.track_artists.trim();
+    } else if (Array.isArray(req.body?.track_artists)) {
+      rawArtists = req.body.track_artists.map((a) => String(a || '').trim()).filter(Boolean).join(', ');
+    } else if (Array.isArray(verifiedLiveMeta?.artists)) {
+      rawArtists = verifiedLiveMeta.artists.join(', ');
+    }
+    const trackArtists = rawArtists ? rawArtists.slice(0, 255) : null;
+    const artworkUrl = normalizeArtworkUrl(req.body?.artwork_url || verifiedLiveMeta?.artwork_url);
+
+    let insertResult;
+    try {
+      insertResult = await db.query(
+        `INSERT INTO Listening_History
+           (user_id, master_track_id, source_used, duration_listened_seconds,
+            occurrence_id, external_id, track_title, track_artists, artwork_url)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          req.user.user_id,
+          masterTrackId,
+          source,
+          duration,
+          occurrenceId,
+          externalId,
+          trackTitle,
+          trackArtists,
+          artworkUrl,
+        ]
+      );
+    } catch (insertErr) {
+      if (insertErr?.code === 'ER_DUP_ENTRY') {
+        const dupRows = await db.query(
+          `SELECT history_id, master_track_id, occurrence_id
+           FROM Listening_History
+           WHERE user_id = ? AND occurrence_id = ?
+           LIMIT 1`,
+          [req.user.user_id, occurrenceId]
+        );
+        if (dupRows.length) {
+          return res.status(200).json({
+            history_id: dupRows[0].history_id,
+            master_track_id: dupRows[0].master_track_id ?? null,
+            occurrence_id: dupRows[0].occurrence_id,
+            deduplicated: true,
+          });
+        }
+      }
+      throw insertErr;
+    }
+
+    try {
+      await db.getPool().query('CALL sp_recalculate_taste_profile(?)', [req.user.user_id]);
+    } catch {
+      // Taste profile refresh errors must never fail a succeeded history insert
+    }
+
+    return res.status(201).json({
+      history_id: insertResult.insertId,
+      master_track_id: masterTrackId,
+      occurrence_id: occurrenceId,
+      deduplicated: false,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/counts', optionalAuth, async (req, res, next) => {
+  try {
+    const result = await getTrackPlayCounts({
+      tracks: req.body?.tracks,
+      userId: req.user?.user_id || null,
+    });
+    return res.json(result);
   } catch (err) {
     next(err);
   }
@@ -51,19 +275,23 @@ router.get('/recent', requireAuth, async (req, res, next) => {
     const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 100);
     const recent = await db.query(
       `SELECT lh.history_id, lh.master_track_id, lh.source_used, lh.played_at,
-              lh.duration_listened_seconds, mt.title, mt.duration_seconds,
+              lh.duration_listened_seconds, lh.occurrence_id, lh.external_id,
+              COALESCE(mt.title, lh.track_title, 'Untitled Track') AS title,
+              mt.duration_seconds,
               g.genre_name,
-              GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
-              COALESCE(MAX(al.cover_art_url), MAX(mt.artwork_url)) AS cover_art_url
+              COALESCE(GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', '), lh.track_artists, '') AS artists,
+              COALESCE(MAX(al.cover_art_url), MAX(mt.artwork_url), lh.artwork_url) AS cover_art_url
        FROM Listening_History lh
-       INNER JOIN Master_Tracks mt ON mt.master_track_id = lh.master_track_id
+       LEFT JOIN Master_Tracks mt ON mt.master_track_id = lh.master_track_id
        LEFT JOIN Genres g ON g.genre_id = mt.genre_id
        LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
        LEFT JOIN Artists a ON a.artist_id = ta.artist_id
        LEFT JOIN Albums al ON al.album_id = mt.album_id
        WHERE lh.user_id = ?
        GROUP BY lh.history_id, lh.master_track_id, lh.source_used, lh.played_at,
-                lh.duration_listened_seconds, mt.title, mt.duration_seconds, g.genre_name
+                lh.duration_listened_seconds, lh.occurrence_id, lh.external_id,
+                mt.title, lh.track_title, mt.duration_seconds, g.genre_name,
+                lh.track_artists, lh.artwork_url
        ORDER BY lh.played_at DESC, lh.history_id DESC
        LIMIT ?`,
       [req.user.user_id, limit]

@@ -310,17 +310,78 @@ async function importProviderPlaylistPage(
         : (targetTitle || `${platform} Imported Playlist`).slice(0, 150);
     const externalPlaylistId = sourceType === 'playlist' ? playlistId : null;
     const playlistTitle = sourceTitle.slice(0, 150);
-    const [existingPl] = await connection.execute(
-      `SELECT playlist_id FROM Playlists
-       WHERE owner_id = ? AND title = ? AND playlist_type = 'Imported'
-       LIMIT 1`,
-      [userId, playlistTitle]
-    );
 
-    let omniPlaylistId;
-    if (existingPl.length) {
-      omniPlaylistId = existingPl[0].playlist_id;
-    } else {
+    // For authentic Spotify/YouTube playlist imports, match existing Playlist_Provider_Links
+    // by (user_id, platform, external_user_id, external_playlist_id) before title fallback,
+    // and avoid merging unrelated remote playlists by title collision.
+    let connectedExternalUserId = null;
+    let omniPlaylistId = null;
+    const supportsDriftLink =
+      sourceType === 'playlist' &&
+      Boolean(externalPlaylistId) &&
+      !String(externalPlaylistId).startsWith('__') &&
+      (platform === 'Spotify' || platform === 'YouTube');
+
+    if (supportsDriftLink) {
+      try {
+        const [connUserRows] = await connection.execute(
+          `SELECT external_user_id FROM Connected_Accounts WHERE user_id = ? AND platform_name = ? LIMIT 1`,
+          [userId, platform]
+        );
+        connectedExternalUserId = connUserRows[0]?.external_user_id || null;
+        if (connectedExternalUserId) {
+          const [linkedPlRows] = await connection.execute(
+            `SELECT ppl.playlist_id
+             FROM Playlist_Provider_Links ppl
+             INNER JOIN Playlists p ON p.playlist_id = ppl.playlist_id
+             WHERE ppl.user_id = ? AND ppl.platform = ? AND ppl.external_user_id = ? AND ppl.external_playlist_id = ?
+             LIMIT 1`,
+            [userId, platform, String(connectedExternalUserId), String(externalPlaylistId)]
+          );
+          if (linkedPlRows.length) {
+            omniPlaylistId = linkedPlRows[0].playlist_id;
+          }
+        }
+      } catch {
+        // Non-fatal fallback if Playlist_Provider_Links is unavailable in older schemas/mocks
+      }
+    }
+
+    if (!omniPlaylistId) {
+      const [existingPl] = await connection.execute(
+        `SELECT playlist_id FROM Playlists
+         WHERE owner_id = ? AND title = ? AND playlist_type = 'Imported'
+         LIMIT 1`,
+        [userId, playlistTitle]
+      );
+
+      if (existingPl.length) {
+        let collidesWithOtherRemote = false;
+        if (supportsDriftLink) {
+          try {
+            const [otherLinks] = await connection.execute(
+              `SELECT external_playlist_id FROM Playlist_Provider_Links
+               WHERE user_id = ? AND playlist_id = ? AND platform = ?
+               LIMIT 1`,
+              [userId, existingPl[0].playlist_id, platform]
+            );
+            if (
+              otherLinks.length &&
+              String(otherLinks[0].external_playlist_id) !== String(externalPlaylistId)
+            ) {
+              collidesWithOtherRemote = true;
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+        if (!collidesWithOtherRemote) {
+          omniPlaylistId = existingPl[0].playlist_id;
+        }
+      }
+    }
+
+    if (!omniPlaylistId) {
       const [plRes] = await connection.execute(
         `INSERT INTO Playlists (owner_id, title, description, playlist_type, is_public)
          VALUES (?, ?, ?, 'Imported', FALSE)`,
@@ -610,6 +671,64 @@ async function importProviderPlaylistPage(
       scheduleTrackGenreEnrichment(job.masterTrackId, job.metadata);
     }
     getSearchTrie(true).catch(() => {});
+
+    // Seed Playlist_Provider_Links on completed authentic playlist imports (non-fatal).
+    if (supportsDriftLink && !page.nextCursor && connectedExternalUserId) {
+      try {
+        const {
+          buildLocalPlaylistSnapshot,
+          fetchRemotePlaylistSnapshot,
+          upsertPlaylistProviderLink,
+        } = require('./playlistDriftService');
+        const localData = await buildLocalPlaylistSnapshot(omniPlaylistId, platform);
+        const isSinglePageImport = !cursor || cursor === '0';
+        let remoteSnapshot = null;
+        if (isSinglePageImport) {
+          let remoteTitle = playlistTitle;
+          let remoteDescription = '';
+          if (typeof adapter.getPlaylistMetadata === 'function') {
+            try {
+              const meta = await adapter.getPlaylistMetadata(accessToken, externalPlaylistId);
+              if (meta?.title) remoteTitle = meta.title;
+              if (typeof meta?.description === 'string') remoteDescription = meta.description;
+            } catch {
+              // Keep imported title and empty description when metadata endpoint is unavailable
+            }
+          }
+          remoteSnapshot = {
+            title: remoteTitle,
+            description: remoteDescription,
+            items: (page.items || []).filter((i) => i?.external_id).map((i) => String(i.external_id)),
+          };
+        } else {
+          try {
+            const fetched = await fetchRemotePlaylistSnapshot(
+              adapter,
+              accessToken,
+              platform,
+              externalPlaylistId
+            );
+            if (!fetched.partial && fetched.snapshot) {
+              remoteSnapshot = fetched.snapshot;
+            }
+          } catch {
+            // Leave remote_baseline NULL so drift reports 'unknown' instead of fabricating
+          }
+        }
+        await upsertPlaylistProviderLink({
+          userId,
+          playlistId: omniPlaylistId,
+          platform,
+          externalUserId: connectedExternalUserId,
+          externalPlaylistId,
+          localSnapshot: localData?.snapshot || null,
+          remoteSnapshot,
+        });
+      } catch {
+        // Non-fatal: drift link seeding must never break playlist imports or unit mocks
+      }
+    }
+
     await recordAuditLog({
       userId,
       action: 'provider_import_page',
@@ -1003,7 +1122,46 @@ async function exportOmniStreamPlaylist(userId, platform, omniPlaylistId, approv
     console.warn('[export-sync-log-error]', logErr.code || logErr.message);
   }
 
-  return {
+  // Seed Playlist_Provider_Links ONLY on complete export success (non-fatal).
+  if (status === 'Success' && externalPlaylistId) {
+    try {
+      const connRows = await db.query(
+        `SELECT external_user_id FROM Connected_Accounts WHERE user_id = ? AND platform_name = ? LIMIT 1`,
+        [userId, platform]
+      );
+      const externalUserId = connRows[0]?.external_user_id || null;
+      if (externalUserId) {
+        const {
+          upsertPlaylistProviderLink,
+          buildLocalPlaylistSnapshot,
+        } = require('./playlistDriftService');
+        const localData = await buildLocalPlaylistSnapshot(omniPlaylistId, platform).catch(() => null);
+        const fallbackLocalSnap = {
+          title: playlists[0].title || '',
+          description: '',
+          items: matchedEntries.map((entry) => `ext:${entry.external_id}`),
+        };
+        const remoteSnap = {
+          title: playlists[0].title || '',
+          description: '',
+          items: matchedEntries.map((entry) => String(entry.external_id)),
+        };
+        await upsertPlaylistProviderLink({
+          userId,
+          playlistId: omniPlaylistId,
+          platform,
+          externalUserId,
+          externalPlaylistId,
+          localSnapshot: localData?.snapshot || fallbackLocalSnap,
+          remoteSnapshot: remoteSnap,
+        });
+      }
+    } catch {
+      // Non-fatal: link seeding must never fail completed exports or strict unit mocks
+    }
+  }
+
+  const response = {
     status,
     external_playlist_id: externalPlaylistId,
     external_playlist_url: externalPlaylistUrl,
@@ -1017,10 +1175,16 @@ async function exportOmniStreamPlaylist(userId, platform, omniPlaylistId, approv
     retry_after_seconds: retryAfterSeconds,
     error_message: errorMessage,
   };
+  Object.defineProperty(response, '_exported_external_ids', {
+    value: matchedEntries.map((entry) => String(entry.external_id)),
+    enumerable: false,
+  });
+  return response;
 }
 
 module.exports = {
   getValidAccessToken,
+  hasRequiredExportScope,
   previewProviderPlaylistPage,
   importProviderPlaylistPage,
   exportOmniStreamPlaylist,

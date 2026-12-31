@@ -23,7 +23,7 @@ export default function ShellHeader({
   onAddToQueue,
   onRequestAddToPlaylist,
   onSaveToLibrary,
-  onSearchStateChange,
+  onSubmitSearch,
   onOpenFullSearch,
   auth,
   onOpenAuth,
@@ -112,11 +112,12 @@ export default function ShellHeader({
           onAddToQueue={onAddToQueue}
           onRequestAddToPlaylist={onRequestAddToPlaylist}
           onSaveToLibrary={onSaveToLibrary}
-          onSearchStateChange={onSearchStateChange}
+          onSubmitSearch={onSubmitSearch}
           onOpenFullSearch={onOpenFullSearch}
           onBrowseLibrary={() => onNavigate('library')}
           isLibraryActive={activeView === 'library'}
           token={auth?.token || ''}
+          userId={auth?.user?.user_id ?? null}
         />
       </div>
 

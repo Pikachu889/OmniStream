@@ -382,6 +382,39 @@
   justify-content: flex-end;
   gap: 0.35rem;
 }
+.dock-volume {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+.volume-slider {
+  width: 5.5rem;
+  height: 4px;
+  accent-color: var(--color-signal);
+  cursor: pointer;
+}
+.dock-spotify-vol-note {
+  font-size: 0.7rem;
+  color: var(--color-muted);
+  white-space: nowrap;
+  padding-inline: 0.35rem;
+}
+.np-playback-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+.np-volume-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+}
+.np-volume-row .volume-slider {
+  flex: 1 1 auto;
+  width: auto;
+}
 
 /* ----------------------------------------- Tablet & Mobile Panel Behavior */
 @media (max-width: 1023px) {
@@ -447,7 +480,9 @@
   .dock-transport {
     gap: 0.2rem;
   }
-  .dock-source-select {
+  .dock-source-select,
+  .dock-mode-btn,
+  .dock-like-btn {
     display: none;
   }
 }

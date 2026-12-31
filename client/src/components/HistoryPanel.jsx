@@ -47,16 +47,40 @@ export default function HistoryPanel({ open, onClose, token, onPlayTrack }) {
         {error && <div role="alert" className="alert alert-error mt-3">{error}</div>}
         {!loading && !error && history.length === 0 && <p className="field-hint mt-4">Your OmniStream plays will appear here after you listen to tracks from your library.</p>}
         <ol className="result-list mt-3">
-          {history.map((item) => (
-            <li key={item.history_id} className="items-center gap-2">
-              <TrackArtwork src={item.cover_art_url} title={item.title} artists={item.artists} size={38} />
-              <button type="button" className="track-title-btn min-w-0 flex-1 text-left" onClick={() => onPlayTrack(item)}>
-                <span className="block truncate">{item.title}</span>
-                <span className="field-hint block truncate">{item.artists || 'Unknown artist'} · {new Date(item.played_at).toLocaleString()} · {formatDuration(item.duration_listened_seconds)} listened</span>
-              </button>
-              <ProviderMark platform={item.source_used} showLabel={false} />
-            </li>
-          ))}
+          {history.map((item) => {
+            const title = item.title || item.track_title || 'Unknown track';
+            const artists = item.artists || item.track_artists || 'Unknown artist';
+            const artwork = item.cover_art_url || item.artwork_url;
+            const playable = item.master_track_id != null || (item.source_used && item.external_id);
+            const playbackTrack = item.master_track_id != null
+              ? item
+              : {
+                  _kind: 'live',
+                  provider: item.source_used,
+                  external_id: item.external_id,
+                  title,
+                  artists,
+                  artwork_url: artwork,
+                  playable: true,
+                };
+            return (
+              <li key={item.history_id} className="items-center gap-2">
+                <TrackArtwork src={artwork} title={title} artists={artists} size={38} />
+                <button
+                  type="button"
+                  className="track-title-btn min-w-0 flex-1 text-left"
+                  disabled={!playable}
+                  onClick={() => playable && onPlayTrack(playbackTrack)}
+                >
+                  <span className="block truncate">{title}</span>
+                  <span className="field-hint block truncate">
+                    {artists} · {new Date(item.played_at).toLocaleString()} · {formatDuration(item.duration_listened_seconds)} listened
+                  </span>
+                </button>
+                <ProviderMark platform={item.source_used} showLabel={false} />
+              </li>
+            );
+          })}
         </ol>
       </div>
     </Dialog>

@@ -336,3 +336,33 @@ select.field {
     padding-inline: 1rem;
   }
 }
+
+/* ----------------------------------------------------- Playlist Drift UI */
+.drift-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.drift-card {
+  border: 1px solid var(--color-line-strong);
+  border-radius: 8px;
+  background: var(--color-ink-deep);
+  padding: 0.9rem 1rem;
+}
+.drift-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+.drift-card-title {
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--color-paper);
+}
+.drift-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}

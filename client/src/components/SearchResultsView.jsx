@@ -3,8 +3,11 @@ import SearchBar from './SearchBar';
 import ProviderMark from './ui/ProviderMark';
 import TrackArtwork from './ui/TrackArtwork';
 import ContextMenu from './ui/ContextMenu';
-import { ListPlusIcon, PlayIcon, QueueIcon, SearchIcon } from './ui/Icons';
+import LikeButton from './ui/LikeButton';
+import TrackStatsBadge from './ui/TrackStatsBadge';
+import { AlbumIcon, ArtistIcon, ListPlusIcon, PlayIcon, QueueIcon, SearchIcon } from './ui/Icons';
 import { formatCount, formatDuration, formatMilliseconds } from '../lib/format';
+import { buildStatsKey } from '../lib/listeningOccurrence';
 
 const TABS = [
   { key: 'all', label: 'All' },
@@ -16,7 +19,9 @@ const TABS = [
 
 export default function SearchResultsView({
   searchState,
-  onSearchStateChange,
+  onSubmitSearch,
+  onLoadMore,
+  loadingMore = false,
   onPlayTrack,
   onPlayNext,
   onAddToQueue,
@@ -24,20 +29,60 @@ export default function SearchResultsView({
   onSaveToLibrary,
   onFocusSearch,
   token = '',
+  userId = null,
+  onRequireAuth,
+  onLikeError,
+  statsByKey = {},
 }) {
   const [providerTab, setProviderTab] = useState('all');
-  const { query, local_results = [], provider_results = [], provider_status = {}, loading, error } = searchState;
+  const {
+    query,
+    local_results = [],
+    provider_results = [],
+    groups = [],
+    artist_results = [],
+    album_results = [],
+    next_page_token = null,
+    provider_status = {},
+    loading,
+    error,
+  } = searchState;
 
-  const allItems = useMemo(
-    () => [...local_results, ...provider_results],
-    [local_results, provider_results]
-  );
+  const hasGroups = Array.isArray(groups) && groups.length > 0;
 
-  const visibleItems = useMemo(() => {
-    if (providerTab === 'all') return allItems;
-    if (providerTab === 'local') return local_results;
-    return provider_results.filter((item) => item.provider === providerTab);
-  }, [allItems, local_results, provider_results, providerTab]);
+  const displayRows = useMemo(() => {
+    if (hasGroups) {
+      return groups
+        .filter((group) => {
+          const sources = group.sources || [];
+          const primary = group.track;
+          if (providerTab === 'all') return true;
+          if (providerTab === 'local') {
+            return primary?._kind !== 'live' || sources.some((s) => (s?.provider || s?.platform) === 'Local_Upload' || s?.source_scope === 'local' || s?.source_scope === 'local_upload' || s?.source_type === 'local');
+          }
+          return (
+            primary?.provider === providerTab ||
+            sources.some((s) => (s?.provider || s?.platform) === providerTab)
+          );
+        })
+        .map((group) => ({
+          key: group.key,
+          track: group.track,
+          sources: group.sources || [],
+        }));
+    }
+    const items =
+      providerTab === 'all'
+        ? [...local_results, ...provider_results]
+        : providerTab === 'local'
+          ? local_results
+          : provider_results.filter((item) => item.provider === providerTab);
+    return items.map((item) => ({
+      key: item._kind === 'live' ? `${item.provider}:${item.external_id}` : `local:${item.master_track_id}`,
+      track: item,
+      sources: item._kind === 'live' ? [{ platform: item.provider, external_id: item.external_id, playable: item.playable }] : [],
+    }));
+  }, [hasGroups, groups, local_results, provider_results, providerTab]);
 
   const statusEntries = Object.entries(provider_status).filter(
     ([, status]) => status && status.status !== 'ok'
@@ -52,8 +97,9 @@ export default function SearchResultsView({
           onAddToQueue={onAddToQueue}
           onRequestAddToPlaylist={onRequestAddToPlaylist}
           onSaveToLibrary={onSaveToLibrary}
-          onSearchStateChange={onSearchStateChange}
+          onSubmitSearch={onSubmitSearch}
           token={token}
+          userId={userId}
           inputId="omni-search-mobile"
           initialQuery={query}
           inSearchView
@@ -87,7 +133,7 @@ export default function SearchResultsView({
               <p className="view-sub">
                 {loading
                   ? 'Searching local index and live services…'
-                  : `${formatCount(local_results.length)} in library · ${formatCount(provider_results.length)} across services`}
+                  : `${formatCount(local_results.length)} in library · ${formatCount(provider_results.length)} across services${hasGroups ? ` · ${formatCount(groups.length)} grouped` : ''}`}
               </p>
             </div>
           </header>
@@ -148,6 +194,66 @@ export default function SearchResultsView({
 
           {!loading && !error && (
             <>
+              {artist_results.length > 0 && (
+                <section className="search-entity-section mt-4" aria-label="Matching artists">
+                  <h2 className="search-entity-heading">Artists</h2>
+                  <div className="search-entity-row">
+                    {artist_results.slice(0, 6).map((artist) => (
+                      <button
+                        key={artist.name}
+                        type="button"
+                        className="search-entity-card"
+                        onClick={() => onSubmitSearch?.(artist.name)}
+                      >
+                        {artist.artwork_url ? (
+                          <TrackArtwork src={artist.artwork_url} title={artist.name} size={40} circle />
+                        ) : (
+                          <span className="search-entity-icon" aria-hidden="true">
+                            <ArtistIcon width={18} height={18} />
+                          </span>
+                        )}
+                        <span className="min-w-0 text-left">
+                          <span className="block truncate text-sm font-semibold">{artist.name}</span>
+                          <span className="block truncate text-xs text-muted">
+                            {formatCount(artist.track_count || 0)} track{Number(artist.track_count) === 1 ? '' : 's'}
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {album_results.length > 0 && (
+                <section className="search-entity-section mt-3" aria-label="Matching albums">
+                  <h2 className="search-entity-heading">Albums</h2>
+                  <div className="search-entity-row">
+                    {album_results.slice(0, 6).map((album) => (
+                      <button
+                        key={`${album.title}:${album.artist || ''}`}
+                        type="button"
+                        className="search-entity-card"
+                        onClick={() => onSubmitSearch?.(`${album.title} ${album.artist || ''}`.trim())}
+                      >
+                        {album.artwork_url ? (
+                          <TrackArtwork src={album.artwork_url} title={album.title} artists={album.artist} size={40} />
+                        ) : (
+                          <span className="search-entity-icon" aria-hidden="true">
+                            <AlbumIcon width={18} height={18} />
+                          </span>
+                        )}
+                        <span className="min-w-0 text-left">
+                          <span className="block truncate text-sm font-semibold">{album.title}</span>
+                          <span className="block truncate text-xs text-muted">
+                            {album.artist || 'Album'} · {formatCount(album.track_count || 0)} track{Number(album.track_count) === 1 ? '' : 's'}
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
               <div className="library-toolbar">
                 <div className="chip-row" role="tablist" aria-label="Filter results by source">
                   {TABS.map((tab) => (
@@ -165,14 +271,14 @@ export default function SearchResultsView({
                 </div>
               </div>
 
-              {visibleItems.length === 0 ? (
+              {displayRows.length === 0 ? (
                 <div className="state-block">
                   <h2 className="state-title">No results in this view</h2>
                   <p className="state-text">Try another source filter or broaden your search query.</p>
                 </div>
               ) : (
                 <div className="search-result-list">
-                  {visibleItems.map((item) => {
+                  {displayRows.map(({ key, track: item, sources }) => {
                     const isLive = item._kind === 'live';
                     const isLocalUpload =
                       !isLive &&
@@ -184,9 +290,13 @@ export default function SearchResultsView({
                     const duration = isLive
                       ? formatMilliseconds(item.duration_ms)
                       : formatDuration(item.duration_seconds);
-                    const key = isLive
-                      ? `${item.provider}:${item.external_id}`
-                      : `local:${item.master_track_id}`;
+                    const statsKey = buildStatsKey(item);
+                    const stats = statsKey ? statsByKey[statsKey] : null;
+                    const sourceProviders = [...new Map(
+                      sources
+                        .filter((s) => Boolean(s?.provider || s?.platform))
+                        .map((s) => [s.provider || s.platform, s])
+                    ).values()];
 
                     return (
                       <div key={key} className="search-result-row">
@@ -218,10 +328,33 @@ export default function SearchResultsView({
                             {item.genre_name ? ` · ${item.genre_name}` : ''}
                             {duration !== '0:00' ? ` · ${duration}` : ''}
                           </p>
+                          {stats && (
+                            <div className="mt-1">
+                              <TrackStatsBadge stats={stats} compact />
+                            </div>
+                          )}
                         </div>
 
                         <div className="search-result-provider">
-                          {isLive ? (
+                          {sourceProviders.length > 1 ? (
+                            <div className="flex flex-wrap items-center justify-end gap-1">
+                              {sourceProviders.map((src) => {
+                                const srcPlatform = src.provider || src.platform;
+                                return (
+                                  <button
+                                    key={srcPlatform}
+                                    type="button"
+                                    className="source-pill-btn"
+                                    title={`Play on ${srcPlatform}`}
+                                    onClick={() => onPlayTrack(src.track || item, srcPlatform)}
+                                  >
+                                    <ProviderMark platform={srcPlatform} showLabel={false} />
+                                    <span>{srcPlatform === 'Local_Upload' ? 'Upload' : srcPlatform}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : isLive ? (
                             <ProviderMark platform={item.provider} />
                           ) : (
                             <span className={`badge ${isLocalUpload ? 'badge-signal' : 'badge-muted'}`}>
@@ -231,6 +364,12 @@ export default function SearchResultsView({
                         </div>
 
                         <div className="flex items-center gap-1">
+                          <LikeButton
+                            track={item}
+                            authToken={token}
+                            onRequireAuth={onRequireAuth}
+                            onError={onLikeError}
+                          />
                           <button
                             type="button"
                             onClick={() => onPlayTrack(item)}
@@ -279,6 +418,20 @@ export default function SearchResultsView({
                       </div>
                     );
                   })}
+                </div>
+              )}
+
+              {next_page_token && onLoadMore && (
+                <div className="flex justify-center mt-5">
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={loadingMore}
+                    onClick={onLoadMore}
+                  >
+                    {loadingMore && <span className="spinner" aria-hidden="true" />}
+                    {loadingMore ? 'Loading more…' : 'Load more results'}
+                  </button>
                 </div>
               )}
             </>

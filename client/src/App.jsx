@@ -1,7 +1,10 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
+  fetchLikedTracks,
+  fetchListeningCounts,
   fetchPlaylistDetail,
+  fetchPlaylistDrift,
   fetchPlaylists,
   fetchSmartShuffle,
   fetchSavedTracks,
@@ -9,6 +12,7 @@ import {
   removeSavedTrack,
   removeTrackFromPlaylist,
   resolvePlaybackFallback,
+  resolveStrictPlayback,
   addTracksToPlaylistBatch,
   recordListeningHistory,
   addTrackToPlaylist,
@@ -21,6 +25,7 @@ import ShellHeader from './components/ShellHeader';
 import LibrarySidebar from './components/LibrarySidebar';
 import HomeView from './components/HomeView';
 import TrackList from './components/TrackList';
+import LikedSongsView from './components/LikedSongsView';
 import PlaylistView from './components/PlaylistView';
 import ArtistView from './components/ArtistView';
 import SearchResultsView from './components/SearchResultsView';
@@ -28,6 +33,7 @@ import AddToPlaylistDialog from './components/AddToPlaylistDialog';
 import NowPlayingPanel from './components/NowPlayingPanel';
 import AudioPlayer from './components/AudioPlayer';
 import ImportExportModal from './components/ImportExportModal';
+import PlaylistDriftModal from './components/PlaylistDriftModal';
 import BlendDialog from './components/BlendDialog';
 import CreatePlaylistDialog from './components/CreatePlaylistDialog';
 import UploadModal from './components/UploadModal';
@@ -41,6 +47,19 @@ import { buildArtistDiscographies } from './lib/artists';
 import { isPlayableArtistSearchResult } from './lib/artistSearch';
 import { apiErrorText } from './lib/providerMessages';
 import { useLocalUploadSrc } from './lib/useLocalUploadSrc';
+import { likesStore } from './lib/likes';
+import {
+  advanceOccurrenceProgress,
+  buildOccurrencePayload,
+  buildStatsKey,
+  createOccurrenceState,
+  generateOccurrenceId,
+} from './lib/listeningOccurrence';
+import {
+  isSameResolvedSource,
+  loadPlaybackSession,
+  savePlaybackSession,
+} from './lib/playbackSession';
 import {
   clearUpcomingQueue,
   enqueueLast,
@@ -48,7 +67,9 @@ import {
   playTrackImmediate,
   removeQueueEntry,
   replaceQueueWithTracks,
-  stepQueue,
+  restoreQueueEntries,
+  shuffleQueueEntries,
+  stepQueueWithOptions,
 } from './lib/queue';
 
 const AUTH_STORAGE_KEY = 'omnistream_auth';
@@ -86,6 +107,12 @@ export default function App() {
   const [auth, setAuth] = useState(() => loadStoredAuth());
   const currentUserId = auth?.user?.user_id || null;
   const authToken = auth?.token || '';
+  const accountEpochRef = useRef(0);
+  const prevAccountIdRef = useRef(currentUserId);
+  const currentUserIdRef = useRef(currentUserId);
+  currentUserIdRef.current = currentUserId;
+  const authTokenRef = useRef(authToken);
+  authTokenRef.current = authToken;
 
   // Navigation & layout history state
   const [navHistory, setNavHistory] = useState([{ view: 'home', playlistId: null, artistName: '' }]);
@@ -113,38 +140,94 @@ export default function App() {
   const playlistDetailSeqRef = useRef(0);
   const playlistMutationEpochRef = useRef(0);
 
-  // Search state synced from SearchBar for SearchResultsView
+  // Centralized full catalog search state & generation counter
   const [searchState, setSearchState] = useState({
     query: '',
     local_results: [],
     provider_results: [],
+    groups: [],
+    artist_results: [],
+    album_results: [],
+    next_page_token: null,
     provider_status: {},
     loading: false,
     error: '',
   });
+  const [searchLoadingMore, setSearchLoadingMore] = useState(false);
   const catalogSearchControllerRef = useRef(null);
+  const searchGenRef = useRef(0);
+
+  // Track stats (separate per-source counts, never summed)
+  const [statsByKey, setStatsByKey] = useState({});
+  const statsAbortRef = useRef(null);
+  const [noticeBanner, setNoticeBanner] = useState('');
+  const noticeTimerRef = useRef(0);
+
+  // Playlist drift detection state
+  const [driftState, setDriftState] = useState({ links: [], partial: false, checked: false });
+  const [driftOpen, setDriftOpen] = useState(false);
+  const driftAbortRef = useRef(null);
+  const driftCheckedKeyRef = useRef('');
+  const driftAutoOpenedKeyRef = useRef('');
 
   // Playback & client-side queue state
   const [activeTrack, setActiveTrack] = useState(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [stream, setStream] = useState(null);
+  const [sourceGeneration, setSourceGeneration] = useState(0);
+  const [repeatMode, setRepeatMode] = useState('off'); // 'off' | 'all' | 'one'
+  const [shuffle, setShuffle] = useState(false);
+  const [volume, setVolume] = useState(1);
+  const [positionSeconds, setPositionSeconds] = useState(0);
+  const [durationSeconds, setDurationSeconds] = useState(0);
+  const [pendingSeekSeconds, setPendingSeekSeconds] = useState(null);
+  const [replayToken, setReplayToken] = useState(0);
+  const [restoredPaused, setRestoredPaused] = useState(false);
+
   const playbackIdentity = `${activeTrack?._kind === 'live' ? activeTrack.external_id : activeTrack?.master_track_id || activeTrack?.title || ''}|${stream?.platform || ''}|${stream?.external_track_id || stream?.embed_url || ''}`;
   const playbackIdentityRef = useRef(playbackIdentity);
   playbackIdentityRef.current = playbackIdentity;
   const wantsAutoplayRef = useRef(false);
   const autoplayConfirmedRef = useRef(false);
   const suppressPauseIdentityRef = useRef(null);
-  const handleProviderPlaybackState = useCallback((playing, eventIdentity) => {
+  const lastResolvedRef = useRef(null);
+  const playbackContextRef = useRef(null);
+  const baseQueueRef = useRef(null);
+  const positionSecondsRef = useRef(0);
+  const durationSecondsRef = useRef(0);
+  const occurrenceRef = useRef(null);
+  const lastSessionWriteAtRef = useRef(0);
+  const hydratedAccountRef = useRef(null);
+  const pendingRestoreSeekRef = useRef(null);
+  const repeatModeRef = useRef(repeatMode);
+  repeatModeRef.current = repeatMode;
+  const shuffleRef = useRef(shuffle);
+  shuffleRef.current = shuffle;
+  const volumeRef = useRef(volume);
+  volumeRef.current = volume;
+
+  const showNotice = useCallback((message) => {
+    if (!message) return;
+    setNoticeBanner(String(message));
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => setNoticeBanner(''), 4200);
+  }, []);
+
+  useEffect(() => () => {
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+  }, []);
+
+  const handleProviderPlaybackState = useCallback((playing, eventIdentity, eventSourceGen) => {
+    if (eventSourceGen != null && eventSourceGen !== playSessionRef.current.sessionId) return;
     if (eventIdentity !== playbackIdentityRef.current) return;
-    // Spotify emits pause as a track ends, and that event can arrive after the
-    // queue has already moved on. Ignore pauses until the next embed confirms
-    // it actually started, otherwise Spotify -> Spotify and Spotify -> YouTube
-    // stay paused.
     if (!playing && wantsAutoplayRef.current && !autoplayConfirmedRef.current) return;
     if (!playing && suppressPauseIdentityRef.current != null && eventIdentity === suppressPauseIdentityRef.current) {
       return;
     }
-    if (playing) autoplayConfirmedRef.current = true;
+    if (playing) {
+      autoplayConfirmedRef.current = true;
+      setRestoredPaused(false);
+    }
     if (!playing) wantsAutoplayRef.current = false;
     setIsPlaying(playing);
   }, []);
@@ -165,6 +248,12 @@ export default function App() {
   activeTrackRef.current = activeTrack;
   const streamRef = useRef(stream);
   streamRef.current = stream;
+  const queueStateRef = useRef(queueState);
+  queueStateRef.current = queueState;
+  const preferredPlatformRef = useRef(preferredPlatform);
+  preferredPlatformRef.current = preferredPlatform;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
   const playSessionRef = useRef({
     sessionId: 0,
     excludedPlatforms: new Set(),
@@ -172,11 +261,15 @@ export default function App() {
     fallbackAbortController: null,
     streamAbortController: null,
     autoplay: false,
+    strict: false,
   });
 
   useEffect(() => () => {
     playSessionRef.current.fallbackAbortController?.abort();
     playSessionRef.current.streamAbortController?.abort();
+    catalogSearchControllerRef.current?.abort();
+    statsAbortRef.current?.abort();
+    driftAbortRef.current?.abort();
   }, []);
 
   // Modals
@@ -192,6 +285,17 @@ export default function App() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [matchReviewOpen, setMatchReviewOpen] = useState(false);
   const [playlistTrack, setPlaylistTrack] = useState(null);
+
+  const anyOtherModalOpen = Boolean(
+    authOpen ||
+    syncOpen ||
+    uploadOpen ||
+    blendOpen ||
+    createPlaylistOpen ||
+    matchReviewOpen ||
+    historyOpen ||
+    playlistTrack
+  );
 
   const { localAudioSrc, localNotice } = useLocalUploadSrc(activeTrack, stream, authToken);
 
@@ -244,67 +348,299 @@ export default function App() {
     [navIndex]
   );
 
+  const fetchStatsForTracks = useCallback(async (items = []) => {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const queries = [];
+    const seen = new Set();
+    for (const track of items) {
+      if (!track) continue;
+      const key = buildStatsKey(track);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      if (track.master_track_id != null) {
+        queries.push({ master_track_id: Number(track.master_track_id) });
+      } else if (track.provider && track.external_id) {
+        queries.push({ provider: String(track.provider), external_id: String(track.external_id) });
+      }
+      if (queries.length >= 50) break;
+    }
+    if (!queries.length) return;
+
+    const capturedEpoch = accountEpochRef.current;
+    statsAbortRef.current?.abort();
+    const controller = new AbortController();
+    statsAbortRef.current = controller;
+
+    try {
+      const data = await fetchListeningCounts(queries, authTokenRef.current, controller.signal);
+      if (controller.signal.aborted || capturedEpoch !== accountEpochRef.current) return;
+      const rows = data?.counts || [];
+      if (!rows.length) return;
+      setStatsByKey((prev) => {
+        const next = { ...prev };
+        for (const row of rows) {
+          if (row.master_track_id != null) next[`local:${row.master_track_id}`] = row;
+          if (row.provider && row.external_id) next[`live:${row.provider}:${row.external_id}`] = row;
+          if (row.key && row.master_track_id == null && !(row.provider && row.external_id)) next[row.key] = row;
+        }
+        return next;
+      });
+    } catch {
+      // Ignore silent stats errors
+    } finally {
+      if (statsAbortRef.current === controller) statsAbortRef.current = null;
+    }
+  }, []);
+
+  const persistCurrentSession = useCallback((userIdOverride) => {
+    const targetUserId = userIdOverride !== undefined ? userIdOverride : currentUserIdRef.current;
+    const qs = queueStateRef.current;
+    const currentUid = qs.queueIndex >= 0 && qs.queue[qs.queueIndex]
+      ? qs.queue[qs.queueIndex].uid
+      : null;
+    savePlaybackSession(targetUserId, {
+      v: 1,
+      savedAt: Date.now(),
+      queue: qs.queue,
+      currentUid,
+      activeTrack: activeTrackRef.current,
+      requestedPlatform: preferredPlatformRef.current,
+      lastResolved: lastResolvedRef.current,
+      positionSeconds: positionSecondsRef.current,
+      repeat: repeatModeRef.current,
+      shuffle: shuffleRef.current,
+      volume: volumeRef.current,
+      context: playbackContextRef.current,
+      occurrenceId: occurrenceRef.current?.occurrenceId || null,
+      measuredSeconds: occurrenceRef.current?.measuredSeconds || 0,
+    });
+    lastSessionWriteAtRef.current = Date.now();
+  }, []);
+
+  const abortAllInFlight = useCallback(() => {
+    playSessionRef.current.fallbackAbortController?.abort();
+    playSessionRef.current.streamAbortController?.abort();
+    playSessionRef.current.fallbackAbortController = null;
+    playSessionRef.current.streamAbortController = null;
+    playSessionRef.current.inFlight = false;
+    playSessionRef.current.sessionId += 1;
+    catalogSearchControllerRef.current?.abort();
+    catalogSearchControllerRef.current = null;
+    searchGenRef.current += 1;
+    statsAbortRef.current?.abort();
+    statsAbortRef.current = null;
+    driftAbortRef.current?.abort();
+    driftAbortRef.current = null;
+  }, []);
+
   const loadLibrary = useCallback(async (scope = libraryScope) => {
-    setTracksLoading(Boolean(authToken));
+    const capturedEpoch = accountEpochRef.current;
+    const token = authTokenRef.current;
+    setTracksLoading(Boolean(token));
     setTracksError('');
-    if (!authToken) {
+    if (!token) {
       setTracks([]);
       setTracksLoading(false);
       return;
     }
     try {
-      const data = await fetchSavedTracks(authToken, scope, 200);
-      setTracks(data.tracks || []);
+      const data = await fetchSavedTracks(token, scope, 200);
+      if (capturedEpoch !== accountEpochRef.current) return;
+      const list = data.tracks || [];
+      setTracks(list);
+      likesStore.hydrateFromTracks(list, token);
+      fetchStatsForTracks(list.slice(0, 50));
     } catch (err) {
-      setTracksError(err.message);
+      if (capturedEpoch === accountEpochRef.current) setTracksError(err.message);
     } finally {
-      setTracksLoading(false);
+      if (capturedEpoch === accountEpochRef.current) setTracksLoading(false);
     }
-  }, [authToken, libraryScope]);
+  }, [authToken, libraryScope, fetchStatsForTracks]);
 
   const loadPlaylists = useCallback(async ({ silent = false } = {}) => {
+    const capturedEpoch = accountEpochRef.current;
+    const token = authTokenRef.current;
     if (!silent) {
-      setPlaylistsLoading(Boolean(authToken));
+      setPlaylistsLoading(Boolean(token));
       setPlaylistsError('');
     }
-    if (!authToken) {
+    if (!token) {
       setPlaylists([]);
       setPlaylistsLoading(false);
       return;
     }
     try {
-      const data = await fetchPlaylists(authToken);
+      const data = await fetchPlaylists(token);
+      if (capturedEpoch !== accountEpochRef.current) return;
       setPlaylists(data.playlists || []);
     } catch (err) {
-      if (!silent) setPlaylistsError(err.message);
+      if (!silent && capturedEpoch === accountEpochRef.current) setPlaylistsError(err.message);
     } finally {
-      if (!silent) setPlaylistsLoading(false);
+      if (!silent && capturedEpoch === accountEpochRef.current) setPlaylistsLoading(false);
     }
   }, [authToken]);
 
+  const runDriftCheck = useCallback(async (force = false) => {
+    const token = authTokenRef.current;
+    const userId = currentUserIdRef.current;
+    if (!token || !userId) return;
+    const key = `${userId}:${accountEpochRef.current}`;
+    if (!force && driftCheckedKeyRef.current === key) return;
+    driftCheckedKeyRef.current = key;
+
+    const capturedEpoch = accountEpochRef.current;
+    driftAbortRef.current?.abort();
+    const controller = new AbortController();
+    driftAbortRef.current = controller;
+
+    try {
+      const data = await fetchPlaylistDrift(token, controller.signal);
+      if (controller.signal.aborted || capturedEpoch !== accountEpochRef.current) return;
+      setDriftState({
+        links: Array.isArray(data?.links) ? data.links : [],
+        partial: Boolean(data?.partial),
+        checked: true,
+      });
+    } catch {
+      if (controller.signal.aborted || capturedEpoch !== accountEpochRef.current) return;
+      setDriftState((prev) => ({ ...prev, checked: true }));
+    } finally {
+      if (driftAbortRef.current === controller) driftAbortRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
+    likesStore.setAccount(authToken, currentUserId);
     loadLibrary();
     loadPlaylists();
     fetchUsers()
       .then((d) => setUsers(d.users || []))
       .catch(() => {});
-  }, [loadLibrary, loadPlaylists]);
+
+    if (authToken && currentUserId) {
+      const capturedEpoch = accountEpochRef.current;
+      fetchLikedTracks(authToken, { limit: 1 })
+        .then((res) => {
+          if (capturedEpoch === accountEpochRef.current && typeof res?.total_count === 'number') {
+            likesStore.setTotalCount(res.total_count);
+          }
+        })
+        .catch(() => {});
+      runDriftCheck(false);
+    }
+  }, [authToken, currentUserId, loadLibrary, loadPlaylists, runDriftCheck]);
+
+  // Auto-open drift modal ONLY when unsuppressed drift exists and NO other modal is open
+  const unsuppressedDriftLinks = useMemo(
+    () => (driftState.links || []).filter((link) => link.status === 'drift' && !link.suppressed),
+    [driftState.links]
+  );
 
   useEffect(() => {
-    if (!authToken || !isPlaying || !activeTrack?.master_track_id || !stream?.platform) return undefined;
-    let listenedSeconds = 0;
-    const timer = window.setInterval(() => { listenedSeconds += 5; }, 5000);
+    if (!authToken || !currentUserId || !driftState.checked) return;
+    if (unsuppressedDriftLinks.length === 0) return;
+    if (anyOtherModalOpen) return;
+    const autoKey = `${currentUserId}:${accountEpochRef.current}:${unsuppressedDriftLinks.map((l) => `${l.link_id}:${l.revision || ''}`).join(',')}`;
+    if (driftAutoOpenedKeyRef.current === autoKey) return;
+    driftAutoOpenedKeyRef.current = autoKey;
+    setDriftOpen(true);
+  }, [authToken, currentUserId, driftState.checked, unsuppressedDriftLinks, anyOtherModalOpen]);
+
+  // Persist playback session on visibilitychange (hidden) and pagehide
+  useEffect(() => {
+    function handleFlush() {
+      if (hydratedAccountRef.current !== (currentUserIdRef.current ?? 'guest')) return;
+      persistCurrentSession();
+    }
+    function handleVisibility() {
+      if (document.visibilityState === 'hidden') handleFlush();
+    }
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handleFlush);
     return () => {
-      window.clearInterval(timer);
-      if (listenedSeconds > 0) {
-        recordListeningHistory({
-          master_track_id: activeTrack.master_track_id,
-          source_used: stream.platform,
-          duration_listened_seconds: listenedSeconds,
-        }, authToken).catch(() => {});
-      }
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handleFlush);
     };
-  }, [authToken, isPlaying, activeTrack?.master_track_id, stream?.platform]);
+  }, [persistCurrentSession]);
+
+  // Save session whenever durable playback preferences or queue change
+  useEffect(() => {
+    const scope = currentUserId ?? 'guest';
+    if (hydratedAccountRef.current !== scope) return;
+    persistCurrentSession();
+  }, [currentUserId, queueState, activeTrack, preferredPlatform, repeatMode, shuffle, volume, persistCurrentSession]);
+
+  const submitQualifiedOccurrence = useCallback((track, streamObj) => {
+    const token = authTokenRef.current;
+    const occ = occurrenceRef.current;
+    if (!token || !occ || occ.submitted || occ.submitting) return;
+    const payload = buildOccurrencePayload(occ, track, streamObj);
+    if (!payload) return;
+
+    const capturedEpoch = accountEpochRef.current;
+    const capturedOccId = occ.occurrenceId;
+    occ.submitting = true;
+
+    recordListeningHistory(payload, token)
+      .then(() => {
+        if (capturedEpoch !== accountEpochRef.current) return;
+        if (occurrenceRef.current?.occurrenceId === capturedOccId) {
+          occurrenceRef.current.submitted = true;
+          occurrenceRef.current.submitting = false;
+        }
+        if (track) fetchStatsForTracks([track]);
+      })
+      .catch(() => {
+        if (capturedEpoch !== accountEpochRef.current) return;
+        if (occurrenceRef.current?.occurrenceId === capturedOccId) {
+          occurrenceRef.current.submitting = false;
+        }
+      });
+  }, [fetchStatsForTracks]);
+
+  const handlePlaybackProgress = useCallback((info = {}) => {
+    const {
+      positionSeconds: nextPos,
+      durationSeconds: nextDur,
+      sourceGeneration: eventGen,
+      isPreview = false,
+    } = info;
+    if (eventGen != null && eventGen !== playSessionRef.current.sessionId) return;
+    if (Number.isFinite(Number(nextPos)) && Number(nextPos) >= 0) {
+      const pos = Number(nextPos);
+      positionSecondsRef.current = pos;
+      setPositionSeconds(pos);
+    }
+    if (Number.isFinite(Number(nextDur)) && Number(nextDur) > 0) {
+      const dur = Number(nextDur);
+      durationSecondsRef.current = dur;
+      setDurationSeconds(dur);
+    }
+
+    const occ = occurrenceRef.current;
+    if (occ) {
+      const res = advanceOccurrenceProgress(occ, {
+        positionSeconds: nextPos,
+        durationSeconds: nextDur,
+        isPlaying: typeof info.adapterPlaying === 'boolean' ? info.adapterPlaying : false,
+        isPreview,
+      });
+      occurrenceRef.current = res.state;
+      if (res.qualified && authTokenRef.current && !res.state.submitted && !res.state.submitting) {
+        submitQualifiedOccurrence(activeTrackRef.current, streamRef.current);
+      }
+    }
+
+    if (Date.now() - lastSessionWriteAtRef.current >= 5000) {
+      persistCurrentSession();
+    }
+  }, [persistCurrentSession, submitQualifiedOccurrence]);
+
+  const handleSeekApplied = useCallback((eventGen) => {
+    if (eventGen != null && eventGen !== playSessionRef.current.sessionId) return;
+    pendingRestoreSeekRef.current = null;
+    setPendingSeekSeconds(null);
+  }, []);
 
   const fetchDetailForId = useCallback(
     async (playlistId) => {
@@ -325,6 +661,11 @@ export default function App() {
           return;
         }
         setPlaylistDetail(detail);
+        const plTracks = detail?.tracks || [];
+        if (plTracks.length) {
+          likesStore.hydrateFromTracks(plTracks, authToken);
+          fetchStatsForTracks(plTracks.slice(0, 50));
+        }
       } catch (err) {
         if (
           reqSeq !== playlistDetailSeqRef.current ||
@@ -409,10 +750,77 @@ export default function App() {
     return { sources, duration };
   }, [tracks]);
 
-  function handleAuthenticated(data, isNewAccount = false) {
+  function resetAccountScopedState(nextUserId) {
+    // Save outgoing account's playback session before clearing
+    if (hydratedAccountRef.current !== null && hydratedAccountRef.current === (prevAccountIdRef.current ?? 'guest')) {
+      persistCurrentSession(prevAccountIdRef.current);
+    }
+    abortAllInFlight();
+    accountEpochRef.current += 1;
+    playlistDetailSeqRef.current += 1;
+    playlistMutationEpochRef.current += 1;
+    driftCheckedKeyRef.current = '';
+    driftAutoOpenedKeyRef.current = '';
+    hydratedAccountRef.current = null;
+    prevAccountIdRef.current = nextUserId;
+
     setTracks([]);
     setPlaylists([]);
+    setPlaylistDetail(null);
+    setPlaylistDetailError('');
+    setPlaylistActionError('');
+    setRemovingTrackIds(new Set());
+    setCreatePlaylistOpen(false);
     setLibraryScope('saved');
+    setTrackSources([]);
+    setPlaylistTrack(null);
+    setStatsByKey({});
+    setDriftState({ links: [], partial: false, checked: false });
+    setDriftOpen(false);
+    setSearchState({
+      query: '',
+      local_results: [],
+      provider_results: [],
+      groups: [],
+      artist_results: [],
+      album_results: [],
+      next_page_token: null,
+      provider_status: {},
+      loading: false,
+      error: '',
+    });
+    setSearchLoadingMore(false);
+
+    // Clear in-memory playback completely (never leak across accounts!)
+    wantsAutoplayRef.current = false;
+    autoplayConfirmedRef.current = false;
+    suppressPauseIdentityRef.current = null;
+    lastResolvedRef.current = null;
+    playbackContextRef.current = null;
+    baseQueueRef.current = null;
+    pendingRestoreSeekRef.current = null;
+    occurrenceRef.current = null;
+    positionSecondsRef.current = 0;
+    durationSecondsRef.current = 0;
+    setIsPlaying(false);
+    setActiveTrack(null);
+    setStream(null);
+    setStreamError('');
+    setStreamLoading(false);
+    setFallbackLoading(false);
+    setFallbackExhausted(null);
+    setPreferredPlatform('');
+    setQueueState({ queue: [], queueIndex: -1 });
+    setPlayHistory([]);
+    setPositionSeconds(0);
+    setDurationSeconds(0);
+    setPendingSeekSeconds(null);
+    setRestoredPaused(false);
+  }
+
+  function handleAuthenticated(data, isNewAccount = false) {
+    const nextUserId = data?.user?.user_id || null;
+    resetAccountScopedState(nextUserId);
     setAuth(data);
     try {
       localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(data));
@@ -427,25 +835,13 @@ export default function App() {
   }
 
   function handleSignOut() {
-    playlistDetailSeqRef.current += 1;
-    playlistMutationEpochRef.current += 1;
-    setTracks([]);
-    setPlaylists([]);
-    setPlaylistDetail(null);
-    setPlaylistDetailError('');
-    setPlaylistActionError('');
-    setRemovingTrackIds(new Set());
-    setCreatePlaylistOpen(false);
-    setLibraryScope('saved');
-    setTrackSources([]);
+    resetAccountScopedState(null);
     setAuth(null);
-    setPlaylistTrack(null);
     try {
       localStorage.removeItem(AUTH_STORAGE_KEY);
     } catch {
       // Ignore storage errors
     }
-
   }
 
   function handleProfileUpdated(profile) {
@@ -569,6 +965,11 @@ export default function App() {
           return;
         }
 
+        lastResolvedRef.current = {
+          platform: resolved.platform || '',
+          externalTrackId: resolved.external_track_id != null ? String(resolved.external_track_id) : '',
+          sourceId: resolved.source_id != null ? String(resolved.source_id) : '',
+        };
         if (session.autoplay) {
           wantsAutoplayRef.current = true;
           autoplayConfirmedRef.current = false;
@@ -615,14 +1016,24 @@ export default function App() {
   );
 
   const resolveAndPlay = useCallback(
-    async (track, platformOverride, autoplay = false) => {
+    async (track, platformOverride, autoplay = false, options = {}) => {
       if (!track) return;
+      const {
+        keepOccurrence = false,
+        preservePosition = false,
+        restoreSessionData = null,
+        openPanel = true,
+      } = options;
 
       // Cancel any in-flight stream or fallback requests from the previous selection.
       playSessionRef.current.fallbackAbortController?.abort();
       playSessionRef.current.streamAbortController?.abort();
       const streamController = new AbortController();
       const sessionId = playSessionRef.current.sessionId + 1;
+      const platformToUse =
+        platformOverride !== undefined ? platformOverride : preferredPlatformRef.current;
+      const isStrictManual = Boolean(platformToUse);
+
       playSessionRef.current = {
         sessionId,
         excludedPlatforms: new Set(),
@@ -630,13 +1041,47 @@ export default function App() {
         fallbackAbortController: null,
         streamAbortController: streamController,
         autoplay,
+        strict: isStrictManual,
       };
+      setSourceGeneration(sessionId);
 
-      setRightPanelMode((prev) => (prev === 'closed' ? 'now-playing' : prev));
+      // Separate occurrenceId (same across pause/fallback/switch/hydrate) from sourceGeneration (new on every attempt)
+      if (restoreSessionData) {
+        occurrenceRef.current = createOccurrenceState({
+          occurrenceId: restoreSessionData.occurrenceId || generateOccurrenceId(),
+          measuredSeconds: restoreSessionData.measuredSeconds || 0,
+          track,
+        });
+      } else if (!keepOccurrence || !occurrenceRef.current) {
+        occurrenceRef.current = createOccurrenceState({
+          occurrenceId: generateOccurrenceId(),
+          measuredSeconds: 0,
+          track,
+        });
+      } else {
+        occurrenceRef.current = {
+          ...occurrenceRef.current,
+          lastPositionSeconds: null,
+        };
+      }
+
+      if (!preservePosition && !restoreSessionData) {
+        positionSecondsRef.current = 0;
+        durationSecondsRef.current = 0;
+        setPositionSeconds(0);
+        setDurationSeconds(0);
+        pendingRestoreSeekRef.current = null;
+        setPendingSeekSeconds(null);
+      }
+
+      if (openPanel) {
+        setRightPanelMode((prev) => (prev === 'closed' ? 'now-playing' : prev));
+      }
       if (autoplay) {
         wantsAutoplayRef.current = true;
         autoplayConfirmedRef.current = false;
         suppressPauseIdentityRef.current = playbackIdentityRef.current;
+        setRestoredPaused(false);
       } else {
         wantsAutoplayRef.current = false;
         autoplayConfirmedRef.current = false;
@@ -646,19 +1091,132 @@ export default function App() {
       setFallbackLoading(false);
       setFallbackExhausted(null);
 
+      // Hydrate like & stats for active track
+      const currentToken = authTokenRef.current;
+      if (currentToken) {
+        likesStore.hydrateFromTracks([track], currentToken);
+      }
+      fetchStatsForTracks([track]);
+
+      const applyRestoreSeekIfEligible = (resolved) => {
+        const pending = pendingRestoreSeekRef.current;
+        if (!pending || !resolved) return;
+        const reliableSeekAdapter = ['Local_Upload', 'YouTube', 'SoundCloud'].includes(resolved.platform);
+        if (reliableSeekAdapter && isSameResolvedSource(pending.lastResolved, resolved) && pending.positionSeconds > 1) {
+          setPendingSeekSeconds(pending.positionSeconds);
+        } else {
+          pendingRestoreSeekRef.current = null;
+          setPendingSeekSeconds(null);
+        }
+      };
+
       if (track._kind === 'live') {
+        const rawSources = Array.isArray(track.sources) && track.sources.length > 0
+          ? track.sources
+          : [{
+              platform: track.provider,
+              external_track_id: track.external_id,
+              canonical_url: track.canonical_url,
+              embed_url: track.embed_url,
+              playable: track.playable !== false,
+            }];
+        const availableLiveSources = [...new Map(
+          rawSources
+            .map((s) => ({
+              platform: s?.provider || s?.platform || '',
+              external_track_id: s?.external_id || s?.external_track_id || '',
+              canonical_url: s?.canonical_url || null,
+              embed_url: s?.embed_url || null,
+              is_available: s?.playable !== false && s?.is_available !== false && s?.is_available !== 0,
+            }))
+            .filter((s) => Boolean(s.platform))
+            .map((s) => [s.platform, s])
+        ).values()];
+
         setActiveTrack(track);
-        setTrackSources([{
-          platform: track.provider,
-          external_track_id: track.external_id,
-          canonical_url: track.canonical_url,
-          is_available: track.playable !== false,
-        }]);
+        setTrackSources(availableLiveSources);
         setStreamLoading(false);
         setStreamError('');
 
+        // Strict manual selection: use an exact known source from the group if present, else resolve on that provider
+        if (isStrictManual) {
+          const matchedSource = availableLiveSources.find(
+            (s) => s.platform === platformToUse && s.is_available && s.embed_url
+          );
+          if (matchedSource) {
+            playSessionRef.current.excludedPlatforms.add(matchedSource.platform);
+            const directGroupStream = {
+              platform: matchedSource.platform,
+              external_track_id: matchedSource.external_track_id,
+              stream_uri: matchedSource.canonical_url,
+              canonical_url: matchedSource.canonical_url,
+              embed_url: matchedSource.embed_url,
+              embed_valid: true,
+              fallback_triggered: false,
+              cached: false,
+            };
+            lastResolvedRef.current = {
+              platform: directGroupStream.platform,
+              externalTrackId: directGroupStream.external_track_id != null ? String(directGroupStream.external_track_id) : '',
+              sourceId: '',
+            };
+            applyRestoreSeekIfEligible(directGroupStream);
+            setStream(directGroupStream);
+            return;
+          }
+        }
+
+        if (isStrictManual && platformToUse !== track.provider) {
+          setStreamLoading(true);
+          try {
+            const payload = {
+              track: {
+                title: track.title,
+                artists: Array.isArray(track.artists)
+                  ? track.artists
+                  : String(track.artists || '').split(',').map((p) => p.trim()).filter(Boolean),
+                duration_ms:
+                  Number(track.duration_ms) ||
+                  (Number(track.duration_seconds) ? Math.round(Number(track.duration_seconds) * 1000) : 0),
+                ...(track.isrc ? { isrc: track.isrc } : {}),
+              },
+              platform: platformToUse,
+            };
+            const resolved = await resolveStrictPlayback(payload, currentToken, streamController.signal);
+            if (streamController.signal.aborted || playSessionRef.current.sessionId !== sessionId) return;
+            const isLocal = resolved?.platform === 'Local_Upload';
+            if (!resolved || (!isLocal && (!resolved.embed_url || resolved.embed_valid === false))) {
+              throw new Error(`Requested source (${platformToUse}) is unavailable for this track.`);
+            }
+            lastResolvedRef.current = {
+              platform: resolved.platform || '',
+              externalTrackId: resolved.external_track_id != null ? String(resolved.external_track_id) : '',
+              sourceId: resolved.source_id != null ? String(resolved.source_id) : '',
+            };
+            applyRestoreSeekIfEligible(resolved);
+            setStream(resolved);
+          } catch (err) {
+            if (err?.name === 'AbortError' || streamController.signal.aborted || playSessionRef.current.sessionId !== sessionId) return;
+            wantsAutoplayRef.current = false;
+            autoplayConfirmedRef.current = false;
+            setIsPlaying(false);
+            setStream(null);
+            setStreamError(err.message || `Requested source (${platformToUse}) is unavailable.`);
+          } finally {
+            if (playSessionRef.current.sessionId === sessionId) setStreamLoading(false);
+          }
+          return;
+        }
+
         if (track.playable === false || !track.embed_url) {
           setStream(null);
+          if (isStrictManual) {
+            wantsAutoplayRef.current = false;
+            autoplayConfirmedRef.current = false;
+            setIsPlaying(false);
+            setStreamError(`Requested source (${platformToUse}) is unavailable for this track.`);
+            return;
+          }
           triggerPlaybackFallback(track, track.provider, track.external_id, 'source_unavailable', {
             sessionId,
             fallbackOpenUrl: track.canonical_url,
@@ -667,7 +1225,7 @@ export default function App() {
         }
 
         playSessionRef.current.excludedPlatforms.add(track.provider);
-        setStream({
+        const directStream = {
           platform: track.provider,
           external_track_id: track.external_id,
           stream_uri: track.canonical_url,
@@ -676,19 +1234,24 @@ export default function App() {
           embed_valid: true,
           fallback_triggered: false,
           cached: false,
-        });
+        };
+        lastResolvedRef.current = {
+          platform: directStream.platform,
+          externalTrackId: directStream.external_track_id != null ? String(directStream.external_track_id) : '',
+          sourceId: '',
+        };
+        applyRestoreSeekIfEligible(directStream);
+        setStream(directStream);
         return;
       }
 
-      const platformToUse =
-        platformOverride !== undefined ? platformOverride : preferredPlatform;
       setActiveTrack(track);
       setTrackSources([]);
       setStreamLoading(true);
       setStreamError('');
       try {
-        if (authToken && track.master_track_id) {
-          fetchTrackSources(track.master_track_id, authToken)
+        if (currentToken && track.master_track_id) {
+          fetchTrackSources(track.master_track_id, currentToken)
             .then((sourceData) => {
               if (playSessionRef.current.sessionId === sessionId) {
                 setTrackSources(sourceData.sources || []);
@@ -699,7 +1262,8 @@ export default function App() {
         const resolved = await fetchTrackStream(
           track.master_track_id,
           platformToUse,
-          streamController.signal
+          streamController.signal,
+          { strict: isStrictManual, token: currentToken }
         );
         if (streamController.signal.aborted || playSessionRef.current.sessionId !== sessionId) return;
 
@@ -707,6 +1271,13 @@ export default function App() {
         if (!isLocal && !track.is_demo && (!resolved?.embed_url || resolved?.embed_valid === false)) {
           setStream(null);
           setStreamLoading(false);
+          if (isStrictManual) {
+            wantsAutoplayRef.current = false;
+            autoplayConfirmedRef.current = false;
+            setIsPlaying(false);
+            setStreamError(`Requested source (${platformToUse.replace('_', ' ')}) is unavailable for this track.`);
+            return;
+          }
           triggerPlaybackFallback(
             track,
             resolved?.platform || platformToUse || '',
@@ -723,6 +1294,12 @@ export default function App() {
         if (resolved?.platform) {
           playSessionRef.current.excludedPlatforms.add(resolved.platform);
         }
+        lastResolvedRef.current = {
+          platform: resolved?.platform || '',
+          externalTrackId: resolved?.external_track_id != null ? String(resolved.external_track_id) : '',
+          sourceId: resolved?.source_id != null ? String(resolved.source_id) : '',
+        };
+        applyRestoreSeekIfEligible(resolved);
         setStream(resolved);
       } catch (err) {
         if (
@@ -730,6 +1307,14 @@ export default function App() {
           streamController.signal.aborted ||
           playSessionRef.current.sessionId !== sessionId
         ) {
+          return;
+        }
+        if (isStrictManual) {
+          wantsAutoplayRef.current = false;
+          autoplayConfirmedRef.current = false;
+          setIsPlaying(false);
+          setStream(null);
+          setStreamError(err.message || `Requested source (${platformToUse.replace('_', ' ')}) is unavailable.`);
           return;
         }
         if (!track.is_demo && (
@@ -757,16 +1342,78 @@ export default function App() {
         }
       }
     },
-    [preferredPlatform, authToken, triggerPlaybackFallback]
+    [triggerPlaybackFallback, fetchStatsForTracks]
   );
+
+  // Hydrate account-scoped playback session (always PAUSED under browser autoplay rules)
+  useEffect(() => {
+    const scope = currentUserId ?? 'guest';
+    if (hydratedAccountRef.current === scope) return;
+    hydratedAccountRef.current = scope;
+    prevAccountIdRef.current = currentUserId;
+
+    const session = loadPlaybackSession(currentUserId);
+    if (!session) return;
+
+    setRepeatMode(session.repeat || 'off');
+    setShuffle(Boolean(session.shuffle));
+    setVolume(typeof session.volume === 'number' ? session.volume : 1);
+    setPreferredPlatform(session.requestedPlatform || '');
+    preferredPlatformRef.current = session.requestedPlatform || '';
+    playbackContextRef.current = session.context || null;
+
+    const restored = restoreQueueEntries(session.queue || [], session.currentUid);
+    setQueueState({ queue: restored.queue, queueIndex: restored.queueIndex });
+    if (session.shuffle) {
+      baseQueueRef.current = restored.queue;
+    }
+
+    const trackToRestore = session.activeTrack || restored.activeTrack;
+    if (trackToRestore) {
+      lastResolvedRef.current = session.lastResolved || null;
+      positionSecondsRef.current = session.positionSeconds || 0;
+      setPositionSeconds(session.positionSeconds || 0);
+      setRestoredPaused(true);
+      if (session.positionSeconds > 1 && session.lastResolved) {
+        pendingRestoreSeekRef.current = {
+          lastResolved: session.lastResolved,
+          positionSeconds: session.positionSeconds,
+        };
+      }
+      resolveAndPlay(trackToRestore, session.requestedPlatform || '', false, {
+        keepOccurrence: true,
+        preservePosition: true,
+        restoreSessionData: {
+          occurrenceId: session.occurrenceId,
+          measuredSeconds: session.measuredSeconds || 0,
+        },
+        openPanel: false,
+      });
+    }
+  }, [currentUserId, resolveAndPlay]);
 
   const handleEmbedFailure = useCallback(
     (reason, details = {}) => {
+      if (details.sourceGeneration != null && details.sourceGeneration !== playSessionRef.current.sessionId) {
+        return;
+      }
       if (!details.playbackIdentity || details.playbackIdentity !== playbackIdentityRef.current) {
         return;
       }
       const track = activeTrackRef.current;
       if (!track) return;
+      // NEVER auto-fallback when user manually locked a platform
+      if (playSessionRef.current.strict || preferredPlatformRef.current) {
+        wantsAutoplayRef.current = false;
+        autoplayConfirmedRef.current = false;
+        setIsPlaying(false);
+        setStream(null);
+        setStreamError(
+          details.message ||
+          `Requested source (${details.platform || preferredPlatformRef.current}) could not be loaded.`
+        );
+        return;
+      }
       triggerPlaybackFallback(
         track,
         details.platform || streamRef.current?.platform || '',
@@ -783,22 +1430,50 @@ export default function App() {
 
   const handleRetryPlayback = useCallback(() => {
     if (!activeTrack) return;
-    resolveAndPlay(activeTrack, preferredPlatform, true);
+    resolveAndPlay(activeTrack, preferredPlatform, true, { keepOccurrence: true });
   }, [activeTrack, preferredPlatform, resolveAndPlay]);
 
-  function handlePlayTrackDirect(track) {
+  function handlePlayTrackDirect(track, platformOverride) {
     if (!track) return;
+    if (platformOverride !== undefined) {
+      setPreferredPlatform(platformOverride);
+      preferredPlatformRef.current = platformOverride;
+    }
+    baseQueueRef.current = null;
     setPlayHistory([]);
     setQueueState((prev) => playTrackImmediate(prev, track));
-    resolveAndPlay(track, undefined, true);
+    resolveAndPlay(track, platformOverride, true, { keepOccurrence: false });
   }
 
-  function handlePlayAll(trackList) {
+  function handlePlayAll(trackList, context = null) {
     const next = replaceQueueWithTracks(trackList, 0);
+    if (context) playbackContextRef.current = context;
+    baseQueueRef.current = next.queue;
     setPlayHistory([]);
+    if (shuffle && next.queue.length > 1) {
+      const shuffled = shuffleQueueEntries({ queue: next.queue, queueIndex: next.queueIndex });
+      setQueueState(shuffled);
+      if (shuffled.queue[0]?.track) {
+        resolveAndPlay(shuffled.queue[0].track, undefined, true, { keepOccurrence: false });
+      }
+      return;
+    }
     setQueueState({ queue: next.queue, queueIndex: next.queueIndex });
     if (next.activeTrack) {
-      resolveAndPlay(next.activeTrack, undefined, true);
+      resolveAndPlay(next.activeTrack, undefined, true, { keepOccurrence: false });
+    }
+  }
+
+  function handlePlayAllShuffled(trackList, context = null) {
+    const next = replaceQueueWithTracks(trackList, 0);
+    if (context) playbackContextRef.current = context;
+    baseQueueRef.current = next.queue;
+    setShuffle(true);
+    setPlayHistory([]);
+    const shuffled = shuffleQueueEntries({ queue: next.queue, queueIndex: -1 });
+    setQueueState({ queue: shuffled.queue, queueIndex: shuffled.queue.length ? 0 : -1 });
+    if (shuffled.queue[0]?.track) {
+      resolveAndPlay(shuffled.queue[0].track, undefined, true, { keepOccurrence: false });
     }
   }
 
@@ -1002,9 +1677,23 @@ export default function App() {
     resolveAndPlay(entry.track, undefined, true);
   }
 
-  function handleStepQueue(delta, autoplay = true) {
-    if (delta < 0 && playHistory.length === 0 && queueState.queueIndex <= 0) return;
-    if (delta < 0 && playHistory.length > 0) {
+  function handleStepQueue(delta, autoplay = true, isAutoAdvance = false) {
+    if (isAutoAdvance && repeatModeRef.current === 'one' && activeTrackRef.current) {
+      occurrenceRef.current = createOccurrenceState({
+        occurrenceId: generateOccurrenceId(),
+        measuredSeconds: 0,
+        track: activeTrackRef.current,
+        stream: streamRef.current,
+      });
+      positionSecondsRef.current = 0;
+      setPositionSeconds(0);
+      setReplayToken((t) => t + 1);
+      setIsPlaying(true);
+      return;
+    }
+
+    if (delta < 0 && repeatModeRef.current !== 'all' && playHistory.length === 0 && queueState.queueIndex <= 0) return;
+    if (delta < 0 && repeatModeRef.current !== 'all' && !shuffleRef.current && playHistory.length > 0) {
       const previousTrack = playHistory[playHistory.length - 1];
       const restored = replaceQueueWithTracks(
         [previousTrack, ...queueState.queue.map((entry) => entry.track)],
@@ -1012,17 +1701,48 @@ export default function App() {
       );
       setPlayHistory((prev) => prev.slice(0, -1));
       setQueueState({ queue: restored.queue, queueIndex: 0 });
-      resolveAndPlay(previousTrack, undefined, true);
+      resolveAndPlay(previousTrack, undefined, true, { keepOccurrence: false });
       return;
     }
 
-    const target = stepQueue(queueState, delta);
+    const target = stepQueueWithOptions(queueState, delta, {
+      repeat: repeatModeRef.current,
+      shuffle: shuffleRef.current,
+      isAutoAdvance,
+    });
     if (!target) return;
     if (delta > 0 && activeTrack) {
       setPlayHistory((prev) => [...prev, activeTrack].slice(-50));
     }
     setQueueState({ queue: target.queue, queueIndex: target.queueIndex });
-    resolveAndPlay(target.track, undefined, autoplay);
+    resolveAndPlay(target.track, undefined, autoplay, { keepOccurrence: false });
+  }
+
+  function handleCycleRepeat() {
+    setRepeatMode((prev) => {
+      if (prev === 'off') return 'all';
+      if (prev === 'all') return 'one';
+      return 'off';
+    });
+  }
+
+  function handleToggleShuffle() {
+    setShuffle((prev) => {
+      const next = !prev;
+      if (next) {
+        baseQueueRef.current = queueStateRef.current.queue;
+        setQueueState((qs) => shuffleQueueEntries(qs));
+      } else if (baseQueueRef.current && baseQueueRef.current.length > 0) {
+        const currentUid = queueStateRef.current.queueIndex >= 0
+          ? queueStateRef.current.queue[queueStateRef.current.queueIndex]?.uid
+          : null;
+        const base = baseQueueRef.current;
+        const idx = currentUid ? base.findIndex((e) => e.uid === currentUid) : -1;
+        setQueueState({ queue: base, queueIndex: idx >= 0 ? idx : (base.length ? 0 : -1) });
+        baseQueueRef.current = null;
+      }
+      return next;
+    });
   }
 
   function togglePlayback() {
@@ -1031,6 +1751,8 @@ export default function App() {
       if (playing) {
         wantsAutoplayRef.current = false;
         suppressPauseIdentityRef.current = null;
+      } else {
+        setRestoredPaused(false);
       }
       return !playing;
     });
@@ -1038,17 +1760,25 @@ export default function App() {
 
   function handleRemoveQueueEntry(uid) {
     setQueueState((prev) => removeQueueEntry(prev, uid));
+    if (baseQueueRef.current) {
+      baseQueueRef.current = baseQueueRef.current.filter((e) => e.uid !== uid);
+    }
   }
 
   function handleClearQueue() {
     setQueueState((prev) => clearUpcomingQueue(prev));
+    baseQueueRef.current = null;
   }
 
   function handleChangePlatform(nextPlatform) {
     setPreferredPlatform(nextPlatform);
+    preferredPlatformRef.current = nextPlatform;
     if (activeTrack) {
-      // Resolve the new source without dropping current playback; keep paused tracks paused.
-      resolveAndPlay(activeTrack, nextPlatform, isPlaying);
+      // Preserve occurrenceId and position when switching source on the same track
+      resolveAndPlay(activeTrack, nextPlatform, isPlaying, {
+        keepOccurrence: true,
+        preservePosition: true,
+      });
     }
   }
 
@@ -1136,6 +1866,126 @@ export default function App() {
     setAuthOpen(true);
   }
 
+  const handleFullSearch = useCallback(async (rawQuery, { pageToken = null, append = false } = {}) => {
+    const trimmed = String(rawQuery || '').trim();
+    if (!trimmed) return;
+
+    catalogSearchControllerRef.current?.abort();
+    const controller = new AbortController();
+    catalogSearchControllerRef.current = controller;
+    const gen = searchGenRef.current + 1;
+    searchGenRef.current = gen;
+    const capturedEpoch = accountEpochRef.current;
+
+    if (!append) {
+      setSearchLoadingMore(false);
+      navigateTo({ view: 'search', playlistId: null, artistName: '' });
+      setSearchState({
+        query: trimmed,
+        local_results: [],
+        provider_results: [],
+        groups: [],
+        artist_results: [],
+        album_results: [],
+        next_page_token: null,
+        provider_status: {},
+        loading: true,
+        error: '',
+      });
+    } else {
+      setSearchLoadingMore(true);
+    }
+
+    try {
+      const data = await searchCatalog(trimmed, controller.signal, authTokenRef.current, undefined, {
+        limit: 10,
+        pageToken,
+      });
+      if (controller.signal.aborted || gen !== searchGenRef.current || capturedEpoch !== accountEpochRef.current) {
+        return;
+      }
+      const local = (data.local_results || []).map((item) => ({ ...item, _kind: 'local' }));
+      const live = (data.provider_results || []).map((item) => ({
+        ...item,
+        _kind: 'live',
+        artists: Array.isArray(item.artists) ? item.artists.join(', ') : item.artists,
+      }));
+      const groups = (data.groups || []).map((g) => ({
+        ...g,
+        track: g.track ? {
+          ...g.track,
+          _kind: g.track._kind || (g.track.master_track_id != null ? 'local' : 'live'),
+          artists: Array.isArray(g.track.artists) ? g.track.artists.join(', ') : g.track.artists,
+        } : null,
+      })).filter((g) => g.track);
+
+      setSearchState((prev) => {
+        if (!append) {
+          return {
+            query: trimmed,
+            local_results: local,
+            provider_results: live,
+            groups,
+            artist_results: data.artist_results || [],
+            album_results: data.album_results || [],
+            next_page_token: data.next_page_token || null,
+            provider_status: data.provider_status || {},
+            loading: false,
+            error: '',
+          };
+        }
+        const seenLocal = new Set(prev.local_results.map((t) => Number(t.master_track_id)));
+        const seenLive = new Set(prev.provider_results.map((t) => `${t.provider}:${t.external_id}`));
+        const seenGroups = new Set(prev.groups.map((g) => g.key));
+        return {
+          ...prev,
+          local_results: [...prev.local_results, ...local.filter((t) => !seenLocal.has(Number(t.master_track_id)))],
+          provider_results: [...prev.provider_results, ...live.filter((t) => !seenLive.has(`${t.provider}:${t.external_id}`))],
+          groups: [...prev.groups, ...groups.filter((g) => !seenGroups.has(g.key))],
+          next_page_token: data.next_page_token || null,
+          provider_status: data.provider_status || prev.provider_status,
+          loading: false,
+          error: '',
+        };
+      });
+
+      const itemsForMeta = [...local, ...live].slice(0, 50);
+      if (authTokenRef.current && itemsForMeta.length) {
+        likesStore.hydrateFromTracks(itemsForMeta, authTokenRef.current);
+      }
+      if (itemsForMeta.length) {
+        fetchStatsForTracks(itemsForMeta);
+      }
+    } catch (error) {
+      if (error?.name !== 'AbortError' && !controller.signal.aborted && gen === searchGenRef.current && capturedEpoch === accountEpochRef.current) {
+        const message = apiErrorText(error, 'Search is unavailable right now.');
+        if (append) {
+          showNotice(message);
+        } else {
+          setSearchState({
+            query: trimmed,
+            local_results: [],
+            provider_results: [],
+            groups: [],
+            artist_results: [],
+            album_results: [],
+            next_page_token: null,
+            provider_status: {},
+            loading: false,
+            error: message,
+          });
+        }
+      }
+    } finally {
+      if (gen === searchGenRef.current) {
+        if (append) setSearchLoadingMore(false);
+      }
+      if (catalogSearchControllerRef.current === controller) {
+        catalogSearchControllerRef.current = null;
+      }
+    }
+  }, [navigateTo, fetchStatsForTracks, showNotice]);
+
   async function handleCatalogSearch(artists) {
     const artistNames = (Array.isArray(artists) ? artists : [artists])
       .map((artist) => String(artist || '').trim().slice(0, 100))
@@ -1147,11 +1997,20 @@ export default function App() {
     catalogSearchControllerRef.current?.abort();
     const controller = new AbortController();
     catalogSearchControllerRef.current = controller;
+    const gen = searchGenRef.current + 1;
+    searchGenRef.current = gen;
+    const capturedEpoch = accountEpochRef.current;
+
     navigateTo({ view: 'search', playlistId: null, artistName: '' });
+    setSearchLoadingMore(false);
     setSearchState({
       query: queryLabel,
       local_results: [],
       provider_results: [],
+      groups: [],
+      artist_results: [],
+      album_results: [],
+      next_page_token: null,
       provider_status: {},
       loading: true,
       error: '',
@@ -1161,7 +2020,7 @@ export default function App() {
       const outcomes = await Promise.allSettled(artistNames.map((artistName) => (
         searchCatalog(artistName, controller.signal, authToken, ['Spotify', 'YouTube'])
       )));
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || gen !== searchGenRef.current || capturedEpoch !== accountEpochRef.current) return;
 
       const fulfilled = outcomes
         .map((outcome, index) => ({ outcome, artistName: artistNames[index] }))
@@ -1212,16 +2071,28 @@ export default function App() {
         query: queryLabel,
         local_results: [],
         provider_results: providerResults,
+        groups: [],
+        artist_results: [],
+        album_results: [],
+        next_page_token: null,
         provider_status: providerStatus,
         loading: false,
         error: '',
       });
+      if (authToken && providerResults.length) {
+        likesStore.hydrateFromTracks(providerResults.slice(0, 50), authToken);
+      }
+      if (providerResults.length) fetchStatsForTracks(providerResults.slice(0, 50));
     } catch (error) {
-      if (error.name !== 'AbortError' && !controller.signal.aborted) {
+      if (error.name !== 'AbortError' && !controller.signal.aborted && gen === searchGenRef.current && capturedEpoch === accountEpochRef.current) {
         setSearchState({
           query: queryLabel,
           local_results: [],
           provider_results: [],
+          groups: [],
+          artist_results: [],
+          album_results: [],
+          next_page_token: null,
           provider_status: {},
           loading: false,
           error: apiErrorText(error, 'Search is unavailable right now.'),
@@ -1272,10 +2143,14 @@ export default function App() {
     await loadLibrary();
   }
 
-  const canGoPrev = playHistory.length > 0 || (queueState.queue.length > 0 && queueState.queueIndex > 0);
+  const canGoPrev =
+    repeatMode === 'all'
+      ? queueState.queue.length > 1
+      : (playHistory.length > 0 || (queueState.queue.length > 0 && queueState.queueIndex > 0));
   const canGoNext =
     queueState.queue.length > 0 &&
-    (queueState.queueIndex < 0 || queueState.queueIndex < queueState.queue.length - 1);
+    (repeatMode === 'all' || shuffle || queueState.queueIndex < 0 || queueState.queueIndex < queueState.queue.length - 1);
+  const activeTrackStats = activeTrack ? statsByKey[buildStatsKey(activeTrack)] || null : null;
 
   const canNavBack = navIndex > 0;
   const canNavForward = navIndex < navHistory.length - 1;
@@ -1298,7 +2173,7 @@ export default function App() {
         onAddToQueue={handleAddToQueue}
         onRequestAddToPlaylist={requestAddToPlaylist}
         onSaveToLibrary={handleSaveToLibrary}
-        onSearchStateChange={setSearchState}
+        onSubmitSearch={(q) => handleFullSearch(q)}
         onOpenFullSearch={() => navigateTo({ view: 'search', playlistId: null, artistName: '' })}
         auth={auth}
         onOpenAuth={() => setAuthOpen(true)}
@@ -1329,6 +2204,9 @@ export default function App() {
           onCloseDrawer={() => setTabletDrawerOpen(false)}
           onSelectPlaylist={loadPlaylistDetail}
           onNavigateLibrary={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
+          onNavigateLikes={() => navigateTo({ view: 'likes', playlistId: null, artistName: '' })}
+          driftCount={unsuppressedDriftLinks.length}
+          onOpenDrift={() => setDriftOpen(true)}
           onRetry={loadPlaylists}
           onCreatePlaylist={() => {
             if (!authToken) {
@@ -1345,6 +2223,14 @@ export default function App() {
         />
 
         <motion.main className="center-stage" layoutScroll>
+          {noticeBanner && (
+            <div className="app-notice-banner" role="status" aria-live="polite">
+              <span>{noticeBanner}</span>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setNoticeBanner('')}>
+                Dismiss
+              </button>
+            </div>
+          )}
           {activeView === 'home' && (
             <HomeView
               auth={auth}
@@ -1380,6 +2266,31 @@ export default function App() {
                 loadLibrary();
                 loadPlaylists();
               }}
+              onLikeError={showNotice}
+            />
+          )}
+
+          {activeView === 'likes' && (
+            <LikedSongsView
+              key={currentUserId || 'guest'}
+              authToken={authToken}
+              activeTrackId={activeTrack?.master_track_id}
+              onPlayTrack={(t, p) => {
+                playbackContextRef.current = { type: 'likes' };
+                handlePlayTrackDirect(t, p);
+              }}
+              onPlayAll={(list) => handlePlayAll(list, { type: 'likes' })}
+              onPlayAllShuffled={(list) => handlePlayAllShuffled(list, { type: 'likes' })}
+              onPlayNext={handlePlayNext}
+              onAddToQueue={handleAddToQueue}
+              onRequestAddToPlaylist={requestAddToPlaylist}
+              onSelectArtist={(name) =>
+                navigateTo({ view: 'artist', playlistId: null, artistName: name })
+              }
+              onRequireAuth={() => setAuthOpen(true)}
+              onLikeError={showNotice}
+              statsByKey={statsByKey}
+              onTracksLoaded={fetchStatsForTracks}
             />
           )}
 
@@ -1389,7 +2300,10 @@ export default function App() {
               loading={tracksLoading}
               error={tracksError}
               activeTrackId={activeTrack?.master_track_id}
-              onPlayTrack={(t) => handlePlayTrackDirect(t)}
+              onPlayTrack={(t) => {
+                playbackContextRef.current = { type: 'library' };
+                handlePlayTrackDirect(t);
+              }}
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
               onRequestAddToPlaylist={requestAddToPlaylist}
@@ -1405,6 +2319,10 @@ export default function App() {
               onSelectArtist={(name) =>
                 navigateTo({ view: 'artist', playlistId: null, artistName: name })
               }
+              authToken={authToken}
+              onRequireAuth={() => setAuthOpen(true)}
+              onLikeError={showNotice}
+              statsByKey={statsByKey}
             />
           )}
 
@@ -1415,8 +2333,11 @@ export default function App() {
               error={playlistDetailError}
               isShuffled={playlistShuffled}
               activeTrackId={activeTrack?.master_track_id}
-              onPlayTrack={(t) => handlePlayTrackDirect(t)}
-              onPlayAll={handlePlayAll}
+              onPlayTrack={(t) => {
+                playbackContextRef.current = { type: 'playlist', id: String(selectedPlaylistId || '') };
+                handlePlayTrackDirect(t);
+              }}
+              onPlayAll={(list) => handlePlayAll(list, { type: 'playlist', id: String(selectedPlaylistId || '') })}
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
               onSmartShuffle={handleSmartShuffle}
@@ -1430,6 +2351,10 @@ export default function App() {
                 navigateTo({ view: 'artist', playlistId: null, artistName: name })
               }
               onBackToLibrary={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
+              authToken={authToken}
+              onRequireAuth={() => setAuthOpen(true)}
+              onLikeError={showNotice}
+              statsByKey={statsByKey}
             />
           )}
 
@@ -1437,8 +2362,11 @@ export default function App() {
             <ArtistView
               artist={selectedArtist}
               activeTrack={activeTrack}
-              onPlayTrack={(t) => handlePlayTrackDirect(t)}
-              onPlayAll={handlePlayAll}
+              onPlayTrack={(t) => {
+                playbackContextRef.current = { type: 'artist', id: selectedArtistName || '' };
+                handlePlayTrackDirect(t);
+              }}
+              onPlayAll={(list) => handlePlayAll(list, { type: 'artist', id: selectedArtistName || '' })}
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
               onBack={() =>
@@ -1446,20 +2374,37 @@ export default function App() {
                   ? setNavIndex((i) => Math.max(i - 1, 0))
                   : navigateTo({ view: 'home', playlistId: null, artistName: '' })
               }
+              authToken={authToken}
+              onRequireAuth={() => setAuthOpen(true)}
+              onLikeError={showNotice}
+              statsByKey={statsByKey}
             />
           )}
 
           {activeView === 'search' && (
             <SearchResultsView
               searchState={searchState}
-              onSearchStateChange={setSearchState}
-              onPlayTrack={(t) => handlePlayTrackDirect(t)}
+              onSubmitSearch={(q) => handleFullSearch(q)}
+              onLoadMore={() => {
+                if (searchState.query && searchState.next_page_token && !searchLoadingMore) {
+                  handleFullSearch(searchState.query, { pageToken: searchState.next_page_token, append: true });
+                }
+              }}
+              loadingMore={searchLoadingMore}
+              onPlayTrack={(t, platformOverride) => {
+                playbackContextRef.current = { type: 'search', id: searchState.query || '' };
+                handlePlayTrackDirect(t, platformOverride);
+              }}
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
               onRequestAddToPlaylist={requestAddToPlaylist}
               onSaveToLibrary={handleSaveToLibrary}
               onFocusSearch={focusSearch}
               token={authToken}
+              userId={currentUserId}
+              onRequireAuth={() => setAuthOpen(true)}
+              onLikeError={showNotice}
+              statsByKey={statsByKey}
             />
           )}
 
@@ -1524,12 +2469,30 @@ export default function App() {
           onRemoveQueueEntry={handleRemoveQueueEntry}
           onClearQueue={handleClearQueue}
           isPlaying={isPlaying}
+          volume={volume}
+          onVolumeChange={setVolume}
+          initialSeekSeconds={pendingSeekSeconds}
+          onSeekApplied={handleSeekApplied}
+          replayToken={replayToken}
+          repeatMode={repeatMode}
+          onCycleRepeat={handleCycleRepeat}
+          shuffle={shuffle}
+          onToggleShuffle={handleToggleShuffle}
+          positionSeconds={positionSeconds}
+          durationSeconds={durationSeconds}
+          activeTrackStats={activeTrackStats}
+          authToken={authToken}
+          onRequireAuth={() => setAuthOpen(true)}
+          onLikeError={showNotice}
           playbackIdentity={playbackIdentity}
-          onTrackEnded={(eventIdentity) => {
+          sourceGeneration={sourceGeneration}
+          onTrackEnded={(eventIdentity, eventSourceGen) => {
+            if (eventSourceGen != null && eventSourceGen !== playSessionRef.current.sessionId) return;
             if (eventIdentity !== playbackIdentityRef.current) return;
-            handleStepQueue(1, true);
+            handleStepQueue(1, true, true);
           }}
           onPlaybackStateChange={handleProviderPlaybackState}
+          onProgress={handlePlaybackProgress}
         />
       </div>
 
@@ -1555,8 +2518,20 @@ export default function App() {
         canGoPrev={canGoPrev}
         canGoNext={canGoNext}
         queueCount={queueState.queue.length}
-        onPrev={() => handleStepQueue(-1)}
-        onNext={() => handleStepQueue(1)}
+        onPrev={() => handleStepQueue(-1, true, false)}
+        onNext={() => handleStepQueue(1, true, false)}
+        repeatMode={repeatMode}
+        onCycleRepeat={handleCycleRepeat}
+        shuffle={shuffle}
+        onToggleShuffle={handleToggleShuffle}
+        volume={volume}
+        onVolumeChange={setVolume}
+        positionSeconds={positionSeconds}
+        durationSeconds={durationSeconds}
+        restoredPaused={restoredPaused}
+        authToken={authToken}
+        onRequireAuth={() => setAuthOpen(true)}
+        onLikeError={showNotice}
       />
 
       <nav className={`mobile-nav${auth?.user?.role === 'Admin' ? ' has-admin' : ''}`} aria-label="Mobile navigation">
@@ -1589,7 +2564,7 @@ export default function App() {
           type="button"
           className="mobile-nav-btn"
           aria-current={
-            activeView === 'library' || activeView === 'playlist' || activeView === 'artist'
+            activeView === 'library' || activeView === 'likes' || activeView === 'playlist' || activeView === 'artist'
               ? 'page'
               : undefined
           }
@@ -1677,8 +2652,23 @@ export default function App() {
         onSynced={() => {
           loadLibrary();
           loadPlaylists();
+          runDriftCheck(true);
         }}
         onRequestSignIn={() => requestSignIn(() => setSyncOpen(false))}
+      />
+
+      <PlaylistDriftModal
+        key={currentUserId || 'guest'}
+        open={driftOpen}
+        onClose={() => setDriftOpen(false)}
+        links={driftState.links}
+        partial={driftState.partial}
+        authToken={authToken}
+        onRefresh={() => runDriftCheck(true)}
+        onResolved={() => {
+          loadLibrary();
+          loadPlaylists();
+        }}
       />
 
       <CreatePlaylistDialog

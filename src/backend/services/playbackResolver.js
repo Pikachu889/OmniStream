@@ -497,10 +497,128 @@ async function resolvePlaybackFallback({
   }
 }
 
+async function resolvePlaybackForPlatform({
+  track,
+  platform,
+  userId = null,
+}) {
+  if (!SEARCH_PROVIDER_ORDER.includes(platform)) return null;
+  const targetTrack = {
+    master_track_id: null,
+    title: String(track?.title || '').trim(),
+    artists: track?.artists || [],
+    duration_ms: Number(track?.duration_ms) || 0,
+    isrc: typeof track?.isrc === 'string' && track.isrc.trim() ? track.isrc.trim() : null,
+  };
+  if (!targetTrack.title) return null;
+
+  const adapter = getProviderAdapter(platform);
+  if (!adapter || typeof adapter.searchTracks !== 'function') return null;
+
+  const accessToken = await getOptionalUserAccessToken(userId, platform);
+  // Official metadata search ONLY: SoundCloud requires official credentials or connected OAuth token (never scrape).
+  const canSearchOfficial = platform === 'SoundCloud'
+    ? Boolean(accessToken || adapter.isConfigured?.())
+    : platform === 'YouTube'
+      ? Boolean(accessToken || adapter.isSearchConfigured?.())
+      : Boolean(accessToken || adapter.isConfigured?.());
+  if (!canSearchOfficial) return null;
+
+  const artistStr = Array.isArray(targetTrack.artists)
+    ? targetTrack.artists.join(' ')
+    : String(targetTrack.artists || '');
+  const userScope = userId ? String(userId) : 'anon';
+  const cacheKey = `resolve:${platform}|live:${normalizeText(targetTrack.title)}:${normalizeText(artistStr)}:${Math.round(targetTrack.duration_ms / 1000)}:${String(targetTrack.isrc || '').toUpperCase()}|u:${userScope}`;
+
+  const cached = getCachedFallback(cacheKey);
+  if (cached && cached.platform === platform) {
+    return {
+      ...cached,
+      cached: true,
+      fallback_triggered: false,
+      requested_platform: platform,
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FALLBACK_AGGREGATE_TIMEOUT_MS);
+  try {
+    let results = [];
+    if (platform === 'Spotify' && targetTrack.isrc) {
+      const isrcQuery = buildSearchQuery(targetTrack, platform, true);
+      if (isrcQuery) {
+        results = await adapter.searchTracks(isrcQuery, 5, {
+          accessToken: accessToken || undefined,
+          signal: controller.signal,
+          officialOnly: true,
+        });
+      }
+    }
+
+    if (!results.length && !controller.signal.aborted) {
+      const query = buildSearchQuery(targetTrack, platform, false);
+      if (!query) return null;
+      results = await adapter.searchTracks(query, 5, {
+        accessToken: accessToken || undefined,
+        signal: controller.signal,
+        officialOnly: true,
+      });
+    }
+
+    const candidates = (results || []).filter((item) => {
+      if (!item || item.playable === false) return false;
+      if (item.metadata_source === 'scrape') return false;
+      if ((item.provider || platform) !== platform) return false;
+      const meta = buildPlaybackMetadata({
+        platform,
+        external_track_id: item.external_id,
+        stream_uri: item.canonical_url,
+      });
+      return meta.embed_valid;
+    });
+
+    if (!candidates.length) return null;
+
+    const best = findBestPlaybackMatch(targetTrack, candidates, {
+      minConfidence: MIN_FALLBACK_CONFIDENCE,
+    });
+    if (!best.matched || !best.candidate) return null;
+
+    const winner = best.candidate;
+    const winnerMeta = buildPlaybackMetadata({
+      platform,
+      external_track_id: winner.external_id,
+      stream_uri: winner.canonical_url,
+    });
+    if (!winnerMeta.embed_valid) return null;
+
+    const payload = {
+      source_id: null,
+      master_track_id: null,
+      platform,
+      external_track_id: winner.external_id,
+      stream_uri: winnerMeta.canonical_url || winner.canonical_url,
+      ...winnerMeta,
+      requested_source_id: null,
+      requested_platform: platform,
+      fallback_triggered: false,
+      match_confidence: Number(best.score),
+      cached: false,
+    };
+    putCachedFallback(cacheKey, payload);
+    return payload;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 module.exports = {
   MIN_FALLBACK_CONFIDENCE,
   FALLBACK_AGGREGATE_TIMEOUT_MS,
   buildPlaybackMetadata,
   verifyPlatformSourceRow,
   resolvePlaybackFallback,
+  resolvePlaybackForPlatform,
 };

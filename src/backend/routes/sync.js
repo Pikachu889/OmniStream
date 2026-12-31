@@ -2,6 +2,7 @@ const express = require('express');
 const db = require('../config/db');
 const { getSearchTrie } = require('../services/dsaRegistry');
 const { requireAuth } = require('../middleware/auth');
+const { createRateLimiter } = require('../middleware/rateLimit');
 const { normalizeArtworkUrl } = require('../providers');
 const {
   getValidAccessToken,
@@ -9,8 +10,14 @@ const {
   importProviderPlaylistPage,
   exportOmniStreamPlaylist,
 } = require('../services/providerSyncService');
+const {
+  getUserPlaylistDrift,
+  suppressPlaylistDrift,
+  resolvePlaylistDrift,
+} = require('../services/playlistDriftService');
 
 const router = express.Router();
+const driftCheckRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
 
 const SYNC_PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud']);
 const EXPORT_PLATFORMS = new Set(['Spotify', 'YouTube']);
@@ -317,6 +324,66 @@ router.post('/jobs/:jobId/resume', requireAuth, async (req, res, next) => {
     );
     return res.status(result.rate_limited ? 429 : 200).json({ job_id: jobId, ...result });
   } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/playlist-drift', driftCheckRateLimiter, requireAuth, async (req, res, next) => {
+  try {
+    const result = await getUserPlaylistDrift(req.user.user_id);
+    return res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/playlist-drift/:linkId', requireAuth, async (req, res, next) => {
+  try {
+    const linkId = Number(req.params.linkId);
+    const result = await suppressPlaylistDrift({
+      userId: req.user.user_id,
+      linkId,
+      action: req.body?.action,
+      revision: req.body?.revision,
+      snoozeHours: req.body?.snooze_hours,
+    });
+    return res.json(result);
+  } catch (err) {
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({
+        error: err.message,
+        ...(err.code ? { code: err.code } : {}),
+        ...(Object.prototype.hasOwnProperty.call(err, 'current_revision')
+          ? { current_revision: err.current_revision }
+          : {}),
+      });
+    }
+    next(err);
+  }
+});
+
+router.post('/playlist-drift/:linkId/resolve', requireAuth, async (req, res, next) => {
+  try {
+    const linkId = Number(req.params.linkId);
+    const result = await resolvePlaylistDrift({
+      userId: req.user.user_id,
+      linkId,
+      action: req.body?.action,
+      revision: req.body?.revision,
+      approved: req.body?.approved,
+      idempotencyKey: req.body?.idempotency_key || req.headers['idempotency-key'],
+    });
+    return res.json(result);
+  } catch (err) {
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({
+        error: err.message,
+        ...(err.code ? { code: err.code } : {}),
+        ...(Object.prototype.hasOwnProperty.call(err, 'current_revision')
+          ? { current_revision: err.current_revision }
+          : {}),
+      });
+    }
     next(err);
   }
 });

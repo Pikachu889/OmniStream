@@ -6,9 +6,14 @@ const fallbackCache = new LRUCache(200);
 const FALLBACK_CACHE_TTL_MS = 5 * 60 * 1000;
 let searchTrie = new TrieSearch();
 let trieLoaded = false;
+let trieCatalogRows = [];
 
 function getStreamCacheKey(trackId, preferredPlatform) {
   return `${trackId}:${preferredPlatform || 'ANY'}`;
+}
+
+function getStrictStreamCacheKey(trackId, platform, userScope = 'anon') {
+  return `strict:${trackId}:${platform}:u:${userScope}`;
 }
 
 function getCachedFallback(key) {
@@ -47,7 +52,22 @@ function invalidateTrackStreamCache(trackId) {
   for (const p of platforms) {
     streamCache.delete(getStreamCacheKey(trackId, p));
   }
+  const strictPrefix = `strict:${trackId}:`;
+  const strictKeys = [];
+  for (const key of streamCache.map.keys()) {
+    if (typeof key === 'string' && key.startsWith(strictPrefix)) {
+      strictKeys.push(key);
+    }
+  }
+  for (const key of strictKeys) {
+    streamCache.delete(key);
+  }
   invalidateTrackFallbackCache(trackId);
+}
+
+function stripDiacriticsSimple(value) {
+  if (!value || typeof value !== 'string') return '';
+  return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 }
 
 async function getSearchTrie(forceReload = false) {
@@ -57,10 +77,13 @@ async function getSearchTrie(forceReload = false) {
   const freshTrie = new TrieSearch();
   const rows = await db.query(
     `SELECT mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name,
+            MAX(al.title) AS album_title,
+            COALESCE(MAX(al.cover_art_url), MAX(mt.artwork_url)) AS cover_art_url,
             GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
             MAX(lu.owner_id) AS local_upload_owner_id
      FROM Master_Tracks mt
      INNER JOIN Genres g ON g.genre_id = mt.genre_id
+     LEFT JOIN Albums al ON al.album_id = mt.album_id
      LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
      LEFT JOIN Artists a ON a.artist_id = ta.artist_id
      LEFT JOIN Local_Uploads lu ON lu.master_track_id = mt.master_track_id
@@ -68,6 +91,7 @@ async function getSearchTrie(forceReload = false) {
      GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name`
   );
 
+  const catalogRows = [];
   for (const row of rows) {
     const meta = {
       master_track_id: row.master_track_id,
@@ -75,26 +99,44 @@ async function getSearchTrie(forceReload = false) {
       duration_seconds: row.duration_seconds,
       genre_name: row.genre_name,
       artists: row.artists || '',
+      album_title: row.album_title || null,
+      cover_art_url: row.cover_art_url || null,
       match_type: 'track',
       ...(row.local_upload_owner_id != null ? { local_upload_owner_id: row.local_upload_owner_id } : {}),
     };
+    catalogRows.push(meta);
     freshTrie.insert(row.title, meta);
+    const foldedTitle = stripDiacriticsSimple(row.title);
+    if (foldedTitle && foldedTitle.toLowerCase() !== String(row.title || '').toLowerCase()) {
+      freshTrie.insert(foldedTitle, meta);
+    }
     for (const word of row.title.split(/\s+/)) {
       if (word.length >= 3) {
         freshTrie.insert(word, meta);
+        const foldedWord = stripDiacriticsSimple(word);
+        if (foldedWord && foldedWord.toLowerCase() !== word.toLowerCase()) {
+          freshTrie.insert(foldedWord, meta);
+        }
       }
     }
   }
 
   searchTrie = freshTrie;
+  trieCatalogRows = catalogRows;
   trieLoaded = true;
   return searchTrie;
+}
+
+async function getSearchCatalogRows(forceReload = false) {
+  await getSearchTrie(forceReload);
+  return trieCatalogRows;
 }
 
 function resetDsaRegistry() {
   streamCache.clear();
   fallbackCache.clear();
   searchTrie = new TrieSearch();
+  trieCatalogRows = [];
   trieLoaded = false;
 }
 
@@ -107,11 +149,13 @@ module.exports = {
   fallbackCache,
   FALLBACK_CACHE_TTL_MS,
   getStreamCacheKey,
+  getStrictStreamCacheKey,
   getCachedFallback,
   putCachedFallback,
   invalidateTrackFallbackCache,
   invalidateTrackStreamCache,
   getSearchTrie,
+  getSearchCatalogRows,
   invalidateSearchTrie,
   resetDsaRegistry,
 };

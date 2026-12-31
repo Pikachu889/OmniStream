@@ -1,5 +1,6 @@
 import { providerLabel } from './ui/ProviderMark';
 import TrackArtwork from './ui/TrackArtwork';
+import LikeButton from './ui/LikeButton';
 import {
   ExpandIcon,
   ExternalIcon,
@@ -7,10 +8,13 @@ import {
   QueueIcon,
   PauseIcon,
   PlayIcon,
+  RepeatIcon,
+  ShuffleIcon,
   SkipBackIcon,
   SkipForwardIcon,
+  VolumeIcon,
 } from './ui/Icons';
-import { displayArtists } from '../lib/format';
+import { displayArtists, formatDuration } from '../lib/format';
 
 export default function AudioPlayer({
   track,
@@ -36,10 +40,26 @@ export default function AudioPlayer({
   queueCount,
   onPrev,
   onNext,
+  repeatMode = 'off',
+  onCycleRepeat,
+  shuffle = false,
+  onToggleShuffle,
+  volume = 1,
+  onVolumeChange,
+  positionSeconds = 0,
+  durationSeconds = 0,
+  restoredPaused = false,
+  authToken = '',
+  onRequireAuth,
+  onLikeError,
 }) {
   const platform = stream?.platform || '';
   const isLocal = platform === 'Local_Upload';
   const hasEmbed = Boolean(stream?.embed_url) && stream?.embed_valid !== false;
+  const supportsVolume =
+    isLocal ||
+    (hasEmbed && (platform === 'YouTube' || platform === 'SoundCloud'));
+  const isSpotify = hasEmbed && platform === 'Spotify';
   const openUrl =
     stream?.canonical_url ||
     (stream?.stream_uri?.startsWith('http') ? stream.stream_uri : null) ||
@@ -47,8 +67,21 @@ export default function AudioPlayer({
     null;
   const openPlatform = platform || fallbackExhausted?.openPlatform || '';
   const artists = displayArtists(track?.artists);
-  const sourceOptions = [...new Map(sources.map((source) => [source.platform, source])).values()];
-  const sourceIsAvailable = (source) => source?.is_available === true || source?.is_available === 1 || source?.is_available === '1';
+  const sourceOptions = [...new Map(
+    [
+      ...sources,
+      ...(track?._kind === 'live'
+        ? ['Spotify', 'YouTube', 'SoundCloud'].map((p) => ({ platform: p, is_available: true }))
+        : []),
+    ]
+      .filter((source) => Boolean(source?.platform))
+      .map((source) => [source.platform, source])
+  ).values()];
+  const hasPreferredOption =
+    !preferredPlatform ||
+    sourceOptions.some((source) => source.platform === preferredPlatform);
+  const sourceIsAvailable = (source) =>
+    source?.is_available === true || source?.is_available === 1 || source?.is_available === '1';
 
   let statusText = 'Choose a track to start listening.';
   let statusTone = '';
@@ -68,20 +101,33 @@ export default function AudioPlayer({
       statusTone = 'is-warn';
     } else if (isLocal) {
       statusText = localAudioSrc
-        ? 'Your upload is ready in Now Playing.'
+        ? (restoredPaused ? 'Session restored paused · press Play to resume.' : 'Your upload is ready in Now Playing.')
         : localNotice || 'Preparing your upload…';
       if (!localAudioSrc) statusTone = 'is-warn';
     } else if (hasEmbed) {
-      statusText = stream.fallback_triggered
-        ? stream.fallback_from_platform
+      if (restoredPaused && !isPlaying) {
+        statusText = `Restored paused · ${providerLabel(platform)}`;
+      } else if (preferredPlatform) {
+        statusText = `Manual source · ${providerLabel(platform)}`;
+      } else if (stream.fallback_triggered) {
+        statusText = stream.fallback_from_platform
           ? `Switched from ${providerLabel(stream.fallback_from_platform) || stream.fallback_from_platform} to ${providerLabel(platform) || platform}.`
-          : `Fallback source ready in ${providerLabel(platform)}.`
-        : `Ready in the ${providerLabel(platform)} player.`;
+          : `Fallback source ready in ${providerLabel(platform)}.`;
+      } else {
+        statusText = `Ready in the ${providerLabel(platform)} player.`;
+      }
     } else {
       statusText = 'No in-room player for this source.';
       statusTone = 'is-warn';
     }
   }
+
+  const repeatLabel =
+    repeatMode === 'one'
+      ? 'Repeat one (click to turn off)'
+      : repeatMode === 'all'
+        ? 'Repeat all (click for repeat one)'
+        : 'Repeat off (click for repeat all)';
 
   return (
     <section className="player-dock" aria-label="Playback dock">
@@ -94,7 +140,7 @@ export default function AudioPlayer({
             size={44}
             active={Boolean(track)}
           />
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
@@ -108,6 +154,11 @@ export default function AudioPlayer({
               {track && platform && (
                 <span className="badge badge-muted">{providerLabel(platform)}</span>
               )}
+              {preferredPlatform && (
+                <span className="badge badge-signal" title="Locked to manual source selection">
+                  Manual
+                </span>
+              )}
               {stream?.fallback_triggered && (
                 <span className="badge badge-demo">
                   Fallback · {providerLabel(platform) || platform}
@@ -116,14 +167,39 @@ export default function AudioPlayer({
             </div>
             <p className="dock-sub">
               {track ? artists : 'Search or select a track from your library.'}
+              {track && durationSeconds > 0
+                ? ` · ${formatDuration(positionSeconds)} / ${formatDuration(durationSeconds)}`
+                : ''}
             </p>
             <p className={`dock-status ${statusTone}`.trim()} aria-live="polite">
               {statusText}
             </p>
           </div>
+          {track && (
+            <LikeButton
+              track={track}
+              authToken={authToken}
+              onRequireAuth={onRequireAuth}
+              onError={onLikeError}
+              className="dock-like-btn"
+            />
+          )}
         </div>
 
         <div className="dock-transport">
+          {onToggleShuffle && (
+            <button
+              type="button"
+              onClick={onToggleShuffle}
+              aria-pressed={shuffle}
+              className="icon-btn icon-btn-sm dock-mode-btn"
+              aria-label={shuffle ? 'Disable shuffle' : 'Enable shuffle'}
+              title={shuffle ? 'Shuffle on' : 'Shuffle off'}
+            >
+              <ShuffleIcon />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onPrev}
@@ -146,6 +222,30 @@ export default function AudioPlayer({
             {isPlaying ? <PauseIcon /> : <PlayIcon />}
           </button>
 
+          <button
+            type="button"
+            onClick={onNext}
+            disabled={!canGoNext}
+            className="icon-btn icon-btn-sm"
+            aria-label="Next track in queue"
+            title="Next in queue"
+          >
+            <SkipForwardIcon />
+          </button>
+
+          {onCycleRepeat && (
+            <button
+              type="button"
+              onClick={onCycleRepeat}
+              aria-pressed={repeatMode !== 'off'}
+              className="icon-btn icon-btn-sm dock-mode-btn"
+              aria-label={repeatLabel}
+              title={repeatLabel}
+            >
+              <RepeatIcon mode={repeatMode} />
+            </button>
+          )}
+
           <label htmlFor="preferred-platform" className="visually-hidden">
             Preferred source
           </label>
@@ -157,24 +257,25 @@ export default function AudioPlayer({
             disabled={!track}
           >
             <option value="">Auto source</option>
-            {sourceOptions.map((source) => (
-              <option key={source.platform} value={source.platform} disabled={!sourceIsAvailable(source)}>
-                {source.platform.replace('_', ' ')}{sourceIsAvailable(source) ? '' : ' · unavailable'}
+            {sourceOptions.length > 0 ? (
+              sourceOptions.map((source) => (
+                <option key={source.platform} value={source.platform} disabled={!sourceIsAvailable(source)}>
+                  {source.platform.replace('_', ' ')}{sourceIsAvailable(source) ? '' : ' · unavailable'}
+                </option>
+              ))
+            ) : (
+              <>
+                <option value="Spotify">Spotify</option>
+                <option value="YouTube">YouTube</option>
+                <option value="SoundCloud">SoundCloud</option>
+              </>
+            )}
+            {!hasPreferredOption && (
+              <option value={preferredPlatform}>
+                {providerLabel(preferredPlatform) || preferredPlatform.replace('_', ' ')}
               </option>
-            ))}
-            {sourceOptions.length === 0 && <option value={platform} disabled>{platform || 'No source'} · unavailable</option>}
+            )}
           </select>
-
-          <button
-            type="button"
-            onClick={onNext}
-            disabled={!canGoNext}
-            className="icon-btn icon-btn-sm"
-            aria-label="Next track in queue"
-            title="Next in queue"
-          >
-            <SkipForwardIcon />
-          </button>
 
           <button
             type="button"
@@ -208,6 +309,37 @@ export default function AudioPlayer({
         </div>
 
         <div className="dock-actions">
+          {supportsVolume && onVolumeChange && (
+            <div className="dock-volume" aria-label="Volume control">
+              <button
+                type="button"
+                className="icon-btn icon-btn-sm"
+                aria-label={volume === 0 ? 'Unmute volume' : 'Mute volume'}
+                onClick={() => onVolumeChange(volume === 0 ? 0.8 : 0)}
+              >
+                <VolumeIcon muted={volume === 0} low={volume > 0 && volume < 0.5} width={15} height={15} />
+              </button>
+              <label htmlFor="dock-volume-slider" className="visually-hidden">
+                Volume
+              </label>
+              <input
+                id="dock-volume-slider"
+                type="range"
+                min="0"
+                max="1"
+                step="0.02"
+                value={volume}
+                onChange={(e) => onVolumeChange(Number(e.target.value))}
+                className="volume-slider"
+              />
+            </div>
+          )}
+          {isSpotify && (
+            <span className="dock-spotify-vol-note" title="Spotify Embed does not expose a programmatic volume control">
+              Vol in Spotify
+            </span>
+          )}
+
           {openUrl && (
             <a
               href={openUrl}

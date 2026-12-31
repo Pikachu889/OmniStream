@@ -2,6 +2,8 @@ import { motion, useReducedMotion } from 'motion/react';
 import { PlaylistMosaic } from './ui/TrackArtwork';
 import TrackArtwork from './ui/TrackArtwork';
 import ContextMenu from './ui/ContextMenu';
+import LikeButton from './ui/LikeButton';
+import TrackStatsBadge from './ui/TrackStatsBadge';
 import {
   AlertIcon,
   CloseIcon,
@@ -21,6 +23,7 @@ import {
   formatLongDuration,
   playlistTypeLabel,
 } from '../lib/format';
+import { buildStatsKey } from '../lib/listeningOccurrence';
 
 const ROW_TRANSITION = {
   duration: 0.26,
@@ -46,6 +49,10 @@ export default function PlaylistView({
   onDismissActionError,
   onSelectArtist,
   onBackToLibrary,
+  authToken = '',
+  onRequireAuth,
+  onLikeError,
+  statsByKey = {},
 }) {
   const reduceMotion = useReducedMotion();
 
@@ -218,6 +225,8 @@ export default function PlaylistView({
                   const isRemoving = pendingSet.has(removeKey);
                   const artists = displayArtists(track.artists);
                   const primaryArtist = artists.split(',')[0].trim();
+                  const statsKey = buildStatsKey(track);
+                  const stats = statsKey ? statsByKey[statsKey] : null;
                   const menuItems = [
                     {
                       id: 'play',
@@ -308,15 +317,28 @@ export default function PlaylistView({
                             )}
                             {track.genre_name ? ` · ${track.genre_name}` : ''}
                           </p>
+                          {stats && (
+                            <div className="mt-1">
+                              <TrackStatsBadge stats={stats} compact />
+                            </div>
+                          )}
                         </div>
                       </div>
 
                       <span className="track-time">{formatDuration(track.duration_seconds)}</span>
 
-                      <ContextMenu
-                        label={`Actions for ${track.title}`}
-                        items={menuItems}
-                      />
+                      <div className="flex items-center justify-end gap-0.5">
+                        <LikeButton
+                          track={track}
+                          authToken={authToken}
+                          onRequireAuth={onRequireAuth}
+                          onError={onLikeError}
+                        />
+                        <ContextMenu
+                          label={`Actions for ${track.title}`}
+                          items={menuItems}
+                        />
+                      </div>
                     </motion.li>
                   );
                 })}

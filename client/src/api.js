@@ -246,9 +246,25 @@ export function addTracksToPlaylistBatch(playlistId, trackIds, token) {
   });
 }
 
-export function fetchTrackStream(trackId, platform = '', signal) {
-  const qs = platform ? `?platform=${encodeURIComponent(platform)}` : '';
-  return request(`/api/tracks/${trackId}/stream${qs}`, signal ? { signal } : {});
+export function fetchTrackStream(trackId, platform = '', signal, options = {}) {
+  const params = new URLSearchParams();
+  if (platform) params.set('platform', platform);
+  if (options?.strict) params.set('strict', '1');
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  const headers = options?.token ? { Authorization: `Bearer ${options.token}` } : undefined;
+  return request(`/api/tracks/${trackId}/stream${qs}`, {
+    ...(signal ? { signal } : {}),
+    ...(headers ? { headers } : {}),
+  });
+}
+
+export function resolveStrictPlayback(payload, token, signal) {
+  return request('/api/tracks/playback/resolve', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
+  });
 }
 
 export function resolvePlaybackFallback(payload, token, signal) {
@@ -264,12 +280,27 @@ export function searchTracks(query, signal) {
   return request(`/api/search?q=${encodeURIComponent(query)}&limit=8`, { signal });
 }
 
-export function searchCatalog(query, signal, token, providers) {
-  const providerFilter = Array.isArray(providers) && providers.length
-    ? `&providers=${encodeURIComponent(providers.join(','))}`
-    : '';
-  return request(`/api/catalog/search?q=${encodeURIComponent(query)}&limit=5${providerFilter}`, {
+export function searchCatalog(query, signal, token, providers, options = {}) {
+  const params = new URLSearchParams({
+    q: query,
+    limit: String(options?.limit || 5),
+  });
+  if (Array.isArray(providers) && providers.length) {
+    params.set('providers', providers.join(','));
+  }
+  if (options?.pageToken) {
+    params.set('page_token', options.pageToken);
+  }
+  return request(`/api/catalog/search?${params.toString()}`, {
     signal,
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function fetchSearchSuggestions(query, limit = 8, signal, token = '') {
+  const params = new URLSearchParams({ q: query, limit: String(limit) });
+  return request(`/api/search/suggestions?${params.toString()}`, {
+    ...(signal ? { signal } : {}),
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
 }
@@ -450,17 +481,80 @@ export async function uploadAudioFile(file, { title, durationSeconds }, token) {
   return data;
 }
 
-export function recordListeningHistory(payload, token) {
+export function recordListeningHistory(payload, token, options = {}) {
   return request('/api/history', {
     method: 'POST',
     headers: token ? { Authorization: `Bearer ${token}` } : {},
     body: JSON.stringify(payload),
+    ...(options?.signal ? { signal: options.signal } : {}),
+    ...(options?.keepalive ? { keepalive: true } : {}),
   });
 }
 
 export function fetchListeningHistory(token, limit = 30) {
   return request(`/api/history/recent?limit=${limit}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export function fetchListeningCounts(tracks, token = '', signal) {
+  return request('/api/history/counts', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ tracks: (tracks || []).slice(0, 50) }),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function fetchLikedTracks(token, { limit = 50, cursor = '' } = {}, signal) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (cursor) params.set('cursor', cursor);
+  return request(`/api/users/me/likes?${params.toString()}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function fetchLikedStates(tracks, token, signal) {
+  return request('/api/users/me/likes/state', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ tracks: (tracks || []).slice(0, 100) }),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function setTrackLiked(payload, token, signal) {
+  return request('/api/users/me/likes', {
+    method: 'PUT',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function fetchPlaylistDrift(token, signal) {
+  return request('/api/sync/playlist-drift', {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function suppressPlaylistDrift(linkId, payload, token, signal) {
+  return request(`/api/sync/playlist-drift/${encodeURIComponent(linkId)}`, {
+    method: 'PATCH',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function resolvePlaylistDrift(linkId, payload, token, signal) {
+  return request(`/api/sync/playlist-drift/${encodeURIComponent(linkId)}/resolve`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
   });
 }
 

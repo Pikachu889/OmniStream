@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import TrackArtwork from './ui/TrackArtwork';
 import ContextMenu from './ui/ContextMenu';
+import LikeButton from './ui/LikeButton';
+import TrackStatsBadge from './ui/TrackStatsBadge';
 import {
   AlertIcon,
   ListPlusIcon,
@@ -13,6 +15,7 @@ import {
   UploadIcon,
 } from './ui/Icons';
 import { formatCount, formatDuration, isDbTrue } from '../lib/format';
+import { buildStatsKey } from '../lib/listeningOccurrence';
 
 function SourceChain({ count }) {
   const safe = Math.max(Number(count) || 0, 0);
@@ -72,6 +75,10 @@ export default function TrackList({
   onImport,
   onSearchFocus,
   onSelectArtist,
+  authToken = '',
+  onRequireAuth,
+  onLikeError,
+  statsByKey = {},
 }) {
   const [filterMode, setFilterMode] = useState('all');
   const [filterText, setFilterText] = useState('');
@@ -282,6 +289,8 @@ export default function TrackList({
                   const isActive = track.master_track_id === activeTrackId;
                   const artists = track.artists || 'Unknown artist';
                   const sources = Number(track.available_sources) || 0;
+                  const statsKey = buildStatsKey(track);
+                  const stats = statsKey ? statsByKey[statsKey] : null;
                   const playLabel = isActive
                     ? `Play ${track.title} again`
                     : `Play ${track.title} by ${artists}`;
@@ -362,6 +371,11 @@ export default function TrackList({
                             {track.import_origins && (
                               <p className="track-sub text-xs">Source: {track.import_origins}</p>
                             )}
+                            {stats && (
+                              <div className="mt-1">
+                                <TrackStatsBadge stats={stats} compact />
+                              </div>
+                            )}
                           </div>
                         </div>
 
@@ -379,7 +393,14 @@ export default function TrackList({
 
                         <span className="track-time">{formatDuration(track.duration_seconds)}</span>
 
-                        <ContextMenu
+                        <div className="flex items-center justify-end gap-0.5">
+                          <LikeButton
+                            track={track}
+                            authToken={authToken}
+                            onRequireAuth={onRequireAuth}
+                            onError={onLikeError}
+                          />
+                          <ContextMenu
                           label={`Actions for ${track.title}`}
                           items={[
                             {
@@ -408,6 +429,7 @@ export default function TrackList({
                             },
                           ]}
                         />
+                        </div>
                       </div>
                     </li>
                   );

@@ -1,6 +1,8 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { searchCatalog } from '../api';
+import { fetchSearchSuggestions } from '../api';
 import {
+  AlbumIcon,
+  ArtistIcon,
   CloseIcon,
   LibraryIcon,
   ListPlusIcon,
@@ -11,6 +13,50 @@ import {
 import ProviderMark from './ui/ProviderMark';
 import { formatDuration, formatMilliseconds } from '../lib/format';
 import { apiErrorText } from '../lib/providerMessages';
+
+const RECENTS_PREFIX = 'omnistream.search.recents.v1:';
+const MAX_RECENTS = 8;
+
+function getRecentsKey(userId) {
+  const scope = userId != null && String(userId).trim() !== '' ? String(userId).trim() : 'guest';
+  return `${RECENTS_PREFIX}${scope}`;
+}
+
+function loadRecents(userId) {
+  try {
+    const raw = localStorage.getItem(getRecentsKey(userId));
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item) => typeof item === 'string' && item.trim())
+      .map((item) => item.trim().slice(0, 120))
+      .slice(0, MAX_RECENTS);
+  } catch {
+    return [];
+  }
+}
+
+function saveRecent(userId, query) {
+  const clean = String(query || '').trim().slice(0, 120);
+  if (!clean) return loadRecents(userId);
+  const existing = loadRecents(userId);
+  const next = [clean, ...existing.filter((item) => item.toLowerCase() !== clean.toLowerCase())].slice(0, MAX_RECENTS);
+  try {
+    localStorage.setItem(getRecentsKey(userId), JSON.stringify(next));
+  } catch {
+    // Ignore storage errors
+  }
+  return next;
+}
+
+function clearRecents(userId) {
+  try {
+    localStorage.removeItem(getRecentsKey(userId));
+  } catch {
+    // Ignore storage errors
+  }
+  return [];
+}
 
 function LocalMark() {
   return (
@@ -29,11 +75,12 @@ export default function SearchBar({
   onAddToQueue,
   onRequestAddToPlaylist,
   onSaveToLibrary,
-  onSearchStateChange,
+  onSubmitSearch,
   onOpenFullSearch,
   onBrowseLibrary,
   isLibraryActive = false,
   token = '',
+  userId = null,
   inputId = 'omni-search',
   initialQuery = '',
   inSearchView = false,
@@ -41,100 +88,111 @@ export default function SearchBar({
 }) {
   const [query, setQuery] = useState(initialQuery);
   const [suggestions, setSuggestions] = useState([]);
-  const [providerStatus, setProviderStatus] = useState({});
+  const [didYouMean, setDidYouMean] = useState(null);
+  const [recents, setRecents] = useState(() => loadRecents(userId));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [open, setOpen] = useState(false);
   const [activeIdx, setActiveIdx] = useState(-1);
+
   const containerRef = useRef(null);
   const inputRef = useRef(null);
-  const skipInitialSearchQueryRef = useRef(skipInitialSearch ? initialQuery.trim() : null);
-  const stateCbRef = useRef(onSearchStateChange);
-  stateCbRef.current = onSearchStateChange;
+  const suggestGenRef = useRef(0);
+  const suggestAbortRef = useRef(null);
+  const skipInitialQueryRef = useRef(skipInitialSearch ? initialQuery.trim() : null);
+
+  // Sync query when committed initialQuery changes on search view mount/update
+  useEffect(() => {
+    if (inSearchView && initialQuery && initialQuery !== query) {
+      skipInitialQueryRef.current = initialQuery.trim();
+      setQuery(initialQuery);
+    }
+  }, [inSearchView, initialQuery]);
+
+  // Reload per-account recents and cancel in-flight suggestions when account changes
+  useEffect(() => {
+    suggestGenRef.current += 1;
+    suggestAbortRef.current?.abort();
+    suggestAbortRef.current = null;
+    setSuggestions([]);
+    setDidYouMean(null);
+    setError('');
+    setLoading(false);
+    setActiveIdx(-1);
+    setRecents(loadRecents(userId));
+  }, [userId, token]);
 
   useEffect(() => {
     const trimmed = query.trim();
-    if (skipInitialSearchQueryRef.current !== null) {
-      if (trimmed === skipInitialSearchQueryRef.current) return undefined;
-      skipInitialSearchQueryRef.current = null;
+    if (skipInitialQueryRef.current !== null) {
+      if (trimmed === skipInitialQueryRef.current) return undefined;
+      skipInitialQueryRef.current = null;
     }
+
+    suggestAbortRef.current?.abort();
+    suggestAbortRef.current = null;
+
     if (!trimmed) {
+      suggestGenRef.current += 1;
       setSuggestions([]);
-      setProviderStatus({});
+      setDidYouMean(null);
       setError('');
       setLoading(false);
-      setOpen(false);
-      stateCbRef.current?.({
-        query: '',
-        local_results: [],
-        provider_results: [],
-        provider_status: {},
-        loading: false,
-        error: '',
-      });
+      setActiveIdx(-1);
       return undefined;
     }
 
+    const gen = suggestGenRef.current + 1;
+    suggestGenRef.current = gen;
     const controller = new AbortController();
+    suggestAbortRef.current = controller;
+
     const timer = setTimeout(async () => {
+      if (gen !== suggestGenRef.current || controller.signal.aborted) return;
       setLoading(true);
       setError('');
       setOpen(true);
-      stateCbRef.current?.({
-        query: trimmed,
-        local_results: [],
-        provider_results: [],
-        provider_status: {},
-        loading: true,
-        error: '',
-      });
       try {
-        const data = await searchCatalog(trimmed, controller.signal, token);
-        const local = (data.local_results || []).map((item) => ({
-          ...item,
-          _kind: 'local',
-        }));
-        const live = (data.provider_results || []).map((item) => ({
-          ...item,
-          _kind: 'live',
-          artists: Array.isArray(item.artists) ? item.artists.join(', ') : item.artists,
-        }));
-        const status = data.provider_status || {};
-        setSuggestions([...local, ...live].slice(0, 10));
-        setProviderStatus(status);
-        setActiveIdx(-1);
-        stateCbRef.current?.({
-          query: trimmed,
-          local_results: local,
-          provider_results: live,
-          provider_status: status,
-          loading: false,
-          error: '',
+        const data = await fetchSearchSuggestions(trimmed, 8, controller.signal, token);
+        if (controller.signal.aborted || gen !== suggestGenRef.current) return;
+        const rows = (data?.suggestions || []).map((item) => {
+          if (item.kind === 'track' && item.track) {
+            return {
+              ...item,
+              track: {
+                ...item.track,
+                _kind: item.track._kind || (item.track.master_track_id != null ? 'local' : 'live'),
+              },
+            };
+          }
+          return item;
         });
+        setSuggestions(rows);
+        setDidYouMean(data?.did_you_mean || null);
+        setActiveIdx(-1);
       } catch (err) {
-        if (err.name !== 'AbortError') {
-          const message = apiErrorText(err, 'Search is unavailable right now.');
-          setError(message);
+        if (err?.name !== 'AbortError' && !controller.signal.aborted && gen === suggestGenRef.current) {
+          setError(apiErrorText(err, 'Suggestions unavailable. Press Enter to search.'));
           setSuggestions([]);
-          setProviderStatus({});
+          setDidYouMean(null);
           setOpen(true);
-          stateCbRef.current?.({
-            query: trimmed,
-            local_results: [],
-            provider_results: [],
-            provider_status: {},
-            loading: false,
-            error: message,
-          });
         }
       } finally {
-        setLoading(false);
+        if (gen === suggestGenRef.current) {
+          setLoading(false);
+        }
+        if (suggestAbortRef.current === controller) {
+          suggestAbortRef.current = null;
+        }
       }
-    }, 400);
+    }, 180);
 
     return () => {
       clearTimeout(timer);
       controller.abort();
+      if (suggestAbortRef.current === controller) {
+        suggestAbortRef.current = null;
+      }
     };
   }, [query, token]);
 
@@ -148,24 +206,46 @@ export default function SearchBar({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
-  function selectItem(item) {
-    onSelectTrack(item);
+  function commitSearch(rawQuery) {
+    const trimmed = String(rawQuery || '').trim();
+    if (!trimmed) return;
+    setRecents(saveRecent(userId, trimmed));
+    setOpen(false);
+    setActiveIdx(-1);
+    if (trimmed !== query) {
+      skipInitialQueryRef.current = trimmed;
+      setQuery(trimmed);
+    }
+    if (onSubmitSearch) {
+      onSubmitSearch(trimmed);
+    } else {
+      onOpenFullSearch?.();
+    }
+  }
+
+  function selectSuggestion(item) {
+    if (item.kind === 'track' && item.track) {
+      setRecents(saveRecent(userId, item.title || query));
+      onSelectTrack(item.track);
+      setOpen(false);
+      setActiveIdx(-1);
+      return;
+    }
+    commitSearch(item.query || item.title);
+  }
+
+  function runTrackAction(action, track) {
+    if (!track) return;
+    action?.(track);
     setOpen(false);
     setActiveIdx(-1);
   }
 
-  function runSuggestionAction(action, item) {
-    action?.(item);
-    setOpen(false);
-    setActiveIdx(-1);
-  }
-
-  function openFullView() {
-    if (!query.trim()) return;
-    setOpen(false);
-    setActiveIdx(-1);
-    onOpenFullSearch?.();
-  }
+  const trimmedQuery = query.trim();
+  const showRecents = !trimmedQuery && recents.length > 0;
+  const navItems = showRecents
+    ? recents.map((text) => ({ kind: 'recent', title: text, query: text }))
+    : suggestions;
 
   function handleKeyDown(e) {
     if (e.key === 'Escape') {
@@ -173,49 +253,45 @@ export default function SearchBar({
       setActiveIdx(-1);
       return;
     }
-    if (e.key === 'Enter' && activeIdx < 0 && query.trim()) {
+    if (e.key === 'Enter' && activeIdx < 0 && trimmedQuery) {
       e.preventDefault();
-      if (!inSearchView) openFullView();
+      commitSearch(trimmedQuery);
       return;
     }
-    if (!open || suggestions.length === 0) return;
+    if (!open || navItems.length === 0) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setActiveIdx((prev) => (prev + 1) % suggestions.length);
+      setActiveIdx((prev) => (prev + 1) % navItems.length);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setActiveIdx((prev) => (prev <= 0 ? suggestions.length - 1 : prev - 1));
+      setActiveIdx((prev) => (prev <= 0 ? navItems.length - 1 : prev - 1));
     } else if (e.key === 'Home') {
       e.preventDefault();
       setActiveIdx(0);
     } else if (e.key === 'End') {
       e.preventDefault();
-      setActiveIdx(suggestions.length - 1);
+      setActiveIdx(navItems.length - 1);
     } else if (e.key === 'Enter' && activeIdx >= 0) {
       e.preventDefault();
-      selectItem(suggestions[activeIdx]);
+      const chosen = navItems[activeIdx];
+      if (chosen.kind === 'recent') commitSearch(chosen.query);
+      else selectSuggestion(chosen);
     }
   }
 
   function clearSearch() {
+    suggestGenRef.current += 1;
+    suggestAbortRef.current?.abort();
+    suggestAbortRef.current = null;
     setQuery('');
     setSuggestions([]);
-    setProviderStatus({});
+    setDidYouMean(null);
     setError('');
+    setLoading(false);
     setActiveIdx(-1);
-    setOpen(false);
+    setOpen(recents.length > 0);
     inputRef.current?.focus();
   }
-
-  const issues = Object.entries(providerStatus).filter(
-    ([, status]) => status && status.status !== 'ok'
-  );
-  const hardIssues = issues.filter(([, status]) => status.status === 'rate_limited' || status.status === 'error');
-  const note = hardIssues.length
-    ? 'Some live services did not respond. Showing what is available.'
-    : issues.length > 0
-      ? 'Some live services are not configured; library results still work.'
-      : 'Library results open in this room. Live results play on the provider.';
 
   const resultsId = `${inputId}-results`;
   const optionId = (index) => `${inputId}-option-${index}`;
@@ -235,9 +311,11 @@ export default function SearchBar({
           value={query}
           onChange={(e) => {
             setQuery(e.target.value);
-            if (!e.target.value.trim()) setOpen(false);
+            setOpen(true);
           }}
-          onFocus={() => suggestions.length > 0 && setOpen(true)}
+          onFocus={() => {
+            if (trimmedQuery || recents.length > 0) setOpen(true);
+          }}
           onKeyDown={handleKeyDown}
           placeholder="What do you want to play?"
           aria-autocomplete="list"
@@ -275,12 +353,45 @@ export default function SearchBar({
         )}
       </div>
 
-      {open && (
+      {open && (showRecents || trimmedQuery) && (
         <div id={resultsId} role="listbox" className="search-results">
-          {loading && (
+          {showRecents && (
+            <>
+              <div className="result-group result-group-actions" role="presentation">
+                <span>Recent searches</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setRecents(clearRecents(userId))}
+                >
+                  Clear
+                </button>
+              </div>
+              {recents.map((item, idx) => (
+                <button
+                  key={item}
+                  id={optionId(idx)}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === activeIdx}
+                  onMouseEnter={() => setActiveIdx(idx)}
+                  onClick={() => commitSearch(item)}
+                  className="result-row"
+                >
+                  <SearchIcon width={15} height={15} className="text-muted" />
+                  <span className="min-w-0">
+                    <span className="result-title block">{item}</span>
+                  </span>
+                  <span className="result-meta">Search</span>
+                </button>
+              ))}
+            </>
+          )}
+
+          {!showRecents && loading && (
             <>
               <div role="status" aria-live="polite" className="visually-hidden">
-                Searching catalogs…
+                Finding local suggestions…
               </div>
               <div className="search-skeleton" aria-hidden="true">
                 {[0, 1, 2].map((row) => (
@@ -297,162 +408,166 @@ export default function SearchBar({
             </>
           )}
 
-          {!loading && error && (
+          {!showRecents && !loading && error && (
             <div role="alert" className="search-status alert-error">
               {error}
             </div>
           )}
 
-          {!loading && !error && suggestions.length === 0 && (
-            <div role="status" className="search-status">
-              No results for “{query.trim()}”.
+          {!showRecents && !loading && didYouMean && (
+            <div className="search-did-you-mean">
+              <span>Did you mean </span>
+              <button
+                type="button"
+                className="search-dym-btn"
+                onClick={() => commitSearch(didYouMean)}
+              >
+                {didYouMean}
+              </button>
+              <span>?</span>
             </div>
           )}
 
-          {!loading &&
-            !error &&
-            suggestions.map((item, idx) => {
-              const isLive = item._kind === 'live';
-              const isLocalUpload =
-                !isLive &&
-                (item.is_local_upload === true ||
-                  item.is_local_upload === 1 ||
-                  item.source_scope === 'local_upload');
-              const isScraped = isLive && item.metadata_source === 'scrape';
-              const previous = suggestions[idx - 1];
-              const groupKey = isLive ? 'live' : isLocalUpload ? 'uploads' : 'library';
-              const previousGroupKey = previous
-                ? previous._kind === 'live'
-                  ? 'live'
-                  : previous.is_local_upload === true ||
-                      previous.is_local_upload === 1 ||
-                      previous.source_scope === 'local_upload'
-                    ? 'uploads'
-                    : 'library'
-                : null;
-              const showGroup = groupKey !== previousGroupKey;
-              const duration = isLive
-                ? formatMilliseconds(item.duration_ms)
-                : formatDuration(item.duration_seconds);
-              const unavailable = isLive && item.playable === false;
+          {!showRecents && !loading && !error && suggestions.length === 0 && (
+            <div role="status" className="search-status">
+              No local matches for “{trimmedQuery}”. Press Enter to search across providers.
+            </div>
+          )}
 
-              return (
-                <Fragment key={isLive ? `${item.provider}:${item.external_id}` : `local:${item.master_track_id}`}>
-                  {showGroup && (
-                    <div className="result-group" role="presentation" aria-hidden="true">
-                      {groupKey === 'uploads'
-                        ? 'Your uploads'
-                        : groupKey === 'live'
-                          ? 'Across services'
-                          : 'In your library'}
-                    </div>
-                  )}
-                  <div className="result-option-wrap" role="presentation" onMouseEnter={() => setActiveIdx(idx)}>
-                    <button
-                      id={optionId(idx)}
-                      type="button"
-                      role="option"
-                      aria-selected={idx === activeIdx}
-                      onClick={() => selectItem(item)}
-                      className="result-row"
-                    >
-                      {isLive ? (
-                        <ProviderMark platform={item.provider} showLabel={false} />
+          {!showRecents && !loading && !error && suggestions.map((item, idx) => {
+            const isTrack = item.kind === 'track' && item.track;
+            const track = item.track;
+            const isLive = isTrack && track._kind === 'live';
+            const isLocalUpload =
+              isTrack &&
+              !isLive &&
+              (track.is_local_upload === true ||
+                track.is_local_upload === 1 ||
+                track.source_scope === 'local_upload');
+            const previous = suggestions[idx - 1];
+            const showGroup = !previous || previous.kind !== item.kind;
+            const groupLabel = item.kind === 'track'
+              ? 'Tracks in your catalog'
+              : item.kind === 'artist'
+                ? 'Artists'
+                : 'Albums';
+            const duration = isTrack
+              ? (isLive ? formatMilliseconds(track.duration_ms) : formatDuration(track.duration_seconds))
+              : '';
+
+            return (
+              <Fragment key={`${item.kind}:${item.query || item.title}:${track?.master_track_id || idx}`}>
+                {showGroup && (
+                  <div className="result-group" role="presentation" aria-hidden="true">
+                    {groupLabel}
+                  </div>
+                )}
+                <div className="result-option-wrap" role="presentation" onMouseEnter={() => setActiveIdx(idx)}>
+                  <button
+                    id={optionId(idx)}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === activeIdx}
+                    onClick={() => selectSuggestion(item)}
+                    className="result-row"
+                  >
+                    {isTrack ? (
+                      isLive ? (
+                        <ProviderMark platform={track.provider} showLabel={false} />
                       ) : (
                         <LocalMark />
+                      )
+                    ) : item.kind === 'artist' ? (
+                      <span className="provider-tile" aria-hidden="true"><ArtistIcon width={14} height={14} /></span>
+                    ) : (
+                      <span className="provider-tile" aria-hidden="true"><AlbumIcon width={14} height={14} /></span>
+                    )}
+                    <span className="min-w-0">
+                      <span className="result-title block">{item.title}</span>
+                      <span className="result-sub block">
+                        {isTrack
+                          ? `${track.artists || (isLocalUpload ? 'Local upload' : 'Unknown artist')}${track.genre_name ? ` · ${track.genre_name}` : ''}`
+                          : item.kind === 'artist'
+                            ? 'Search artist across services'
+                            : 'Search album across services'}
+                      </span>
+                    </span>
+                    <span className="flex flex-col items-end gap-1">
+                      {duration && duration !== '0:00' && (
+                        <span className="result-meta tabular">{duration}</span>
                       )}
-                      <span className="min-w-0">
-                        <span className="result-title block">{item.title}</span>
-                        <span className="result-sub block">
-                          {item.artists || (isLocalUpload ? 'Local upload' : 'Unknown artist')}
-                          {item.genre_name ? ` · ${item.genre_name}` : ''}
-                          {unavailable ? ' · Unavailable' : ''}
-                        </span>
+                      <span className={`badge ${isLocalUpload ? 'badge-signal' : 'badge-muted'}`}>
+                        {isTrack ? (isLocalUpload ? 'Upload' : 'Library') : item.kind === 'artist' ? 'Artist' : 'Album'}
                       </span>
-                      <span className="flex flex-col items-end gap-1">
-                        <span className="result-meta tabular">{duration !== '0:00' ? duration : ''}</span>
-                        <span className="flex items-center gap-1">
-                          {isScraped && (
-                            <span className="badge badge-demo" title="Metadata parsed from public SoundCloud page">
-                              Scraped
-                            </span>
-                          )}
-                          <span className={`badge ${unavailable ? 'badge-demo' : isLocalUpload ? 'badge-signal' : 'badge-muted'}`}>
-                            {unavailable
-                              ? 'Unavailable'
-                              : isLive
-                                ? item.provider
-                                : isLocalUpload
-                                  ? 'Local upload'
-                                  : 'Library'}
-                          </span>
-                        </span>
-                      </span>
-                    </button>
-                    <div className="result-hover-tile" role="group" aria-label={`Actions for ${item.title}`}>
+                    </span>
+                  </button>
+
+                  {isTrack && (
+                    <div className="result-hover-tile" role="group" aria-label={`Actions for ${track.title}`}>
                       <button
                         type="button"
-                        onClick={() => runSuggestionAction(onSelectTrack, item)}
+                        onClick={() => runTrackAction(onSelectTrack, track)}
                         className="icon-btn icon-btn-sm result-action-btn"
-                        aria-label={`Play ${item.title} now`}
+                        aria-label={`Play ${track.title} now`}
                         title="Play now"
                       >
                         <PlayIcon width={13} height={13} />
                       </button>
                       <button
                         type="button"
-                        onClick={() => runSuggestionAction(onPlayNext, item)}
+                        onClick={() => runTrackAction(onPlayNext, track)}
                         className="icon-btn icon-btn-sm result-action-btn"
-                        aria-label={`Play ${item.title} next`}
+                        aria-label={`Play ${track.title} next`}
                         title="Play next"
                       >
                         <QueueIcon width={14} height={14} />
                       </button>
                       <button
                         type="button"
-                        onClick={() => runSuggestionAction(onAddToQueue, item)}
+                        onClick={() => runTrackAction(onAddToQueue, track)}
                         className="icon-btn icon-btn-sm result-action-btn"
-                        aria-label={`Add ${item.title} to queue`}
+                        aria-label={`Add ${track.title} to queue`}
                         title="Add to queue"
                       >
                         <ListPlusIcon width={14} height={14} />
                       </button>
-                      {isLive && <button
-                        type="button"
-                        onClick={() => runSuggestionAction(onSaveToLibrary, item)}
-                        className="icon-btn icon-btn-sm result-action-btn"
-                        aria-label={`Save ${item.title} to library`}
-                        title="Save to library"
-                      >
-                        <LibraryIcon width={14} height={14} />
-                      </button>}
+                      {isLive && (
+                        <button
+                          type="button"
+                          onClick={() => runTrackAction(onSaveToLibrary, track)}
+                          className="icon-btn icon-btn-sm result-action-btn"
+                          aria-label={`Save ${track.title} to library`}
+                          title="Save to library"
+                        >
+                          <LibraryIcon width={14} height={14} />
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => runSuggestionAction(onRequestAddToPlaylist, item)}
+                        onClick={() => runTrackAction(onRequestAddToPlaylist, track)}
                         className="icon-btn icon-btn-sm result-action-btn"
-                        aria-label={`Add ${item.title} to a playlist`}
+                        aria-label={`Add ${track.title} to a playlist`}
                         title="Add to playlist"
                       >
                         <ListPlusIcon width={14} height={14} />
                       </button>
                     </div>
-                  </div>
-                </Fragment>
-              );
-            })}
+                  )}
+                </div>
+              </Fragment>
+            );
+          })}
 
-          {!loading && !error && (
+          {!showRecents && trimmedQuery && (
             <div className="result-footer">
-              <span>{note}</span>
-              {suggestions.length > 0 && (
-                <button
-                  type="button"
-                  onClick={openFullView}
-                  className="btn btn-ghost btn-sm"
-                >
-                  Show all results
-                </button>
-              )}
+              <span>Local suggestions · press Enter for Spotify, YouTube &amp; SoundCloud</span>
+              <button
+                type="button"
+                onClick={() => commitSearch(trimmedQuery)}
+                className="btn btn-primary btn-sm"
+              >
+                Show all results
+              </button>
             </div>
           )}
         </div>

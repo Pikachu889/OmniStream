@@ -316,6 +316,26 @@
 .sidebar-pl-row[aria-current="page"] .sidebar-pl-title {
   color: var(--color-signal);
 }
+.liked-row-tile,
+.drift-row-tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  flex: 0 0 auto;
+  border-radius: 6px;
+}
+.liked-row-tile {
+  background: linear-gradient(145deg, color-mix(in srgb, var(--color-coral) 32%, var(--color-raised)) 0%, var(--color-ink-deep) 100%);
+  color: var(--color-coral);
+  border: 1px solid color-mix(in srgb, var(--color-coral) 26%, transparent);
+}
+.drift-row-tile {
+  background: rgba(217, 164, 91, 0.14);
+  color: var(--color-demo);
+  border: 1px solid rgba(217, 164, 91, 0.3);
+}
 .sidebar-pl-meta {
   display: block;
   overflow: hidden;

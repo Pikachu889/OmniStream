@@ -2,6 +2,7 @@ const express = require('express');
 const db = require('../config/db');
 const { optionalAuth } = require('../middleware/auth');
 const { getSearchTrie } = require('../services/dsaRegistry');
+const { escapeSqlLike, getLocalSearchSuggestions } = require('../services/searchService');
 
 const router = express.Router();
 
@@ -15,6 +16,27 @@ function stripTrieMetadata(metadata = {}) {
   const { local_upload_owner_id, ...safe } = metadata;
   return safe;
 }
+
+router.get('/suggestions', optionalAuth, async (req, res, next) => {
+  try {
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!rawQuery) {
+      return res.json({ query: '', suggestions: [], did_you_mean: null });
+    }
+    if (rawQuery.length > 100) {
+      return res.status(400).json({ error: 'Query length must not exceed 100 characters' });
+    }
+    const limit = Math.min(Math.max(Number(req.query.limit) || 8, 1), 20);
+    const result = await getLocalSearchSuggestions({
+      query: rawQuery,
+      limit,
+      userId: req.user?.user_id || 0,
+    });
+    return res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
 
 router.get('/', optionalAuth, async (req, res, next) => {
   try {
@@ -59,23 +81,31 @@ router.get('/', optionalAuth, async (req, res, next) => {
     }
 
     // 2. Parameterized MySQL LIKE/FULLTEXT fallback for substring & artist matches
-    const likePattern = `%${rawQuery}%`;
+    // Correlated EXISTS preserves full co-artist credits in GROUP_CONCAT(DISTINCT a_all.name ...).
+    const likePattern = `%${escapeSqlLike(rawQuery)}%`;
     const dbRows = await db.query(
       `SELECT mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name,
               COALESCE(MAX(al.cover_art_url), MAX(mt.artwork_url)) AS cover_art_url,
-              COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.image_url END), MAX(a.image_url)) AS artist_image_url,
-              GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists
+              COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a_all.image_url END), MAX(a_all.image_url)) AS artist_image_url,
+              GROUP_CONCAT(DISTINCT a_all.name ORDER BY a_all.name SEPARATOR ', ') AS artists
        FROM Master_Tracks mt
        INNER JOIN Genres g ON g.genre_id = mt.genre_id
        LEFT JOIN Albums al ON al.album_id = mt.album_id
        LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
-       LEFT JOIN Artists a ON a.artist_id = ta.artist_id
+       LEFT JOIN Artists a_all ON a_all.artist_id = ta.artist_id
        WHERE mt.status = 'Active'
          AND NOT EXISTS (
            SELECT 1 FROM Local_Uploads lu
            WHERE lu.master_track_id = mt.master_track_id AND lu.owner_id <> ?
          )
-         AND (mt.title LIKE ? OR a.name LIKE ?)
+         AND EXISTS (
+           SELECT 1
+           FROM Master_Tracks mt_match
+           LEFT JOIN Track_Artists ta_match ON ta_match.master_track_id = mt_match.master_track_id
+           LEFT JOIN Artists a ON a.artist_id = ta_match.artist_id
+           WHERE mt_match.master_track_id = mt.master_track_id
+             AND (mt.title LIKE ? OR a.name LIKE ?)
+         )
        GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name
        ORDER BY mt.total_plays DESC, mt.master_track_id ASC
        LIMIT ?`,

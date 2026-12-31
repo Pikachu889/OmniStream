@@ -6,6 +6,7 @@ const { recordAuditLog } = require('../services/operationalSafety');
 const {
   streamCache,
   getStreamCacheKey,
+  getStrictStreamCacheKey,
   invalidateTrackStreamCache,
 } = require('../services/dsaRegistry');
 const {
@@ -13,6 +14,7 @@ const {
   buildPlaybackMetadata,
   verifyPlatformSourceRow,
   resolvePlaybackFallback,
+  resolvePlaybackForPlatform,
 } = require('../services/playbackResolver');
 
 const router = express.Router();
@@ -34,6 +36,66 @@ async function canModifyTrackSources(user, trackId) {
 }
 
 const VALID_PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload']);
+const LIVE_RESOLVE_PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud']);
+
+router.post('/playback/resolve', fallbackRateLimiter, optionalAuth, async (req, res, next) => {
+  try {
+    const { track, platform } = req.body || {};
+    if (!LIVE_RESOLVE_PLATFORMS.has(platform)) {
+      return res.status(400).json({ error: 'platform must be Spotify, YouTube, or SoundCloud' });
+    }
+    if (!track || typeof track !== 'object' || Array.isArray(track)) {
+      return res.status(400).json({ error: 'A valid track object is required' });
+    }
+    const title = typeof track.title === 'string' ? track.title.trim() : '';
+    if (!title || title.length > 255) {
+      return res.status(400).json({ error: 'track.title is required and must be 1-255 characters' });
+    }
+    if (
+      track.artists !== undefined &&
+      track.artists !== null &&
+      typeof track.artists !== 'string' &&
+      (!Array.isArray(track.artists) || track.artists.some((a) => typeof a !== 'string'))
+    ) {
+      return res.status(400).json({ error: 'track.artists must be a string or array of strings' });
+    }
+    const durationMs =
+      track.duration_ms === undefined || track.duration_ms === null ? 0 : Number(track.duration_ms);
+    if (!Number.isFinite(durationMs) || durationMs < 0) {
+      return res.status(400).json({ error: 'track.duration_ms must be a non-negative number' });
+    }
+    if (
+      track.isrc !== undefined &&
+      track.isrc !== null &&
+      (typeof track.isrc !== 'string' || track.isrc.trim().length > 20)
+    ) {
+      return res.status(400).json({ error: 'track.isrc must be a string up to 20 characters' });
+    }
+
+    const resolved = await resolvePlaybackForPlatform({
+      track: {
+        title,
+        artists: track.artists ?? [],
+        duration_ms: durationMs,
+        isrc: track.isrc ? track.isrc.trim() : null,
+      },
+      platform,
+      userId: req.user?.user_id || null,
+    });
+
+    if (!resolved) {
+      return res.status(404).json({
+        error: `No verified ${platform} source available for this track`,
+        code: 'REQUESTED_SOURCE_UNAVAILABLE',
+        requested_platform: platform,
+      });
+    }
+
+    return res.json(resolved);
+  } catch (err) {
+    next(err);
+  }
+});
 
 router.post('/playback/fallback', fallbackRateLimiter, optionalAuth, async (req, res, next) => {
   try {
@@ -265,7 +327,7 @@ router.get('/:id/sources', requireAuth, async (req, res, next) => {
   }
 });
 
-router.get('/:id/stream', async (req, res, next) => {
+router.get('/:id/stream', optionalAuth, async (req, res, next) => {
   try {
     const trackId = Number(req.params.id);
     if (!Number.isInteger(trackId) || trackId <= 0) {
@@ -275,6 +337,73 @@ router.get('/:id/stream', async (req, res, next) => {
     const preferredPlatform = req.query.platform ? String(req.query.platform) : '';
     if (preferredPlatform && !VALID_PLATFORMS.has(preferredPlatform)) {
       return res.status(400).json({ error: 'Invalid platform parameter' });
+    }
+
+    const strict = req.query.strict === '1' || req.query.strict === 'true';
+
+    if (strict) {
+      if (!preferredPlatform) {
+        return res.status(400).json({ error: 'A valid platform parameter is required when strict=1' });
+      }
+      const userScope = req.user?.user_id ? String(req.user.user_id) : 'anon';
+      const strictCacheKey = getStrictStreamCacheKey(trackId, preferredPlatform, userScope);
+      const cachedStrict = streamCache.get(strictCacheKey);
+      if (cachedStrict) {
+        return res.json({ ...cachedStrict, cached: true });
+      }
+
+      const rows = await db.query(
+        `SELECT ps.source_id, ps.master_track_id, ps.platform, ps.external_track_id, ps.stream_uri,
+                (
+                  SELECT lu.owner_id
+                  FROM Local_Uploads lu
+                  WHERE lu.source_id = ps.source_id OR lu.master_track_id = ps.master_track_id
+                  LIMIT 1
+                ) AS local_upload_owner_id
+         FROM Platform_Sources ps
+         INNER JOIN Master_Tracks mt ON mt.master_track_id = ps.master_track_id
+         WHERE ps.master_track_id = ?
+           AND ps.platform = ?
+           AND ps.is_available = TRUE
+           AND mt.status = 'Active'
+         ORDER BY ps.source_id ASC
+         LIMIT 1`,
+        [trackId, preferredPlatform]
+      );
+      const row = rows[0];
+      if (!row) {
+        return res.status(404).json({
+          error: `Requested ${preferredPlatform} source is unavailable for this track`,
+          code: 'REQUESTED_SOURCE_UNAVAILABLE',
+          requested_platform: preferredPlatform,
+        });
+      }
+      if (row.platform === 'Local_Upload') {
+        if (!req.user || row.local_upload_owner_id == null || Number(row.local_upload_owner_id) !== Number(req.user.user_id)) {
+          return res.status(404).json({
+            error: `Requested ${preferredPlatform} source is unavailable for this track`,
+            code: 'REQUESTED_SOURCE_UNAVAILABLE',
+            requested_platform: preferredPlatform,
+          });
+        }
+      }
+
+      const playbackMeta = buildPlaybackMetadata(row);
+      const payload = {
+        source_id: row.source_id,
+        master_track_id: row.master_track_id,
+        platform: row.platform,
+        external_track_id: row.external_track_id,
+        stream_uri: row.stream_uri,
+        ...playbackMeta,
+        fallback_triggered: false,
+        match_confidence: 100.0,
+        requested_source_id: row.source_id,
+        requested_platform: preferredPlatform,
+        cached: false,
+      };
+      streamCache.put(strictCacheKey, payload);
+      return res.json(payload);
     }
 
     const cacheKey = getStreamCacheKey(trackId, preferredPlatform);
@@ -294,6 +423,16 @@ router.get('/:id/stream', async (req, res, next) => {
     const resolved = rows && rows[0];
     if (!resolved) {
       return res.status(404).json({ error: 'No available stream source for this track' });
+    }
+
+    if (resolved.platform === 'Local_Upload') {
+      const uploadRows = await db.query(
+        `SELECT owner_id FROM Local_Uploads WHERE source_id = ? OR master_track_id = ? LIMIT 1`,
+        [resolved.source_id, resolved.master_track_id]
+      );
+      if (!req.user || !uploadRows.length || Number(uploadRows[0].owner_id) !== Number(req.user.user_id)) {
+        return res.status(404).json({ error: 'No available stream source for this track' });
+      }
     }
 
     const fallbackTriggered = Boolean(resolved.fallback_triggered);
@@ -332,7 +471,9 @@ router.get('/:id/stream', async (req, res, next) => {
       cached: false,
     };
 
-    streamCache.put(cacheKey, payload);
+    if (resolved.platform !== 'Local_Upload') {
+      streamCache.put(cacheKey, payload);
+    }
     return res.json(payload);
   } catch (err) {
     next(err);

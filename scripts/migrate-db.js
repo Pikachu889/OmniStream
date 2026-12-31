@@ -17,6 +17,7 @@ const MIGRATIONS = [
   'db/14_track_genre_backfill.sql',
   'db/15_profile_password_recovery.sql',
   'db/16_email_change.sql',
+  'db/17_playback_likes_sync.sql',
 ];
 
 async function main() {

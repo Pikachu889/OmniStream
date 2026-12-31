@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react';
 import {
   AlertIcon,
   BlendIcon,
+  DriftIcon,
+  HeartIcon,
   LibraryIcon,
   PlusIcon,
   RefreshIcon,
@@ -9,6 +11,7 @@ import {
 } from './ui/Icons';
 import TrackArtwork from './ui/TrackArtwork';
 import { formatCount, playlistTypeLabel } from '../lib/format';
+import { useLikesCount } from '../lib/likes';
 
 const TYPE_FILTERS = [
   { key: 'all', label: 'All' },
@@ -43,12 +46,16 @@ export default function LibrarySidebar({
   onCloseDrawer,
   onSelectPlaylist,
   onNavigateLibrary,
+  onNavigateLikes,
+  driftCount = 0,
+  onOpenDrift,
   onRetry,
   onCreatePlaylist,
   onCreateBlend,
   onImport,
 }) {
   const [typeFilter, setTypeFilter] = useState('all');
+  const { count: likesCount, loaded: likesLoaded } = useLikesCount();
 
   const filteredPlaylists = useMemo(() => {
     if (typeFilter === 'all') return playlists;
@@ -128,6 +135,53 @@ export default function LibrarySidebar({
       )}
 
       <div className="sidebar-scroll">
+        {onNavigateLikes && (
+          <button
+            type="button"
+            className="sidebar-pl-row sidebar-liked-row"
+            aria-current={activeView === 'likes' ? 'page' : undefined}
+            title={likesLoaded ? `Liked Songs · ${formatCount(likesCount)} tracks` : 'Liked Songs'}
+            onClick={() => {
+              onNavigateLikes();
+              onCloseDrawer?.();
+            }}
+          >
+            <span className="liked-row-tile" aria-hidden="true">
+              <HeartIcon width={18} height={18} filled />
+            </span>
+            <span className="sidebar-pl-text min-w-0 flex-1">
+              <span className="sidebar-pl-title">Liked Songs</span>
+              <span className="sidebar-pl-meta">
+                {likesLoaded
+                  ? `${formatCount(likesCount)} track${likesCount === 1 ? '' : 's'}`
+                  : 'Pinned collection'}
+              </span>
+            </span>
+          </button>
+        )}
+
+        {driftCount > 0 && onOpenDrift && (
+          <button
+            type="button"
+            className="sidebar-pl-row sidebar-drift-row"
+            onClick={() => {
+              onOpenDrift();
+              onCloseDrawer?.();
+            }}
+            title={`${driftCount} playlist sync difference${driftCount === 1 ? '' : 's'}`}
+          >
+            <span className="drift-row-tile" aria-hidden="true">
+              <DriftIcon width={16} height={16} />
+            </span>
+            <span className="sidebar-pl-text min-w-0 flex-1">
+              <span className="sidebar-pl-title">Sync updates</span>
+              <span className="sidebar-pl-meta">
+                {driftCount} playlist{driftCount === 1 ? '' : 's'} changed
+              </span>
+            </span>
+          </button>
+        )}
+
         {loading && (
           <>
             <p className="visually-hidden" role="status" aria-live="polite">

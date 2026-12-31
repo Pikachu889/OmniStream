@@ -34,6 +34,7 @@ function normalizeProviderTrack(raw) {
     external_id: String(raw.external_id),
     title: String(raw.title),
     artists: Array.isArray(raw.artists) ? raw.artists.map(String) : [],
+    album_title: raw.album_title ? String(raw.album_title) : null,
     duration_ms: Number.isFinite(Number(raw.duration_ms)) ? Number(raw.duration_ms) : 0,
     isrc: raw.isrc ? String(raw.isrc) : null,
     artwork_url: normalizeArtworkUrl(raw.artwork_url),
@@ -109,6 +110,7 @@ function deriveOperation(provider, url, method) {
     if (/^\/v1\/playlists\/[^/]+\/items$/.test(pathname)) {
       return upperMethod === 'POST' ? 'spotify.playlist_items.add' : 'spotify.playlist_items.list';
     }
+    if (/^\/v1\/playlists\/[^/]+$/.test(pathname)) return 'spotify.playlist.get';
     if (/^\/v1\/tracks\/[^/]+$/.test(pathname)) return 'spotify.track.get';
   }
 
@@ -129,6 +131,7 @@ function deriveOperation(provider, url, method) {
     if (pathname === '/oauth/token') return 'soundcloud.oauth.token';
     if (pathname === '/me') return 'soundcloud.profile.get';
     if (pathname === '/tracks') return 'soundcloud.search';
+    if (/^\/tracks\/[^/]+$/.test(pathname)) return 'soundcloud.track.get';
     if (pathname === '/me/playlists') return 'soundcloud.playlists.list';
     if (/^\/playlists\/[^/]+$/.test(pathname)) return 'soundcloud.playlist.get';
   }

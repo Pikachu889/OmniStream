@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import ProviderMark from './ui/ProviderMark';
 import TrackArtwork from './ui/TrackArtwork';
 import ContextMenu from './ui/ContextMenu';
+import LikeButton from './ui/LikeButton';
 import {
   ListPlusIcon,
   PlayIcon,
@@ -50,6 +51,7 @@ export default function HomeView({
   onOpenSync,
   onBlendWithUser,
   onRetryAll,
+  onLikeError,
 }) {
   const [tab, setTab] = useState('all');
   const featuredPlaylists = playlists.slice(0, 8);
@@ -298,23 +300,32 @@ export default function HomeView({
                       <h3 className="media-card-title">{item.title}</h3>
                       <p className="media-card-sub">{item.artists}</p>
                     </div>
-                    <ContextMenu
-                      label={`More actions for ${item.title}`}
-                      items={[
-                        {
-                          id: 'play-next',
-                          label: 'Play next',
-                          icon: <QueueIcon width={14} height={14} />,
-                          onSelect: () => onPlayNext(firstLive),
-                        },
-                        {
-                          id: 'add-queue',
-                          label: 'Add to queue',
-                          icon: <ListPlusIcon width={14} height={14} />,
-                          onSelect: () => onAddToQueue(firstLive),
-                        },
-                      ]}
-                    />
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <LikeButton
+                        track={firstLive}
+                        authToken={token}
+                        onRequireAuth={onOpenAuth}
+                        onError={onLikeError}
+                        size={14}
+                      />
+                      <ContextMenu
+                        label={`More actions for ${item.title}`}
+                        items={[
+                          {
+                            id: 'play-next',
+                            label: 'Play next',
+                            icon: <QueueIcon width={14} height={14} />,
+                            onSelect: () => onPlayNext(firstLive),
+                          },
+                          {
+                            id: 'add-queue',
+                            label: 'Add to queue',
+                            icon: <ListPlusIcon width={14} height={14} />,
+                            onSelect: () => onAddToQueue(firstLive),
+                          },
+                        ]}
+                      />
+                    </div>
                   </div>
 
                   <div className="media-card-actions" aria-label={`Choose provider for ${item.title}`}>
@@ -545,29 +556,37 @@ export default function HomeView({
                   </div>
                   <span className="track-time">{formatDuration(track.duration_seconds)}</span>
 
-                  <ContextMenu
-                    label={`More actions for ${track.title}`}
-                    items={[
-                      {
-                        id: 'play',
-                        label: 'Play now',
-                        icon: <PlayIcon width={13} height={13} />,
-                        onSelect: () => onPlayTrack(track),
-                      },
-                      {
-                        id: 'play-next',
-                        label: 'Play next',
-                        icon: <QueueIcon width={14} height={14} />,
-                        onSelect: () => onPlayNext(track),
-                      },
-                      {
-                        id: 'add-queue',
-                        label: 'Add to queue',
-                        icon: <ListPlusIcon width={14} height={14} />,
-                        onSelect: () => onAddToQueue(track),
-                      },
-                    ]}
-                  />
+                  <div className="flex items-center justify-end gap-0.5">
+                    <LikeButton
+                      track={track}
+                      authToken={token}
+                      onRequireAuth={onOpenAuth}
+                      onError={onLikeError}
+                    />
+                    <ContextMenu
+                      label={`More actions for ${track.title}`}
+                      items={[
+                        {
+                          id: 'play',
+                          label: 'Play now',
+                          icon: <PlayIcon width={13} height={13} />,
+                          onSelect: () => onPlayTrack(track),
+                        },
+                        {
+                          id: 'play-next',
+                          label: 'Play next',
+                          icon: <QueueIcon width={14} height={14} />,
+                          onSelect: () => onPlayNext(track),
+                        },
+                        {
+                          id: 'add-queue',
+                          label: 'Add to queue',
+                          icon: <ListPlusIcon width={14} height={14} />,
+                          onSelect: () => onAddToQueue(track),
+                        },
+                      ]}
+                    />
+                  </div>
                 </div>
               );
             })}

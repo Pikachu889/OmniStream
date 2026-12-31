@@ -3,6 +3,8 @@ const db = require('../config/db');
 const { requireAuth } = require('../middleware/auth');
 const { recordAuditLog } = require('../services/operationalSafety');
 const { requestEmailChange, confirmEmailChange } = require('../services/emailChange');
+const { ADAPTERS } = require('../providers');
+const { materializeProviderTrack } = require('../services/catalogMaterializer');
 const {
   MAX_AVATAR_BYTES,
   detectAvatarMimeType,
@@ -309,6 +311,362 @@ router.post('/me/artist-interests', async (req, res, next) => {
     next(error);
   } finally {
     if (connection) connection.release();
+  }
+});
+
+function encodeLikesCursor(likedAt, masterTrackId) {
+  const iso = likedAt instanceof Date ? likedAt.toISOString() : String(likedAt);
+  return Buffer.from(
+    JSON.stringify({ liked_at: iso, master_track_id: Number(masterTrackId) }),
+    'utf8'
+  ).toString('base64url');
+}
+
+function decodeLikesCursor(raw) {
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > 512) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw.trim(), 'base64url').toString('utf8'));
+    if (!parsed || typeof parsed !== 'object') return null;
+    const date = new Date(parsed.liked_at);
+    const id = Number(parsed.master_track_id);
+    if (Number.isNaN(date.getTime()) || !Number.isInteger(id) || id <= 0) return null;
+    return { liked_at: date, master_track_id: id };
+  } catch {
+    return null;
+  }
+}
+
+router.get('/me/likes', async (req, res, next) => {
+  try {
+    const userId = req.user.user_id;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
+    let cursor = null;
+    if (req.query.cursor !== undefined && String(req.query.cursor).trim() !== '') {
+      cursor = decodeLikesCursor(String(req.query.cursor));
+      if (!cursor) {
+        return res.status(400).json({ error: 'Invalid cursor parameter.' });
+      }
+    }
+
+    const params = [userId, userId, userId];
+    let cursorClause = '';
+    if (cursor) {
+      cursorClause = ' AND (ult.liked_at < ? OR (ult.liked_at = ? AND ult.master_track_id < ?))';
+      params.push(cursor.liked_at, cursor.liked_at, cursor.master_track_id);
+    }
+    params.push(limit + 1);
+
+    const rows = await db.query(
+      `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.is_demo,
+              g.genre_name, al.title AS album_title,
+              COALESCE(al.cover_art_url, MAX(mt.artwork_url)) AS cover_art_url,
+              COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.image_url END), MAX(a.image_url)) AS artist_image_url,
+              COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.name END), MAX(a.name)) AS primary_artist_name,
+              GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
+              COUNT(DISTINCT CASE WHEN ps.is_available = TRUE THEN ps.source_id END) AS available_sources,
+              MAX(CASE WHEN lu_own.upload_id IS NOT NULL THEN 1 ELSE 0 END) AS is_local_upload,
+              MAX(lu_own.upload_id) AS upload_id,
+              ult.liked_at
+       FROM User_Liked_Tracks ult
+       INNER JOIN Master_Tracks mt ON mt.master_track_id = ult.master_track_id
+       INNER JOIN Genres g ON g.genre_id = mt.genre_id
+       LEFT JOIN Albums al ON al.album_id = mt.album_id
+       LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
+       LEFT JOIN Artists a ON a.artist_id = ta.artist_id
+       LEFT JOIN Platform_Sources ps ON ps.master_track_id = mt.master_track_id
+       LEFT JOIN Local_Uploads lu_own
+         ON lu_own.master_track_id = mt.master_track_id AND lu_own.owner_id = ?
+       WHERE ult.user_id = ?
+         AND mt.status = 'Active'
+         AND mt.is_demo = FALSE
+         AND NOT EXISTS (
+           SELECT 1 FROM Local_Uploads lu_other
+           WHERE lu_other.master_track_id = mt.master_track_id AND lu_other.owner_id <> ?
+         )${cursorClause}
+       GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, mt.is_demo,
+                g.genre_name, al.title, al.cover_art_url, ult.liked_at
+       ORDER BY ult.liked_at DESC, ult.master_track_id DESC
+       LIMIT ?`,
+      params
+    );
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const tracks = pageRows.map((row) => ({
+      ...row,
+      is_local_upload: Boolean(Number(row.is_local_upload)),
+      liked: true,
+    }));
+    const last = pageRows[pageRows.length - 1];
+    const next_cursor = hasMore && last
+      ? encodeLikesCursor(last.liked_at, last.master_track_id)
+      : null;
+
+    const countRows = await db.query(
+      `SELECT COUNT(*) AS total_count
+       FROM User_Liked_Tracks ult
+       INNER JOIN Master_Tracks mt ON mt.master_track_id = ult.master_track_id
+       WHERE ult.user_id = ?
+         AND mt.status = 'Active'
+         AND mt.is_demo = FALSE
+         AND NOT EXISTS (
+           SELECT 1 FROM Local_Uploads lu_other
+           WHERE lu_other.master_track_id = mt.master_track_id AND lu_other.owner_id <> ?
+         )`,
+      [userId, userId]
+    );
+    const total_count = Number(countRows[0]?.total_count ?? tracks.length);
+
+    return res.json({ tracks, next_cursor, total_count });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/me/likes/state', async (req, res, next) => {
+  try {
+    const requested = req.body?.tracks;
+    if (!Array.isArray(requested) || requested.length > 100) {
+      return res.status(400).json({ error: 'tracks must be an array of at most 100 entries.' });
+    }
+    if (!requested.length) {
+      return res.json({ tracks: [] });
+    }
+
+    const userId = req.user.user_id;
+    const normalized = requested.map((entry) => {
+      const mtId = entry?.master_track_id != null ? Number(entry.master_track_id) : null;
+      const validMtId = Number.isInteger(mtId) && mtId > 0 ? mtId : null;
+      const provider = typeof entry?.provider === 'string' && ADAPTERS[entry.provider] ? entry.provider : null;
+      const externalId = typeof entry?.external_id === 'string' && entry.external_id.trim()
+        ? entry.external_id.trim().slice(0, 255)
+        : null;
+      return {
+        master_track_id: validMtId,
+        provider,
+        external_id: externalId,
+      };
+    });
+
+    // Resolve canonical master_track_id for live (provider, external_id) entries
+    const livePairs = [];
+    const seenPairs = new Set();
+    for (const item of normalized) {
+      if (item.master_track_id == null && item.provider && item.external_id) {
+        const pairKey = `${item.provider}:${item.external_id}`;
+        if (!seenPairs.has(pairKey)) {
+          seenPairs.add(pairKey);
+          livePairs.push({ provider: item.provider, external_id: item.external_id, pairKey });
+        }
+      }
+    }
+
+    const pairToMasterId = new Map();
+    if (livePairs.length > 0) {
+      const clauses = livePairs.map(() => '(ps.platform = ? AND ps.external_track_id = ?)').join(' OR ');
+      const pairParams = livePairs.flatMap((p) => [p.provider, p.external_id]);
+      const sourceRows = await db.query(
+        `SELECT ps.platform, ps.external_track_id, ps.master_track_id
+         FROM Platform_Sources ps
+         INNER JOIN Master_Tracks mt ON mt.master_track_id = ps.master_track_id
+         WHERE mt.status = 'Active' AND mt.is_demo = FALSE AND (${clauses})`,
+        pairParams
+      );
+      for (const row of sourceRows || []) {
+        pairToMasterId.set(`${row.platform}:${row.external_track_id}`, Number(row.master_track_id));
+      }
+    }
+
+    const candidateMasterIds = new Set();
+    for (const item of normalized) {
+      if (item.master_track_id != null) {
+        candidateMasterIds.add(item.master_track_id);
+      } else if (item.provider && item.external_id) {
+        const resolved = pairToMasterId.get(`${item.provider}:${item.external_id}`);
+        if (resolved != null) candidateMasterIds.add(resolved);
+      }
+    }
+
+    const blockedUploadIds = new Set();
+    const likedMasterIds = new Set();
+    if (candidateMasterIds.size > 0) {
+      const ids = [...candidateMasterIds];
+      const placeholders = ids.map(() => '?').join(', ');
+      const uploadRows = await db.query(
+        `SELECT master_track_id, owner_id FROM Local_Uploads WHERE master_track_id IN (${placeholders})`,
+        ids
+      );
+      for (const row of uploadRows || []) {
+        if (Number(row.owner_id) !== Number(userId)) {
+          blockedUploadIds.add(Number(row.master_track_id));
+        }
+      }
+
+      const accessibleIds = ids.filter((id) => !blockedUploadIds.has(id));
+      if (accessibleIds.length > 0) {
+        const accPlaceholders = accessibleIds.map(() => '?').join(', ');
+        const likedRows = await db.query(
+          `SELECT ult.master_track_id
+           FROM User_Liked_Tracks ult
+           INNER JOIN Master_Tracks mt ON mt.master_track_id = ult.master_track_id
+           WHERE ult.user_id = ?
+             AND mt.status = 'Active'
+             AND mt.is_demo = FALSE
+             AND ult.master_track_id IN (${accPlaceholders})`,
+          [userId, ...accessibleIds]
+        );
+        for (const row of likedRows || []) {
+          likedMasterIds.add(Number(row.master_track_id));
+        }
+      }
+    }
+
+    const tracks = normalized.map((item) => {
+      let resolvedMasterId = item.master_track_id;
+      if (resolvedMasterId == null && item.provider && item.external_id) {
+        resolvedMasterId = pairToMasterId.get(`${item.provider}:${item.external_id}`) ?? null;
+      }
+      if (resolvedMasterId != null && blockedUploadIds.has(resolvedMasterId)) {
+        return {
+          master_track_id: item.master_track_id,
+          provider: item.provider,
+          external_id: item.external_id,
+          liked: false,
+        };
+      }
+      return {
+        master_track_id: resolvedMasterId,
+        provider: item.provider,
+        external_id: item.external_id,
+        liked: resolvedMasterId != null && likedMasterIds.has(resolvedMasterId),
+      };
+    });
+
+    return res.json({ tracks });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.put('/me/likes', async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    if (typeof body.liked !== 'boolean') {
+      return res.status(400).json({ error: 'liked must be a boolean.' });
+    }
+    const desiredLiked = body.liked;
+    const userId = req.user.user_id;
+
+    if (body.master_track_id !== undefined && body.master_track_id !== null) {
+      const masterTrackId = Number(body.master_track_id);
+      if (!Number.isInteger(masterTrackId) || masterTrackId <= 0) {
+        return res.status(400).json({ error: 'master_track_id must be a positive integer.' });
+      }
+
+      const rows = await db.query(
+        `SELECT mt.master_track_id, mt.status, mt.is_demo,
+                (SELECT MAX(lu.owner_id) FROM Local_Uploads lu WHERE lu.master_track_id = mt.master_track_id) AS local_upload_owner_id
+         FROM Master_Tracks mt
+         WHERE mt.master_track_id = ?
+         LIMIT 1`,
+        [masterTrackId]
+      );
+      const track = rows[0];
+      if (!track) {
+        return res.status(404).json({ error: 'Track not found.' });
+      }
+      if (track.local_upload_owner_id != null && Number(track.local_upload_owner_id) !== Number(userId)) {
+        return res.status(403).json({ error: 'Forbidden: you cannot access another user\'s private upload.' });
+      }
+      if (track.status !== 'Active' || Boolean(track.is_demo)) {
+        if (!desiredLiked) {
+          await db.query(
+            `DELETE FROM User_Liked_Tracks WHERE user_id = ? AND master_track_id = ?`,
+            [userId, masterTrackId]
+          );
+          return res.json({ master_track_id: masterTrackId, liked: false });
+        }
+        return res.status(404).json({ error: 'Track is unavailable for liking.' });
+      }
+
+      if (desiredLiked) {
+        await db.query(
+          `INSERT IGNORE INTO User_Liked_Tracks (user_id, master_track_id) VALUES (?, ?)`,
+          [userId, masterTrackId]
+        );
+      } else {
+        await db.query(
+          `DELETE FROM User_Liked_Tracks WHERE user_id = ? AND master_track_id = ?`,
+          [userId, masterTrackId]
+        );
+      }
+      return res.json({ master_track_id: masterTrackId, liked: desiredLiked });
+    }
+
+    const provider = typeof body.provider === 'string' ? body.provider : '';
+    const externalId = typeof body.external_id === 'string' ? body.external_id.trim() : '';
+    if (!ADAPTERS[provider] || !externalId || externalId.length > 255) {
+      return res.status(400).json({ error: 'Provide either master_track_id or valid provider and external_id.' });
+    }
+
+    if (!desiredLiked) {
+      // Exact DB lookup ONLY: never create tracks or hit remote providers when unliking.
+      const rows = await db.query(
+        `SELECT ps.master_track_id,
+                (SELECT MAX(lu.owner_id) FROM Local_Uploads lu WHERE lu.master_track_id = ps.master_track_id) AS local_upload_owner_id
+         FROM Platform_Sources ps
+         WHERE ps.platform = ? AND ps.external_track_id = ?
+         LIMIT 1`,
+        [provider, externalId]
+      );
+      const found = rows[0];
+      if (!found) {
+        return res.json({ master_track_id: null, liked: false });
+      }
+      if (found.local_upload_owner_id != null && Number(found.local_upload_owner_id) !== Number(userId)) {
+        return res.status(403).json({ error: 'Forbidden: you cannot access another user\'s private upload.' });
+      }
+      const resolvedId = Number(found.master_track_id);
+      await db.query(
+        `DELETE FROM User_Liked_Tracks WHERE user_id = ? AND master_track_id = ?`,
+        [userId, resolvedId]
+      );
+      return res.json({ master_track_id: resolvedId, liked: false });
+    }
+
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    if (!title || title.length > 255) {
+      return res.status(400).json({ error: 'title is required when liking a live provider track.' });
+    }
+
+    const result = await materializeProviderTrack({
+      userId,
+      item: body,
+      addToSavedTracks: false,
+      recordImportEntry: false,
+      requirePlayable: true,
+      officialOnly: true,
+      originType: 'live_search',
+      onAfterTrackReady: async (conn, masterTrackId) => {
+        const [uploadRows] = await conn.execute(
+          `SELECT owner_id FROM Local_Uploads WHERE master_track_id = ? LIMIT 1`,
+          [masterTrackId]
+        );
+        if (uploadRows.length && Number(uploadRows[0].owner_id) !== Number(userId)) {
+          const err = new Error('Forbidden: you cannot access another user\'s private upload.');
+          err.statusCode = 403;
+          throw err;
+        }
+        await conn.execute(
+          `INSERT IGNORE INTO User_Liked_Tracks (user_id, master_track_id) VALUES (?, ?)`,
+          [userId, masterTrackId]
+        );
+      },
+    });
+
+    return res.json({ master_track_id: result.master_track_id, liked: true });
+  } catch (error) {
+    next(error);
   }
 });
 

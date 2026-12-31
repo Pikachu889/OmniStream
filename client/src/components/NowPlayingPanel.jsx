@@ -3,14 +3,19 @@ import { motion, useReducedMotion } from 'motion/react';
 import PersistentPlayerHost from './PersistentPlayerHost';
 import ProviderMark, { providerLabel } from './ui/ProviderMark';
 import TrackArtwork from './ui/TrackArtwork';
+import LikeButton from './ui/LikeButton';
+import TrackStatsBadge from './ui/TrackStatsBadge';
 import {
   CloseIcon,
   CollapseIcon,
   ExpandIcon,
   ExternalIcon,
+  RepeatIcon,
+  ShuffleIcon,
   TrashIcon,
+  VolumeIcon,
 } from './ui/Icons';
-import { displayArtists } from '../lib/format';
+import { displayArtists, formatDuration } from '../lib/format';
 import { getTrackKey } from '../lib/queue';
 
 const SOURCE_PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload'];
@@ -45,9 +50,26 @@ export default function NowPlayingPanel({
   onRemoveQueueEntry,
   onClearQueue,
   isPlaying,
+  volume = 1,
+  onVolumeChange,
+  initialSeekSeconds = null,
+  onSeekApplied,
+  replayToken = 0,
+  repeatMode = 'off',
+  onCycleRepeat,
+  shuffle = false,
+  onToggleShuffle,
+  positionSeconds = 0,
+  durationSeconds = 0,
+  activeTrackStats = null,
+  authToken = '',
+  onRequireAuth,
+  onLikeError,
   playbackIdentity,
+  sourceGeneration = 0,
   onTrackEnded,
   onPlaybackStateChange,
+  onProgress,
 }) {
   const [notesOpen, setNotesOpen] = useState(false);
   const reduceMotion = useReducedMotion();
@@ -146,9 +168,15 @@ export default function NowPlayingPanel({
             onRetryPlayback={onRetryPlayback}
             onEmbedFailure={onEmbedFailure}
             isPlaying={isPlaying}
+            volume={volume}
+            initialSeekSeconds={initialSeekSeconds}
+            onSeekApplied={onSeekApplied}
+            replayToken={replayToken}
             playbackIdentity={playbackIdentity}
+            sourceGeneration={sourceGeneration}
             onTrackEnded={onTrackEnded}
             onPlaybackStateChange={onPlaybackStateChange}
+            onProgress={onProgress}
           />
         </div>
 
@@ -165,6 +193,9 @@ export default function NowPlayingPanel({
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-1.5">
                   {platform && <ProviderMark platform={platform} />}
+                  {preferredPlatform && (
+                    <span className="badge badge-signal">Manual source</span>
+                  )}
                   {stream?.fallback_triggered && (
                     <span className="badge badge-demo">
                       Fallback · {providerLabel(platform) || platform}
@@ -177,11 +208,31 @@ export default function NowPlayingPanel({
                     Switched from {providerLabel(stream.fallback_from_platform) || stream.fallback_from_platform}
                   </p>
                 )}
-                <h2 className="np-track-title mt-1.5">{track.title}</h2>
-                <p className="np-track-artist">
-                  {artists}
-                  {track.album_title ? ` · ${track.album_title}` : ''}
-                </p>
+                <div className="flex items-start justify-between gap-2 mt-1.5">
+                  <div className="min-w-0">
+                    <h2 className="np-track-title">{track.title}</h2>
+                    <p className="np-track-artist">
+                      {artists}
+                      {track.album_title ? ` · ${track.album_title}` : ''}
+                    </p>
+                  </div>
+                  <LikeButton
+                    track={track}
+                    authToken={authToken}
+                    onRequireAuth={onRequireAuth}
+                    onError={onLikeError}
+                  />
+                </div>
+                {durationSeconds > 0 && (
+                  <p className="text-xs text-muted mt-1 tabular">
+                    {formatDuration(positionSeconds)} / {formatDuration(durationSeconds)}
+                  </p>
+                )}
+                {activeTrackStats && (
+                  <div className="mt-2">
+                    <TrackStatsBadge stats={activeTrackStats} />
+                  </div>
+                )}
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 mt-2">
@@ -196,23 +247,43 @@ export default function NowPlayingPanel({
                 style={{ width: 'auto' }}
               >
                 <option value="">Auto source</option>
-                {sources.length > 0 ? (
-                  [...new Map(sources.map((source) => [source.platform, source])).values()].map((source) => {
-                    const available = source?.is_available === true || source?.is_available === 1 || source?.is_available === '1';
-                    return (
-                      <option key={source.platform} value={source.platform} disabled={!available}>
-                        {providerLabel(source.platform) || source.platform}{available ? '' : ' · unavailable'}
-                      </option>
-                    );
-                  })
-                ) : (
-                  <>
-                    <option value="Spotify">Spotify</option>
-                    <option value="YouTube">YouTube</option>
-                    <option value="SoundCloud">SoundCloud</option>
-                    <option value="Local_Upload">Local upload</option>
-                  </>
-                )}
+                {(() => {
+                  const npOptions = sources.length > 0
+                    ? [...new Map(
+                        [
+                          ...sources,
+                          ...(track?._kind === 'live'
+                            ? ['Spotify', 'YouTube', 'SoundCloud'].map((p) => ({ platform: p, is_available: true }))
+                            : []),
+                        ]
+                          .filter((source) => Boolean(source?.platform))
+                          .map((source) => [source.platform, source])
+                      ).values()]
+                    : [
+                        { platform: 'Spotify', is_available: true },
+                        { platform: 'YouTube', is_available: true },
+                        { platform: 'SoundCloud', is_available: true },
+                        ...(track?._kind === 'live' ? [] : [{ platform: 'Local_Upload', is_available: true }]),
+                      ];
+                  const hasPreferred = !preferredPlatform || npOptions.some((s) => s.platform === preferredPlatform);
+                  return (
+                    <>
+                      {npOptions.map((source) => {
+                        const available = source?.is_available === true || source?.is_available === 1 || source?.is_available === '1';
+                        return (
+                          <option key={source.platform} value={source.platform} disabled={!available}>
+                            {providerLabel(source.platform) || source.platform}{available ? '' : ' · unavailable'}
+                          </option>
+                        );
+                      })}
+                      {!hasPreferred && (
+                        <option value={preferredPlatform}>
+                          {providerLabel(preferredPlatform) || preferredPlatform.replace('_', ' ')}
+                        </option>
+                      )}
+                    </>
+                  );
+                })()}
               </select>
               {openUrl && (
                 <a
@@ -224,6 +295,64 @@ export default function NowPlayingPanel({
                   Open on {providerLabel(platform) || 'provider'}
                   <ExternalIcon />
                 </a>
+              )}
+              {preferredPlatform && error && onUseAutoSource && (
+                <button type="button" onClick={onUseAutoSource} className="btn btn-secondary btn-sm">
+                  Use Auto source
+                </button>
+              )}
+            </div>
+            <div className="np-playback-controls mt-2">
+              {onToggleShuffle && (
+                <button
+                  type="button"
+                  onClick={onToggleShuffle}
+                  aria-pressed={shuffle}
+                  className="btn btn-ghost btn-sm"
+                >
+                  <ShuffleIcon width={14} height={14} />
+                  {shuffle ? 'Shuffle on' : 'Shuffle'}
+                </button>
+              )}
+              {onCycleRepeat && (
+                <button
+                  type="button"
+                  onClick={onCycleRepeat}
+                  aria-pressed={repeatMode !== 'off'}
+                  className="btn btn-ghost btn-sm"
+                >
+                  <RepeatIcon mode={repeatMode} width={14} height={14} />
+                  {repeatMode === 'one' ? 'Repeat one' : repeatMode === 'all' ? 'Repeat all' : 'Repeat off'}
+                </button>
+              )}
+              {(platform === 'Local_Upload' || platform === 'YouTube' || platform === 'SoundCloud') && onVolumeChange && (
+                <div className="np-volume-row">
+                  <button
+                    type="button"
+                    className="icon-btn icon-btn-sm"
+                    aria-label={volume === 0 ? 'Unmute volume' : 'Mute volume'}
+                    onClick={() => onVolumeChange(volume === 0 ? 0.8 : 0)}
+                  >
+                    <VolumeIcon muted={volume === 0} low={volume > 0 && volume < 0.5} width={15} height={15} />
+                  </button>
+                  <label htmlFor="np-volume-slider" className="visually-hidden">Volume</label>
+                  <input
+                    id="np-volume-slider"
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.02"
+                    value={volume}
+                    onChange={(e) => onVolumeChange(Number(e.target.value))}
+                    className="volume-slider"
+                  />
+                  <span className="text-xs text-muted tabular">{Math.round(volume * 100)}%</span>
+                </div>
+              )}
+              {platform === 'Spotify' && (
+                <p className="text-xs text-muted">
+                  Spotify Embed controls volume inside its own player.
+                </p>
               )}
             </div>
           </div>
@@ -322,15 +451,24 @@ export default function NowPlayingPanel({
                           {item._kind === 'live' && item.provider ? ` · ${item.provider}` : ''}
                         </span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onRemoveQueueEntry(entry.uid)}
-                        className="icon-btn icon-btn-sm"
-                        aria-label={`Remove ${item.title} from queue`}
-                        title="Remove from queue"
-                      >
-                        <TrashIcon width={13} height={13} />
-                      </button>
+                      <div className="flex items-center gap-0.5">
+                        <LikeButton
+                          track={item}
+                          authToken={authToken}
+                          onRequireAuth={onRequireAuth}
+                          onError={onLikeError}
+                          size={14}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => onRemoveQueueEntry(entry.uid)}
+                          className="icon-btn icon-btn-sm"
+                          aria-label={`Remove ${item.title} from queue`}
+                          title="Remove from queue"
+                        >
+                          <TrashIcon width={13} height={13} />
+                        </button>
+                      </div>
                     </motion.li>
                   );
                 })}

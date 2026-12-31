@@ -215,15 +215,21 @@ async function getAppAccessToken() {
   return appTokenCache.token;
 }
 
-async function searchTracks(query, limit = 5, options = {}) {
+async function searchTracksPage(query, limit = 5, options = {}) {
   assertConfigured();
   const token = options.accessToken || (await getAppAccessToken());
+  // Spotify /v1/search caps limit at 10 per request (Feb 2026 API specification).
   const safeLimit = Math.min(Math.max(Number(limit) || 5, 1), 10);
+  const rawOffset = options.cursor != null ? Number(options.cursor) : Number(options.offset || 0);
+  const safeOffset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.min(Math.floor(rawOffset), 50) : 0;
   const params = new URLSearchParams({
     q: query,
     type: 'track',
     limit: String(safeLimit),
   });
+  if (safeOffset > 0) {
+    params.set('offset', String(safeOffset));
+  }
 
   const data = await requestProviderJson(
     `https://api.spotify.com/v1/search?${params.toString()}`,
@@ -236,13 +242,14 @@ async function searchTracks(query, limit = 5, options = {}) {
     PROVIDER
   );
 
-  const items = data.tracks?.items || [];
-  return items.map((item) =>
+  const rawItems = data.tracks?.items || [];
+  const items = rawItems.map((item) =>
     normalizeProviderTrack({
       provider: PROVIDER,
       external_id: item.id,
       title: item.name,
       artists: (item.artists || []).map((a) => a.name),
+      album_title: item.album?.name || null,
       duration_ms: item.duration_ms,
       isrc: item.external_ids?.isrc || null,
       artwork_url: item.album?.images?.[0]?.url || null,
@@ -251,6 +258,18 @@ async function searchTracks(query, limit = 5, options = {}) {
       playable: item.is_playable !== false,
     })
   );
+
+  const nextOffset = safeOffset + rawItems.length;
+  const hasMore = Boolean(data.tracks?.next) && rawItems.length > 0 && nextOffset <= 50;
+  return {
+    items,
+    nextCursor: hasMore ? String(nextOffset) : null,
+  };
+}
+
+async function searchTracks(query, limit = 5, options = {}) {
+  const page = await searchTracksPage(query, limit, options);
+  return page.items;
 }
 
 function extractSpotifyTrackId(externalTrackId, streamUri) {
@@ -311,6 +330,31 @@ async function verifySource(externalTrackId, streamUri, options = {}) {
     canonical_url: data.external_urls?.spotify || canonical_url,
     embed_url,
     checked_at,
+    ...(data.name ? { title: String(data.name) } : {}),
+    ...(Array.isArray(data.artists) ? { artists: data.artists.map((a) => a.name).filter(Boolean) } : {}),
+    ...(Number.isFinite(Number(data.duration_ms)) ? { duration_ms: Number(data.duration_ms) } : {}),
+    ...(data.external_ids?.isrc ? { isrc: String(data.external_ids.isrc) } : {}),
+    ...(data.album?.images?.[0]?.url ? { artwork_url: data.album.images[0].url } : {}),
+    ...(data.album?.name ? { album_title: String(data.album.name) } : {}),
+  };
+}
+
+async function getPlaylistMetadata(accessToken, playlistId, options = {}) {
+  const data = await requestProviderJson(
+    `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}?fields=id,name,description,snapshot_id`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: options.signal,
+      timeoutMs: LIST_TIMEOUT_MS,
+      operation: 'spotify.playlist.get',
+    },
+    PROVIDER
+  );
+  return {
+    id: String(data.id || playlistId),
+    title: typeof data.name === 'string' ? data.name : '',
+    description: typeof data.description === 'string' ? data.description : '',
+    snapshot_id: data.snapshot_id ? String(data.snapshot_id) : null,
   };
 }
 
@@ -580,9 +624,11 @@ module.exports = {
   fetchUserProfile,
   revokeToken,
   searchTracks,
+  searchTracksPage,
   verifySource,
   extractSpotifyTrackId,
   listUserPlaylists,
+  getPlaylistMetadata,
   fetchPlaylistTracksPage,
   exportPlaylistTracks,
 };

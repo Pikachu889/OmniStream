@@ -369,20 +369,26 @@ async function scrapeSearchTracks(query, limit, options = {}) {
   return tracks;
 }
 
-async function searchTracks(query, limit = 5, options = {}) {
-  if (!isConfigured()) {
-    if (!isScrapeEnabled()) {
+async function searchTracksPage(query, limit = 5, options = {}) {
+  if (!isConfigured() && !options.accessToken) {
+    if (options.officialOnly || !isScrapeEnabled()) {
       throw new ProviderError(503, PROVIDER, 'NOT_CONFIGURED', 'SoundCloud credentials not configured and scraping disabled');
     }
-    return scrapeSearchTracks(query, limit, options);
+    const scraped = await scrapeSearchTracks(query, limit, options);
+    return { items: scraped, nextCursor: null };
   }
   const token = options.accessToken || (await getAppAccessToken());
-  const safeLimit = Math.min(Math.max(Number(limit) || 5, 1), 10);
+  const safeLimit = Math.min(Math.max(Number(limit) || 5, 1), 20);
+  const rawOffset = options.cursor != null ? Number(options.cursor) : Number(options.offset || 0);
+  const safeOffset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.min(Math.floor(rawOffset), 50) : 0;
   const params = new URLSearchParams({
     q: query,
     access: 'playable',
     limit: String(safeLimit),
   });
+  if (safeOffset > 0) {
+    params.set('offset', String(safeOffset));
+  }
 
   const data = await requestProviderJson(
     `https://api.soundcloud.com/tracks?${params.toString()}`,
@@ -395,8 +401,8 @@ async function searchTracks(query, limit = 5, options = {}) {
     PROVIDER
   );
 
-  const items = Array.isArray(data) ? data : data.collection || [];
-  return items.map((t) => {
+  const rawItems = Array.isArray(data) ? data : data.collection || [];
+  const items = rawItems.map((t) => {
     const canonical = t.permalink_url || null;
     return normalizeProviderTrack({
       provider: PROVIDER,
@@ -413,6 +419,19 @@ async function searchTracks(query, limit = 5, options = {}) {
       playable: t.access === 'playable' || t.streamable !== false,
     });
   });
+
+  const nextOffset = safeOffset + rawItems.length;
+  const hasMore = Boolean(data?.next_href) && rawItems.length > 0 && nextOffset <= 50;
+  return {
+    items,
+    nextCursor: hasMore ? String(nextOffset) : null,
+  };
+}
+
+async function searchTracks(query, limit = 5, options = {}) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 5, 1), 10);
+  const page = await searchTracksPage(query, safeLimit, options);
+  return page.items;
 }
 
 function extractSoundCloudUrl(streamUri) {
@@ -438,6 +457,15 @@ async function verifySource(externalTrackId, streamUri, options = {}) {
   const embed_url = `https://w.soundcloud.com/player/?url=${encodeURIComponent(canonical_url)}&color=%2310b981&auto_play=false`;
 
   if (!isConfigured() && !options.accessToken) {
+    if (options.officialOnly) {
+      return {
+        playable: false,
+        reason: 'Official SoundCloud credentials not configured',
+        canonical_url,
+        embed_url: null,
+        checked_at,
+      };
+    }
     if (isScrapeEnabled()) {
       // Verify via SoundCloud's official oEmbed endpoint (no auth required)
       try {
@@ -489,7 +517,58 @@ async function verifySource(externalTrackId, streamUri, options = {}) {
     canonical_url: data.permalink_url || canonical_url,
     embed_url,
     checked_at,
+    ...(data.title ? { title: String(data.title) } : {}),
+    ...(data.user?.username ? { artists: [String(data.user.username)] } : {}),
+    ...(Number.isFinite(Number(data.duration)) ? { duration_ms: Number(data.duration) } : {}),
+    ...(data.artwork_url ? { artwork_url: data.artwork_url } : {}),
   };
+}
+
+async function fetchTrackPlayCounts(externalIds = [], options = {}) {
+  // Strictly official SoundCloud API only; never scrape play counts.
+  if (!isConfigured() && !options.accessToken) {
+    return new Map();
+  }
+  const uniqueIds = [...new Set(
+    (Array.isArray(externalIds) ? externalIds : [])
+      .map((id) => String(id || '').trim())
+      .filter((id) => /^\d+$/.test(id))
+  )].slice(0, 50);
+  const results = new Map();
+  if (!uniqueIds.length) return results;
+
+  const token = options.accessToken || (await getAppAccessToken());
+  const asOf = new Date().toISOString();
+  const CONCURRENCY = 5;
+
+  for (let i = 0; i < uniqueIds.length; i += CONCURRENCY) {
+    const batch = uniqueIds.slice(i, i + CONCURRENCY);
+    await Promise.allSettled(
+      batch.map(async (trackId) => {
+        const data = await requestProviderJson(
+          `https://api.soundcloud.com/tracks/${encodeURIComponent(trackId)}`,
+          {
+            headers: { Authorization: `OAuth ${token}` },
+            signal: options.signal,
+            timeoutMs: VERIFY_TIMEOUT_MS,
+            operation: 'soundcloud.track.get',
+          },
+          PROVIDER
+        );
+        const count = data?.playback_count;
+        if (count != null && /^\d+$/.test(String(count).trim())) {
+          results.set(trackId, {
+            provider: PROVIDER,
+            external_id: trackId,
+            kind: 'plays',
+            value: String(count).trim(),
+            as_of: asOf,
+          });
+        }
+      })
+    );
+  }
+  return results;
 }
 
 async function listUserPlaylists(accessToken) {
@@ -578,9 +657,11 @@ module.exports = {
   fetchUserProfile,
   revokeToken,
   searchTracks,
+  searchTracksPage,
   verifySource,
   extractSoundCloudUrl,
   listUserPlaylists,
   fetchPlaylistTracksPage,
+  fetchTrackPlayCounts,
   exportPlaylistTracks,
 };

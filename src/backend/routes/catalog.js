@@ -4,8 +4,17 @@ const { LRUCache } = require('../../dsa');
 const { getSearchTrie } = require('../services/dsaRegistry');
 const { ADAPTERS, normalizeArtworkUrl } = require('../providers');
 const { optionalAuth, requireAuth } = require('../middleware/auth');
-const { findBestCandidateMatch } = require('../services/trackMatcher');
-const { verifyPlatformSourceRow } = require('../services/playbackResolver');
+const { verifyPlatformSourceRow, buildPlaybackMetadata } = require('../services/playbackResolver');
+const {
+  ensureCatalogTrackArtists,
+  materializeProviderTrack,
+} = require('../services/catalogMaterializer');
+const {
+  escapeSqlLike,
+  encodeSearchPageToken,
+  decodeSearchPageToken,
+  buildGroupedCatalogResults,
+} = require('../services/searchService');
 const {
   searchMusicBrainzArtists,
   scheduleTrackGenreEnrichment,
@@ -25,33 +34,7 @@ function getProviderSearchDeadlineMs() {
     : DEFAULT_PROVIDER_SEARCH_DEADLINE_MS;
 }
 
-async function ensureCatalogTrackArtists(connection, masterTrackId, artists = []) {
-  const names = [...new Map(
-    (Array.isArray(artists) ? artists : [artists])
-      .map((name) => String(name || '').trim().slice(0, 150))
-      .filter(Boolean)
-      .map((name) => [name.toLocaleLowerCase(), name])
-  ).values()];
-
-  for (let index = 0; index < names.length; index += 1) {
-    const [existing] = await connection.execute(
-      `SELECT artist_id FROM Artists WHERE LOWER(name) = LOWER(?) LIMIT 1`,
-      [names[index]]
-    );
-    let artistId = existing[0]?.artist_id;
-    if (!artistId) {
-      const [created] = await connection.execute(
-        `INSERT INTO Artists (name, is_verified) VALUES (?, FALSE)`,
-        [names[index]]
-      );
-      artistId = created.insertId;
-    }
-    await connection.execute(
-      `INSERT IGNORE INTO Track_Artists (master_track_id, artist_id, role) VALUES (?, ?, ?)`,
-      [masterTrackId, artistId, index === 0 ? 'Primary' : 'Featured']
-    );
-  }
-}
+// ensureCatalogTrackArtists is imported from ../services/catalogMaterializer
 
 router.get('/artists', async (req, res, next) => {
   try {
@@ -150,7 +133,7 @@ router.get('/artist-suggestions', async (req, res, next) => {
 
 async function runLocalSearch(rawQuery, limit, userId) {
   if (!userId) return [];
-  const likePattern = `%${rawQuery}%`;
+  const likePattern = `%${escapeSqlLike(rawQuery)}%`;
   const rows = await db.query(
     `SELECT mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name,
             MAX(al.title) AS album_title,
@@ -173,7 +156,17 @@ async function runLocalSearch(rawQuery, limit, userId) {
        ON lu.master_track_id = mt.master_track_id AND lu.owner_id = ?
      WHERE mt.status = 'Active' AND mt.is_demo = FALSE
        AND (ust.user_id IS NOT NULL OR lu.upload_id IS NOT NULL)
-       AND (mt.title LIKE ? OR a.name LIKE ? OR lu.original_filename LIKE ?)
+       AND (
+         mt.title LIKE ?
+         OR EXISTS (
+           SELECT 1
+           FROM Track_Artists ta_match
+           INNER JOIN Artists a_match ON a_match.artist_id = ta_match.artist_id
+           WHERE ta_match.master_track_id = mt.master_track_id
+             AND a_match.name LIKE ?
+         )
+         OR lu.original_filename LIKE ?
+       )
      GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name
      ORDER BY is_local_upload DESC, mt.total_plays DESC, MAX(ust.saved_at) DESC
      LIMIT ?`,
@@ -191,6 +184,77 @@ async function runLocalSearch(rawQuery, limit, userId) {
   });
 }
 
+async function fetchLocalSourcesForMasters(masterIds, userId) {
+  const byMaster = new Map();
+  if (!Array.isArray(masterIds) || masterIds.length === 0) return byMaster;
+  try {
+    const placeholders = masterIds.map(() => '?').join(', ');
+    const rows = await db.query(
+      `SELECT ps.source_id, ps.master_track_id, ps.platform, ps.external_track_id, ps.stream_uri, ps.is_available,
+              (SELECT lu.owner_id FROM Local_Uploads lu WHERE lu.source_id = ps.source_id LIMIT 1) AS local_upload_owner_id
+       FROM Platform_Sources ps
+       WHERE ps.master_track_id IN (${placeholders}) AND ps.is_available = TRUE
+       ORDER BY ps.source_id ASC`,
+      masterIds
+    );
+    for (const row of rows || []) {
+      if (row.platform === 'Local_Upload') {
+        if (!userId || Number(row.local_upload_owner_id) !== Number(userId)) continue;
+      }
+      const meta = buildPlaybackMetadata(row);
+      const id = Number(row.master_track_id);
+      if (!byMaster.has(id)) byMaster.set(id, []);
+      byMaster.get(id).push({
+        ...row,
+        canonical_url: meta.canonical_url || row.stream_uri,
+        embed_url: meta.embed_url,
+      });
+    }
+  } catch {
+    // Degrade cleanly if mock or DB does not serve cross-provider lookup
+  }
+  return byMaster;
+}
+
+async function fetchBoundedProviderSearch(adapter, providerName, rawQuery, limit, startCursor, signal) {
+  const usePaging = limit > 10 || Boolean(startCursor);
+  if (!usePaging) {
+    if (typeof adapter.searchTracksPage === 'function') {
+      return adapter.searchTracksPage(rawQuery, limit, { signal });
+    }
+    const items = await adapter.searchTracks(rawQuery, limit, { signal });
+    return { items: items || [], nextCursor: null };
+  }
+
+  // Official Spotify /v1/search caps at 10 per request; use bounded provider-native paging.
+  if (providerName === 'Spotify' && typeof adapter.searchTracksPage === 'function') {
+    const maxPages = Math.min(Math.ceil(limit / 10), 3);
+    const collected = [];
+    let cursor = startCursor || '0';
+    let lastNextCursor = null;
+    for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+      const remaining = Math.min(limit - collected.length, 10);
+      if (remaining <= 0) break;
+      const page = await adapter.searchTracksPage(rawQuery, remaining, { cursor, signal });
+      collected.push(...(page.items || []));
+      lastNextCursor = page.nextCursor || null;
+      if (!lastNextCursor || (page.items || []).length === 0) break;
+      cursor = lastNextCursor;
+    }
+    return { items: collected.slice(0, limit), nextCursor: lastNextCursor };
+  }
+
+  if (typeof adapter.searchTracksPage === 'function') {
+    const page = await adapter.searchTracksPage(rawQuery, limit, {
+      cursor: startCursor || undefined,
+      signal,
+    });
+    return { items: (page.items || []).slice(0, limit), nextCursor: page.nextCursor || null };
+  }
+  const items = await adapter.searchTracks(rawQuery, Math.min(limit, 10), { signal });
+  return { items: items || [], nextCursor: null };
+}
+
 router.get('/search', optionalAuth, async (req, res, next) => {
   try {
     const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
@@ -200,6 +264,10 @@ router.get('/search', optionalAuth, async (req, res, next) => {
         local_results: [],
         provider_results: [],
         provider_status: {},
+        groups: [],
+        next_page_token: null,
+        artist_results: [],
+        album_results: [],
         cached: false,
       });
     }
@@ -207,18 +275,29 @@ router.get('/search', optionalAuth, async (req, res, next) => {
       return res.status(400).json({ error: 'Query length must not exceed 100 characters' });
     }
 
-    const limit = Math.min(Math.max(Number(req.query.limit) || 5, 1), 10);
+    const limit = Math.min(Math.max(Number(req.query.limit) || 5, 1), 25);
+    const rawPageToken = typeof req.query.page_token === 'string' ? req.query.page_token.trim() : '';
+    let pageCursors = null;
+    if (rawPageToken) {
+      pageCursors = decodeSearchPageToken(rawPageToken);
+      if (!pageCursors) {
+        return res.status(400).json({ error: 'Invalid page_token parameter' });
+      }
+    }
+
     const requestedProviders = typeof req.query.providers === 'string' && req.query.providers.trim()
       ? req.query.providers.split(',').map((s) => s.trim()).filter((p) => ADAPTERS[p])
       : Object.keys(ADAPTERS);
 
-    const cacheKey = `${req.user?.user_id || 'anonymous'}|${rawQuery.toLowerCase()}|${requestedProviders.slice().sort().join(',')}|${limit}`;
+    const cacheKey = `${req.user?.user_id || 'anonymous'}|${rawQuery.toLowerCase()}|${requestedProviders.slice().sort().join(',')}|${limit}|${rawPageToken}`;
     const cachedEntry = catalogSearchCache.get(cacheKey);
     if (cachedEntry && Date.now() < cachedEntry.expiresAt) {
       return res.json({ ...cachedEntry.payload, cached: true });
     }
 
-    const localPromise = runLocalSearch(rawQuery, limit, req.user?.user_id).catch(() => []);
+    const localPromise = rawPageToken
+      ? Promise.resolve([])
+      : runLocalSearch(rawQuery, limit, req.user?.user_id).catch(() => []);
 
     const providerStatus = {};
     const providerTasks = [];
@@ -229,11 +308,20 @@ router.get('/search', optionalAuth, async (req, res, next) => {
         providerStatus[providerName] = { status: 'disabled', count: 0, retry_after_seconds: null };
         continue;
       }
+      if (rawPageToken && !pageCursors[providerName]) {
+        providerStatus[providerName] = { status: 'ok', count: 0, retry_after_seconds: null };
+        continue;
+      }
       providerTasks.push({
         providerName,
-        promise: adapter.searchTracks(rawQuery, limit, {
-          signal: AbortSignal.timeout(getProviderSearchDeadlineMs()),
-        }),
+        promise: fetchBoundedProviderSearch(
+          adapter,
+          providerName,
+          rawQuery,
+          limit,
+          pageCursors ? pageCursors[providerName] : null,
+          AbortSignal.timeout(getProviderSearchDeadlineMs())
+        ),
       });
     }
 
@@ -243,11 +331,15 @@ router.get('/search', optionalAuth, async (req, res, next) => {
     ]);
 
     const providerResults = [];
+    const nextCursors = {};
     for (let i = 0; i < providerTasks.length; i++) {
       const { providerName } = providerTasks[i];
       const outcome = settledProviders[i];
       if (outcome.status === 'fulfilled') {
-        const items = outcome.value || [];
+        const items = outcome.value?.items || [];
+        if (outcome.value?.nextCursor) {
+          nextCursors[providerName] = outcome.value.nextCursor;
+        }
         providerStatus[providerName] = { status: 'ok', count: items.length, retry_after_seconds: null };
         for (const item of items) {
           providerResults.push({ ...item, source_scope: 'live_provider' });
@@ -275,11 +367,32 @@ router.get('/search', optionalAuth, async (req, res, next) => {
       }
     }
 
+    const localMasterIds = localResults
+      .map((r) => Number(r.master_track_id))
+      .filter((id) => Number.isInteger(id) && id > 0);
+    const localSourcesByMasterId = await fetchLocalSourcesForMasters(
+      localMasterIds,
+      req.user?.user_id
+    );
+
+    const { groups, artist_results, album_results } = buildGroupedCatalogResults({
+      query: rawQuery,
+      localResults,
+      providerResults,
+      localSourcesByMasterId,
+    });
+
+    const next_page_token = encodeSearchPageToken(nextCursors);
+
     const payload = {
       query: rawQuery,
       local_results: localResults,
       provider_results: providerResults,
       provider_status: providerStatus,
+      groups,
+      next_page_token,
+      artist_results,
+      album_results,
     };
 
     catalogSearchCache.put(cacheKey, {
@@ -294,151 +407,18 @@ router.get('/search', optionalAuth, async (req, res, next) => {
 });
 
 router.post('/save', requireAuth, async (req, res, next) => {
-  let connection;
   try {
-    const item = req.body || {};
-    const provider = item.provider;
-    const externalId = typeof item.external_id === 'string' ? item.external_id.trim() : '';
-    const title = typeof item.title === 'string' ? item.title.trim() : '';
-
-    if (!ADAPTERS[provider] || !externalId || !title) {
-      return res.status(400).json({ error: 'Valid provider, external_id, and title are required' });
-    }
-
-    const adapter = ADAPTERS[provider];
-    if (typeof adapter.verifySource !== 'function') {
-      return res.status(400).json({ error: 'This provider result cannot be verified for saving' });
-    }
-    const verified = await adapter.verifySource(externalId, item.canonical_url || item.embed_url);
-    if (!verified?.canonical_url) {
-      return res.status(422).json({ error: 'The provider could not verify this track result' });
-    }
-
-    const verifiedItem = {
-      ...item,
-      canonical_url: verified.canonical_url,
-      embed_url: verified.embed_url || item.embed_url,
-      playable: verified.playable,
-    };
-    const artworkUrl = normalizeArtworkUrl(verifiedItem.artwork_url);
-    const userId = req.user.user_id;
-    connection = await db.getPool().getConnection();
-    await connection.beginTransaction();
-
-    const [bySource] = await connection.execute(
-      `SELECT master_track_id FROM Platform_Sources
-       WHERE platform = ? AND external_track_id = ? LIMIT 1`,
-      [provider, externalId]
-    );
-
-    let masterTrackId = bySource[0]?.master_track_id || null;
-    const existingSource = Boolean(bySource.length);
-    if (!masterTrackId && item.isrc) {
-      const [byIsrc] = await connection.execute(
-        `SELECT master_track_id FROM Master_Tracks WHERE isrc_code = ? AND is_demo = FALSE LIMIT 1`,
-        [item.isrc]
-      );
-      if (byIsrc.length) masterTrackId = byIsrc[0].master_track_id;
-    }
-
-    if (!masterTrackId) {
-      const [candidates] = await connection.execute(
-        `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.is_demo,
-                GROUP_CONCAT(DISTINCT a.name SEPARATOR ' ') AS artists
-         FROM Master_Tracks mt
-         LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
-         LEFT JOIN Artists a ON a.artist_id = ta.artist_id
-         WHERE mt.status = 'Active' AND mt.is_demo = FALSE
-         GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, mt.is_demo
-         LIMIT 200`
-      );
-      const match = findBestCandidateMatch(item, candidates || []);
-      if (match.outcome === 'auto_match') {
-        masterTrackId = match.master_track_id;
-      } else {
-        const [genres] = await connection.execute(
-          `SELECT genre_id FROM Genres WHERE genre_name = 'Unclassified' LIMIT 1`
-        );
-        let genreId = genres[0]?.genre_id;
-        if (!genreId) {
-          const [genreResult] = await connection.execute(
-            `INSERT INTO Genres (genre_name) VALUES ('Unclassified')`
-          );
-          genreId = genreResult.insertId;
-        }
-        const durationSec = Math.max(Math.round((Number(item.duration_ms) || 0) / 1000), 1);
-        const [trackRes] = await connection.execute(
-          `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, genre_source, artwork_url)
-           VALUES (?, ?, ?, ?, 'Active', FALSE, 'unknown', ?)`,
-          [genreId, title.slice(0, 255), durationSec, item.isrc || null, artworkUrl]
-        );
-        masterTrackId = trackRes.insertId;
-      }
-    }
-
-    if (artworkUrl) {
-      await connection.execute(
-        `UPDATE Master_Tracks SET artwork_url = COALESCE(artwork_url, ?) WHERE master_track_id = ?`,
-        [artworkUrl, masterTrackId]
-      );
-    }
-
-    await ensureCatalogTrackArtists(connection, masterTrackId, verifiedItem.artists);
-
-    if (!existingSource) {
-      const [srcRes] = await connection.execute(
-        `INSERT INTO Platform_Sources
-           (master_track_id, platform, external_track_id, stream_uri, is_available, verification_status, last_verified_at)
-         VALUES (?, ?, ?, ?, ?, ?, NOW())`,
-        [
-          masterTrackId,
-          provider,
-          externalId,
-          verifiedItem.canonical_url,
-          verifiedItem.playable !== false,
-          verifiedItem.playable !== false ? 'Verified' : 'Unavailable',
-        ]
-      );
-
-      await connection.execute(
-        `INSERT INTO Source_Provenance
-           (source_id, master_track_id, provider, external_id, origin_type, imported_by_user_id, rights_attribution_url)
-         VALUES (?, ?, ?, ?, 'live_search', ?, ?)`,
-        [srcRes.insertId, masterTrackId, provider, externalId, userId, item.canonical_url || null]
-      );
-    } else {
-      await connection.execute(
-        `UPDATE Platform_Sources SET is_available = ?, verification_status = ?, last_verified_at = NOW(), stream_uri = ?
-         WHERE platform = ? AND external_track_id = ?`,
-        [verifiedItem.playable !== false, verifiedItem.playable !== false ? 'Verified' : 'Unavailable', verifiedItem.canonical_url, provider, externalId]
-      );
-    }
-
-    await connection.execute(
-      `INSERT IGNORE INTO User_Saved_Tracks (user_id, master_track_id) VALUES (?, ?)`,
-      [userId, masterTrackId]
-    );
-    await connection.execute(
-      `INSERT IGNORE INTO User_Import_Entries
-         (user_id, master_track_id, provider, source_type, external_track_id, provider_url)
-       VALUES (?, ?, ?, 'live_search', ?, ?)`,
-      [userId, masterTrackId, provider, externalId, verifiedItem.canonical_url]
-    );
-    await connection.commit();
-    getSearchTrie(true).catch(() => {});
-    scheduleTrackGenreEnrichment(masterTrackId, {
-      title,
-      artists: verifiedItem.artists,
-      isrc: item.isrc,
-      duration_ms: item.duration_ms,
+    const result = await materializeProviderTrack({
+      userId: req.user.user_id,
+      item: req.body || {},
+      addToSavedTracks: true,
+      recordImportEntry: true,
+      requirePlayable: false,
+      originType: 'live_search',
     });
-
-    return res.status(201).json({ saved: true, master_track_id: masterTrackId });
+    return res.status(201).json({ saved: true, master_track_id: result.master_track_id });
   } catch (err) {
-    if (connection) await connection.rollback().catch(() => {});
     next(err);
-  } finally {
-    if (connection) connection.release();
   }
 });
 

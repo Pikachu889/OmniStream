@@ -196,13 +196,13 @@ function parseIso8601DurationMs(iso) {
   return (hours * 3600 + mins * 60 + secs) * 1000;
 }
 
-async function searchTracks(query, limit = 5, options = {}) {
+async function searchTracksPage(query, limit = 5, options = {}) {
   const apiKey = getApiKey();
   if (!apiKey && !options.accessToken) {
     throw new ProviderError(503, PROVIDER, 'NOT_CONFIGURED', 'YouTube search API key is not configured');
   }
 
-  const safeLimit = Math.min(Math.max(Number(limit) || 5, 1), 10);
+  const safeLimit = Math.min(Math.max(Number(limit) || 5, 1), 25);
   const searchParams = new URLSearchParams({
     part: 'snippet',
     type: 'video',
@@ -210,6 +210,9 @@ async function searchTracks(query, limit = 5, options = {}) {
     maxResults: String(safeLimit),
     q: query,
   });
+  if (options.cursor && typeof options.cursor === 'string') {
+    searchParams.set('pageToken', options.cursor);
+  }
   if (apiKey) searchParams.set('key', apiKey);
 
   const headers = options.accessToken ? { Authorization: `Bearer ${options.accessToken}` } : {};
@@ -229,7 +232,7 @@ async function searchTracks(query, limit = 5, options = {}) {
     .filter(Boolean);
 
   if (videoIds.length === 0) {
-    return [];
+    return { items: [], nextCursor: null };
   }
 
   const videoParams = new URLSearchParams({
@@ -249,7 +252,7 @@ async function searchTracks(query, limit = 5, options = {}) {
     PROVIDER
   );
 
-  return (videosData.items || []).map((v) =>
+  const items = (videosData.items || []).map((v) =>
     normalizeProviderTrack({
       provider: PROVIDER,
       external_id: v.id,
@@ -263,6 +266,17 @@ async function searchTracks(query, limit = 5, options = {}) {
       playable: v.status?.embeddable !== false && v.status?.privacyStatus !== 'private',
     })
   );
+
+  return {
+    items,
+    nextCursor: searchData.nextPageToken ? String(searchData.nextPageToken) : null,
+  };
+}
+
+async function searchTracks(query, limit = 5, options = {}) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 5, 1), 10);
+  const page = await searchTracksPage(query, safeLimit, options);
+  return page.items;
 }
 
 function extractYouTubeVideoId(externalTrackId, streamUri) {
@@ -307,7 +321,7 @@ async function verifySource(externalTrackId, streamUri, options = {}) {
   }
 
   const params = new URLSearchParams({
-    part: 'status,contentDetails',
+    part: 'status,contentDetails,snippet',
     id: videoId,
   });
   if (apiKey) params.set('key', apiKey);
@@ -361,7 +375,90 @@ async function verifySource(externalTrackId, streamUri, options = {}) {
     canonical_url,
     embed_url,
     checked_at,
+    ...(video.snippet?.title ? { title: String(video.snippet.title) } : {}),
+    ...(video.snippet?.channelTitle ? { artists: [String(video.snippet.channelTitle)] } : {}),
+    ...(video.contentDetails?.duration ? { duration_ms: parseIso8601DurationMs(video.contentDetails.duration) } : {}),
+    ...(video.snippet?.thumbnails?.medium?.url || video.snippet?.thumbnails?.default?.url
+      ? { artwork_url: video.snippet.thumbnails.medium?.url || video.snippet.thumbnails.default?.url }
+      : {}),
   };
+}
+
+async function getPlaylistMetadata(accessToken, playlistId, options = {}) {
+  const params = new URLSearchParams({
+    part: 'snippet',
+    id: playlistId,
+  });
+  const data = await requestProviderJson(
+    `https://www.googleapis.com/youtube/v3/playlists?${params.toString()}`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: options.signal,
+      timeoutMs: LIST_TIMEOUT_MS,
+      operation: 'youtube.playlists.list',
+    },
+    PROVIDER
+  );
+  const item = data.items?.[0];
+  if (!item) {
+    throw new ProviderError(502, PROVIDER, 'NOT_FOUND', 'YouTube playlist was not found.');
+  }
+  return {
+    id: String(item.id || playlistId),
+    title: typeof item.snippet?.title === 'string' ? item.snippet.title : '',
+    description: typeof item.snippet?.description === 'string' ? item.snippet.description : '',
+  };
+}
+
+async function fetchVideoViewCounts(videoIds = [], options = {}) {
+  const apiKey = getApiKey();
+  if (!apiKey && !options.accessToken) {
+    return new Map();
+  }
+  const uniqueIds = [...new Set(
+    (Array.isArray(videoIds) ? videoIds : [])
+      .map((id) => extractYouTubeVideoId(String(id || ''), null))
+      .filter(Boolean)
+  )];
+  const results = new Map();
+  if (!uniqueIds.length) return results;
+
+  const headers = options.accessToken ? { Authorization: `Bearer ${options.accessToken}` } : {};
+  const asOf = new Date().toISOString();
+
+  for (let offset = 0; offset < uniqueIds.length; offset += 50) {
+    const batch = uniqueIds.slice(offset, offset + 50);
+    const params = new URLSearchParams({
+      part: 'statistics',
+      id: batch.join(','),
+    });
+    if (apiKey) params.set('key', apiKey);
+
+    const data = await requestProviderJson(
+      `https://www.googleapis.com/youtube/v3/videos?${params.toString()}`,
+      {
+        headers,
+        signal: options.signal,
+        timeoutMs: VIDEO_DETAILS_TIMEOUT_MS,
+        operation: 'youtube.videos.list',
+      },
+      PROVIDER
+    );
+
+    for (const item of data.items || []) {
+      const rawViewCount = item?.statistics?.viewCount;
+      if (rawViewCount != null && /^\d+$/.test(String(rawViewCount).trim())) {
+        results.set(String(item.id), {
+          provider: PROVIDER,
+          external_id: String(item.id),
+          kind: 'views',
+          value: String(rawViewCount).trim(),
+          as_of: asOf,
+        });
+      }
+    }
+  }
+  return results;
 }
 
 async function listUserPlaylists(accessToken, cursor = '') {
@@ -639,9 +736,12 @@ module.exports = {
   fetchUserProfile,
   revokeToken,
   searchTracks,
+  searchTracksPage,
   verifySource,
   extractYouTubeVideoId,
   listUserPlaylists,
+  getPlaylistMetadata,
   fetchPlaylistTracksPage,
+  fetchVideoViewCounts,
   exportPlaylistTracks,
 };

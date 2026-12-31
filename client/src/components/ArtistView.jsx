@@ -1,5 +1,7 @@
 import TrackArtwork from './ui/TrackArtwork';
 import ContextMenu from './ui/ContextMenu';
+import LikeButton from './ui/LikeButton';
+import TrackStatsBadge from './ui/TrackStatsBadge';
 import {
   ArrowLeftIcon,
   ListPlusIcon,
@@ -9,6 +11,7 @@ import {
 } from './ui/Icons';
 import { formatCount, formatDuration, isDbTrue } from '../lib/format';
 import { getTrackKey } from '../lib/queue';
+import { buildStatsKey } from '../lib/listeningOccurrence';
 
 export default function ArtistView({
   artist,
@@ -18,6 +21,10 @@ export default function ArtistView({
   onPlayNext,
   onAddToQueue,
   onBack,
+  authToken = '',
+  onRequireAuth,
+  onLikeError,
+  statsByKey = {},
 }) {
   if (!artist) {
     return (
@@ -90,6 +97,8 @@ export default function ArtistView({
               {artist.tracks.map((track, idx) => {
                 const isActive = activeKey && getTrackKey(track) === activeKey;
                 const isLive = track._kind === 'live';
+                const statsKey = buildStatsKey(track);
+                const stats = statsKey ? statsByKey[statsKey] : null;
                 return (
                   <li
                     key={`${getTrackKey(track)}-${idx}`}
@@ -140,6 +149,11 @@ export default function ArtistView({
                         <p className="track-sub">
                           {track.album_title || track.genre_name || track.artists}
                         </p>
+                        {stats && (
+                          <div className="mt-1">
+                            <TrackStatsBadge stats={stats} compact />
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -147,29 +161,37 @@ export default function ArtistView({
                       {track.duration_seconds ? formatDuration(track.duration_seconds) : 'Live'}
                     </span>
 
-                    <ContextMenu
-                      label={`Actions for ${track.title}`}
-                      items={[
-                        {
-                          id: 'play',
-                          label: 'Play now',
-                          icon: <PlayIcon width={13} height={13} />,
-                          onSelect: () => onPlayTrack(track),
-                        },
-                        {
-                          id: 'play-next',
-                          label: 'Play next',
-                          icon: <QueueIcon width={14} height={14} />,
-                          onSelect: () => onPlayNext(track),
-                        },
-                        {
-                          id: 'add-queue',
-                          label: 'Add to queue',
-                          icon: <ListPlusIcon width={14} height={14} />,
-                          onSelect: () => onAddToQueue(track),
-                        },
-                      ]}
-                    />
+                    <div className="flex items-center justify-end gap-0.5">
+                      <LikeButton
+                        track={track}
+                        authToken={authToken}
+                        onRequireAuth={onRequireAuth}
+                        onError={onLikeError}
+                      />
+                      <ContextMenu
+                        label={`Actions for ${track.title}`}
+                        items={[
+                          {
+                            id: 'play',
+                            label: 'Play now',
+                            icon: <PlayIcon width={13} height={13} />,
+                            onSelect: () => onPlayTrack(track),
+                          },
+                          {
+                            id: 'play-next',
+                            label: 'Play next',
+                            icon: <QueueIcon width={14} height={14} />,
+                            onSelect: () => onPlayNext(track),
+                          },
+                          {
+                            id: 'add-queue',
+                            label: 'Add to queue',
+                            icon: <ListPlusIcon width={14} height={14} />,
+                            onSelect: () => onAddToQueue(track),
+                          },
+                        ]}
+                      />
+                    </div>
                   </li>
                 );
               })}
