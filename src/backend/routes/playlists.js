@@ -4,6 +4,8 @@ const { BlendGraph, SmartShuffleHeap } = require('../../dsa');
 const { optionalAuth, requireAuth } = require('../middleware/auth');
 const { recordAuditLog } = require('../services/operationalSafety');
 
+const { newMilestones } = require('../services/milestoneService');
+
 const router = express.Router();
 
 async function resolvePlaylistAccess(playlist, userId) {
@@ -273,7 +275,12 @@ router.post('/:id/tracks', requireAuth, async (req, res, next) => {
     );
     if (existing.length) {
       await connection.commit();
-      return res.json({ playlist_id: playlistId, master_track_id: masterTrackId, already_added: true });
+      connection.release();
+      connection = null;
+      return res.json({
+        playlist_id: playlistId, master_track_id: masterTrackId, already_added: true,
+        new_milestones: await newMilestones(req.user.user_id),
+      });
     }
 
     const [orderRows] = await connection.execute(
@@ -295,7 +302,12 @@ router.post('/:id/tracks', requireAuth, async (req, res, next) => {
       resourceId: playlistId,
       outcome: 'Success',
     });
-    return res.status(201).json({ playlist_id: playlistId, master_track_id: masterTrackId, already_added: false });
+    connection.release();
+    connection = null;
+    return res.status(201).json({
+      playlist_id: playlistId, master_track_id: masterTrackId, already_added: false,
+      new_milestones: await newMilestones(req.user.user_id),
+    });
   } catch (err) {
     if (connection) await connection.rollback().catch(() => {});
     next(err);
@@ -373,11 +385,14 @@ router.post('/:id/tracks/batch', requireAuth, async (req, res, next) => {
       );
     }
     await connection.commit();
+    connection.release();
+    connection = null;
     return res.status(201).json({
       playlist_id: playlistId,
       added_count: additions.length,
       duplicate_count: ids.length - additions.length,
       master_track_ids: ids,
+      new_milestones: await newMilestones(req.user.user_id),
     });
   } catch (err) {
     if (connection) await connection.rollback().catch(() => {});
@@ -639,11 +654,14 @@ router.post('/blend', requireAuth, async (req, res, next) => {
       [playlistId]
     );
 
+    connection.release();
+    connection = null;
     return res.status(201).json({
       playlist_id: playlistId,
       title: blendTitle,
       playlist_type: 'Blend',
       tracks: trackDetails,
+      new_milestones: await newMilestones(req.user.user_id),
     });
   } catch (err) {
     if (connection) {

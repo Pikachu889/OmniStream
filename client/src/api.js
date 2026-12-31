@@ -669,3 +669,209 @@ export function fetchCharts({ region = 'US', timeframe = 'current' } = {}, token
     ...(signal ? { signal } : {}),
   });
 }
+
+export const SPOTIFY_HISTORY_MAX_BYTES = 10 * 1024 * 1024;
+
+export async function validateSpotifyHistoryFile(file) {
+  if (!file || typeof file.size !== 'number') {
+    throw new Error('Choose a Spotify Extended Streaming History .json file.');
+  }
+  const name = typeof file.name === 'string' ? file.name : '';
+  if (name && !name.toLowerCase().endsWith('.json')) {
+    if (name.toLowerCase().endsWith('.zip')) {
+      throw new Error('Extract the .zip archive first and select an individual Streaming_History_Audio_*.json file.');
+    }
+    throw new Error('Only .json files are supported for Spotify Extended Streaming History imports.');
+  }
+  if (file.size <= 0) {
+    throw new Error('The selected file is empty.');
+  }
+  if (file.size > SPOTIFY_HISTORY_MAX_BYTES) {
+    throw new Error('File exceeds the 10 MiB limit. Split large archives or choose a single JSON shard.');
+  }
+  if (typeof file.slice === 'function') {
+    const header = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+    const isZipMagic =
+      header.length >= 4 &&
+      header[0] === 0x50 &&
+      header[1] === 0x4b &&
+      ((header[2] === 0x03 && header[3] === 0x04) ||
+        (header[2] === 0x05 && header[3] === 0x06) ||
+        (header[2] === 0x07 && header[3] === 0x08));
+    if (isZipMagic) {
+      throw new Error('This file is a ZIP archive. Extract it first and upload the .json file inside.');
+    }
+  }
+}
+
+export function fetchListeningSummary(token, signal) {
+  return request('/api/history/summary', {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function fetchCanonicalListens(token, { limit, cursor, provider, provenance } = {}, signal) {
+  const params = new URLSearchParams();
+  if (limit != null) params.set('limit', String(limit));
+  if (cursor) params.set('cursor', String(cursor));
+  if (provider) params.set('provider', String(provider));
+  if (provenance) params.set('provenance', String(provenance));
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return request(`/api/history/listens${qs}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export async function importSpotifyExtendedHistory(file, token, { signal, onProgress } = {}) {
+  await validateSpotifyHistoryFile(file);
+
+  const makeAbortError = () => {
+    try {
+      return new DOMException('Upload cancelled.', 'AbortError');
+    } catch {
+      const err = new Error('Upload cancelled.');
+      err.name = 'AbortError';
+      return err;
+    }
+  };
+
+  if (signal?.aborted) {
+    throw makeAbortError();
+  }
+
+  const targetUrl = resolveApiUrl('/api/history/import/spotify');
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+
+    const cleanup = () => {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const succeed = (data) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(data);
+    };
+
+    const onAbort = () => {
+      try {
+        xhr.abort();
+      } catch {
+        // Ignore abort races
+      }
+      fail(makeAbortError());
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    xhr.open('POST', targetUrl, true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    }
+
+    xhr.upload.onprogress = (event) => {
+      if (typeof onProgress !== 'function') return;
+      const total = event.lengthComputable && event.total > 0 ? event.total : file.size || 0;
+      const loaded = Math.max(0, event.loaded || 0);
+      const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+      onProgress({ loaded, total, percent, lengthComputable: event.lengthComputable });
+    };
+
+    xhr.onload = () => {
+      let data = {};
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+      } catch {
+        data = {};
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        if (typeof onProgress === 'function') {
+          onProgress({ loaded: file.size || 0, total: file.size || 0, percent: 100, lengthComputable: true });
+        }
+        succeed(data);
+        return;
+      }
+      const err = new Error(data.error || data.error_message || `Import failed (${xhr.status})`);
+      err.status = xhr.status;
+      err.payload = data;
+      err.code = data.code || '';
+      fail(err);
+    };
+
+    xhr.onerror = () => {
+      const err = new Error('Network error while uploading history file.');
+      err.status = 0;
+      err.payload = {};
+      err.code = 'NETWORK_ERROR';
+      fail(err);
+    };
+
+    xhr.onabort = () => {
+      fail(makeAbortError());
+    };
+
+    xhr.send(file);
+  });
+}
+
+export function setSpotifyHistorySync(enabled, token, signal) {
+  return request('/api/history/spotify-sync', {
+    method: 'PUT',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ enabled: Boolean(enabled) }),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function deleteImportedListeningHistory(token, { scope = 'all' } = {}, signal) {
+  return request('/api/history/imported', {
+    method: 'DELETE',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ confirm: true, scope }),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function fetchMilestones(token, { limit, cursor } = {}, signal) {
+  const params = new URLSearchParams();
+  if (limit != null) params.set('limit', String(limit));
+  if (cursor) params.set('cursor', String(cursor));
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return request(`/api/milestones${qs}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function fetchListeningAtlas(token, { scope, provider, genre_id, q, cursor, limit, recent_days } = {}, signal) {
+  const params = new URLSearchParams();
+  if (scope) params.set('scope', String(scope));
+  if (provider) params.set('provider', String(provider));
+  if (genre_id != null && genre_id !== '') params.set('genre_id', String(genre_id));
+  if (q) params.set('q', String(q));
+  if (cursor) params.set('cursor', String(cursor));
+  if (limit != null) params.set('limit', String(limit));
+  if (recent_days != null) params.set('recent_days', String(recent_days));
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return request(`/api/atlas${qs}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    ...(signal ? { signal } : {}),
+  });
+}

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { motion } from 'motion/react';
+import { motion, useReducedMotion } from 'motion/react';
 import {
   fetchLikedTracks,
   fetchListeningCounts,
@@ -43,6 +43,7 @@ import AuthModal from './components/AuthModal';
 import HistoryPanel from './components/HistoryPanel';
 import MatchReviewModal from './components/MatchReviewModal';
 import ProfilePage from './components/ProfilePage';
+import ListeningAtlasView, { AtlasIcon } from './components/ListeningAtlasView';
 import StartupIntro from './components/StartupIntro';
 import SongCreditsDialog, {
   getTrackInformationIdentity,
@@ -211,6 +212,11 @@ export default function App() {
   currentUserIdRef.current = currentUserId;
   const authTokenRef = useRef(authToken);
   authTokenRef.current = authToken;
+  const accountEpoch = accountEpochRef.current;
+  const [milestoneToasts, setMilestoneToasts] = useState([]);
+  const seenMilestones = useRef(new Set());
+  const reduceMotion = useReducedMotion();
+  const milestoneToast = milestoneToasts[0];
 
   // Navigation & layout history state
   const [navHistory, setNavHistory] = useState([{ view: 'home', playlistId: null, artistName: '', entity: null }]);
@@ -413,6 +419,8 @@ export default function App() {
   const [syncOpen, setSyncOpen] = useState(false);
   const [syncWelcome, setSyncWelcome] = useState(false);
   const [syncInitialMode, setSyncInitialMode] = useState('import');
+  const [syncInitialPlatform, setSyncInitialPlatform] = useState('');
+  const [connectionsRevision, setConnectionsRevision] = useState(0);
   const [syncExportPlaylistId, setSyncExportPlaylistId] = useState('');
   const [createPlaylistOpen, setCreatePlaylistOpen] = useState(false);
   const [blendOpen, setBlendOpen] = useState(false);
@@ -1341,6 +1349,14 @@ export default function App() {
     }
     abortAllInFlight();
     accountEpochRef.current += 1;
+    seenMilestones.current.clear();
+    setMilestoneToasts([]);
+    setHistoryOpen(false);
+    setSyncOpen(false);
+    setSyncInitialPlatform('');
+    setUploadOpen(false);
+    setBlendOpen(false);
+    setMatchReviewOpen(false);
     playlistDetailSeqRef.current += 1;
     playlistMutationEpochRef.current += 1;
     driftLastSuccessAtRef.current = 0;
@@ -2358,7 +2374,8 @@ export default function App() {
   async function handleBatchAddToPlaylist(trackIds, playlistId) {
     if (!playlistId || !trackIds.length) return;
     playlistMutationEpochRef.current += 1;
-    await addTracksToPlaylistBatch(playlistId, trackIds, authToken);
+    const result = await addTracksToPlaylistBatch(playlistId, trackIds, authToken);
+    if (!captureMilestones(result)) return;
     playlistMutationEpochRef.current += 1;
     await loadPlaylists({ silent: true });
     if (activeView === 'playlist' && Number(selectedPlaylistId) === Number(playlistId)) {
@@ -2764,11 +2781,34 @@ export default function App() {
     });
   }
 
-  function openSyncModal(mode = 'import', exportPlaylistId = '') {
+  function openSyncModal(mode = 'import', exportPlaylistId = '', platform = '') {
     setSyncInitialMode(mode);
+    setSyncInitialPlatform(platform);
     setSyncWelcome(false);
     setSyncExportPlaylistId(exportPlaylistId ? String(exportPlaylistId) : '');
     setSyncOpen(true);
+  }
+
+  function onOpenProfileSection(profileSection) {
+    navigateTo({ view: 'profile', profileSection, playlistId: null, artistName: '' });
+  }
+
+  function captureMilestones(result) {
+    if (accountEpoch !== accountEpochRef.current || currentUserId !== currentUserIdRef.current || authToken !== authTokenRef.current) return false;
+    if (!currentUserId || !Array.isArray(result?.new_milestones)) return true;
+    const fresh = [];
+    for (const milestone of result.new_milestones) {
+      const id = `${currentUserId}:${milestone.key}:${milestone.sequence}`;
+      if (seenMilestones.current.has(id)) continue;
+      seenMilestones.current.add(id);
+      fresh.push({ ...milestone, id });
+    }
+    if (fresh.length) setMilestoneToasts((previous) => [...previous, ...fresh]);
+    return true;
+  }
+
+  function dismissMilestone() {
+    setMilestoneToasts((previous) => previous.filter((item) => item.id !== milestoneToast?.id));
   }
 
   function focusSearch() {
@@ -3049,7 +3089,8 @@ export default function App() {
     }
     if (track?._kind !== 'live') return;
     try {
-      await saveCatalogTrack(track, authToken);
+      const result = await saveCatalogTrack(track, authToken);
+      if (!captureMilestones(result)) return;
       await loadLibrary();
     } catch (err) {
       setTracksError(err.message || 'This provider result could not be saved.');
@@ -3069,9 +3110,11 @@ export default function App() {
     let masterTrackId = track?.master_track_id;
     if (track?._kind === 'live' || !masterTrackId) {
       const saved = await saveCatalogTrack(track, authToken);
+      if (!captureMilestones(saved)) return;
       masterTrackId = saved.master_track_id;
     }
-    await addTrackToPlaylist(playlistId, masterTrackId, authToken);
+    const result = await addTrackToPlaylist(playlistId, masterTrackId, authToken);
+    if (!captureMilestones(result)) return;
     playlistMutationEpochRef.current += 1;
     await loadPlaylists({ silent: true });
     if (activeView === 'playlist' && Number(selectedPlaylistId) === Number(playlistId)) {
@@ -3124,8 +3167,8 @@ export default function App() {
         onOpenSync={() => openSyncModal('import')}
         onOpenHistory={() => setHistoryOpen(true)}
         onOpenMatchReview={() => setMatchReviewOpen(true)}
-        onOpenProfile={() => navigateTo({ view: 'profile', profileSection: 'profile', playlistId: null, artistName: '' })}
-        onOpenAccountData={() => navigateTo({ view: 'profile', profileSection: 'data', playlistId: null, artistName: '' })}
+        onOpenProfile={() => onOpenProfileSection('profile')}
+        onOpenAccountData={() => onOpenProfileSection('data')}
       />
 
       <div className="shell-body">
@@ -3143,6 +3186,7 @@ export default function App() {
           onSelectPlaylist={loadPlaylistDetail}
           onNavigateLibrary={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
           onNavigateLikes={() => navigateTo({ view: 'likes', playlistId: null, artistName: '' })}
+          onNavigateAtlas={auth?.user ? () => navigateTo({ view: 'atlas', playlistId: null, artistName: '' }) : undefined}
           driftCount={unsuppressedDriftLinks.length}
           onOpenDrift={() => setDriftOpen(true)}
           onRetry={loadPlaylists}
@@ -3378,11 +3422,30 @@ export default function App() {
             />
           )}
 
+          {activeView === 'atlas' && (
+            auth?.user ? (
+              <ListeningAtlasView token={authToken} accountId={currentUserId} onPlayTrack={handlePlayTrackDirect}
+                onOpenEntity={handleOpenEntity} onSearchFallback={handleFullSearch} />
+            ) : (
+              <div className="state-block">
+                <h2>Sign in to view your Listening Atlas</h2>
+                <button type="button" className="btn btn-primary mt-3" onClick={() => setAuthOpen(true)}>Sign in</button>
+              </div>
+            )
+          )}
+
           {activeView === 'profile' && auth?.user && (
             <ProfilePage
+              key={currentUserId}
               token={authToken}
+              accountId={currentUserId}
               section={currentNav.profileSection || 'profile'}
-              onSectionChange={(profileSection) => navigateTo({ view: 'profile', profileSection, playlistId: null, artistName: '' })}
+              onSectionChange={onOpenProfileSection}
+              onPlayTrack={handlePlayTrackDirect}
+              onOpenEntity={handleOpenEntity}
+              onSearchFallback={handleFullSearch}
+              onOpenProviderSync={() => openSyncModal('import', '', 'Spotify')}
+              connectionsRevision={connectionsRevision}
               onProfileUpdated={handleProfileUpdated}
               onEmailChanged={handleEmailChanged}
               onDeleted={() => {
@@ -3557,6 +3620,14 @@ export default function App() {
           <LibraryIcon width={18} height={18} />
           <span>Library</span>
         </button>
+        {auth?.user && (
+          <button type="button" className="mobile-nav-btn mobile-nav-atlas"
+            aria-current={activeView === 'atlas' ? 'page' : undefined}
+            onClick={() => navigateTo({ view: 'atlas', playlistId: null, artistName: '' })}>
+            <AtlasIcon />
+            <span>Atlas</span>
+          </button>
+        )}
         <button
           type="button"
           className="mobile-nav-btn"
@@ -3600,7 +3671,7 @@ export default function App() {
               type="button"
               className="mobile-nav-btn"
               aria-current={activeView === 'profile' && (currentNav.profileSection || 'profile') === 'profile' ? 'page' : undefined}
-              onClick={() => navigateTo({ view: 'profile', profileSection: 'profile', playlistId: null, artistName: '' })}
+              onClick={() => onOpenProfileSection('profile')}
               aria-label="Open profile"
             >
               <span className="mobile-nav-profile-mark" aria-hidden="true">{auth.user.username.slice(0, 1) || 'O'}</span>
@@ -3610,7 +3681,7 @@ export default function App() {
               type="button"
               className="mobile-nav-btn"
               aria-current={activeView === 'profile' && currentNav.profileSection === 'data' ? 'page' : undefined}
-              onClick={() => navigateTo({ view: 'profile', profileSection: 'data', playlistId: null, artistName: '' })}
+              onClick={() => onOpenProfileSection('data')}
               aria-label="Account data controls"
             >
               <DataIcon width={18} height={18} />
@@ -3632,19 +3703,50 @@ export default function App() {
         )}
       </nav>
 
+      <div className="milestone-toast-region">
+        <div className="visually-hidden" role="status">
+          {milestoneToast ? `Milestone unlocked: ${milestoneToast.display_name}` : ''}
+        </div>
+        {milestoneToast && (
+          <motion.aside className="milestone-toast"
+            initial={reduceMotion ? false : { opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.16 }}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                event.stopPropagation();
+                dismissMilestone();
+              }
+            }}>
+            <p>Milestone unlocked <strong>{milestoneToast.display_name}</strong></p>
+            <div className="listening-actions">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => {
+                dismissMilestone();
+                onOpenProfileSection('milestones');
+              }}>View milestones</button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={dismissMilestone}>Dismiss</button>
+            </div>
+          </motion.aside>
+        )}
+      </div>
+
       <ImportExportModal
+        key={`sync:${accountEpoch}`}
         open={syncOpen}
         welcome={syncWelcome}
         onClose={() => {
           setSyncOpen(false);
           setSyncWelcome(false);
+          if (syncInitialPlatform === 'Spotify') setConnectionsRevision((value) => value + 1);
+          setSyncInitialPlatform('');
         }}
         playlists={playlists}
         currentUserId={currentUserId}
         authToken={authToken}
         initialMode={syncInitialMode}
+        initialPlatform={syncInitialPlatform}
         initialExportPlaylistId={syncExportPlaylistId}
-        onSynced={() => {
+        onSynced={(result) => {
+          if (!captureMilestones(result)) return;
           loadLibrary();
           loadPlaylists();
           runDriftCheck(true);
@@ -3675,21 +3777,23 @@ export default function App() {
       />
 
       <BlendDialog
+        key={`blend:${accountEpoch}`}
         open={blendOpen}
         onClose={() => setBlendOpen(false)}
         currentUserId={currentUserId}
         users={users}
         authToken={authToken}
         initialTargetUserId={blendTargetUserId}
-        onCreated={() => loadPlaylists()}
+        onCreated={(result) => { if (captureMilestones(result)) loadPlaylists(); }}
         onRequestSignIn={() => requestSignIn(() => setBlendOpen(false))}
       />
 
       <UploadModal
+        key={`upload:${accountEpoch}`}
         open={uploadOpen}
         onClose={() => setUploadOpen(false)}
         authToken={authToken}
-        onUploaded={() => loadLibrary()}
+        onUploaded={(result) => { if (captureMilestones(result)) loadLibrary(); }}
         onRequestSignIn={() => requestSignIn(() => setUploadOpen(false))}
       />
 
@@ -3709,17 +3813,23 @@ export default function App() {
       />
 
       <HistoryPanel
+        key={`history:${accountEpoch}`}
         open={historyOpen}
         onClose={() => setHistoryOpen(false)}
         token={authToken}
         onPlayTrack={handlePlayTrackDirect}
+        onOpenProfileSection={(section) => {
+          setHistoryOpen(false);
+          onOpenProfileSection(section);
+        }}
       />
 
       <MatchReviewModal
+        key={`reviews:${accountEpoch}`}
         open={matchReviewOpen}
         onClose={() => setMatchReviewOpen(false)}
         token={authToken}
-        onResolved={() => loadLibrary()}
+        onResolved={(result) => { if (captureMilestones(result)) loadLibrary(); }}
       />
 
       <AuthModal

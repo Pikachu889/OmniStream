@@ -5,7 +5,7 @@ import TrackArtwork from './ui/TrackArtwork';
 import { formatCount, formatDuration } from '../lib/format';
 import ProviderMark from './ui/ProviderMark';
 
-export default function HistoryPanel({ open, onClose, token, onPlayTrack }) {
+export default function HistoryPanel({ open, onClose, token, onPlayTrack, onOpenProfileSection }) {
   const [history, setHistory] = useState([]);
   const [stats, setStats] = useState({ total_plays: 0, total_minutes: 0, top_genre: null });
   const [loading, setLoading] = useState(false);
@@ -37,7 +37,11 @@ export default function HistoryPanel({ open, onClose, token, onPlayTrack }) {
         <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>Close</button>
       </div>
       <div className="dialog-body">
-        <p className="field-hint">This is listening recorded in OmniStream, separate from Spotify or YouTube history.</p>
+        <p className="field-hint">This list shows OmniStream app plays. Listen stats includes imported plays and identifies which sources report listening duration.</p>
+        <div className="listening-actions mt-2">
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => onOpenProfileSection('stats')}>Listen stats</button>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => onOpenProfileSection('import-json')}>Import JSON</button>
+        </div>
         <div className="telemetry-strip mt-3">
           <div className="telemetry-item"><dd className="telemetry-value">{formatCount(stats.total_plays)}</dd><dt className="telemetry-label">Plays</dt></div>
           <div className="telemetry-item"><dd className="telemetry-value">{formatCount(stats.total_minutes)}</dd><dt className="telemetry-label">Minutes</dt></div>
@@ -74,7 +78,7 @@ export default function HistoryPanel({ open, onClose, token, onPlayTrack }) {
                 >
                   <span className="block truncate">{title}</span>
                   <span className="field-hint block truncate">
-                    {artists} · {new Date(item.played_at).toLocaleString()} · {formatDuration(item.duration_listened_seconds)} listened
+                    {artists} · {new Date(item.played_at).toLocaleString()} · {item.duration_listened_seconds == null ? 'Time not reported' : `${formatDuration(item.duration_listened_seconds)} listened`}
                   </span>
                 </button>
                 <ProviderMark platform={item.source_used} showLabel={false} />

@@ -12,6 +12,8 @@ const {
   openMediaReadStream,
 } = require('../services/mediaStorage');
 
+const { newMilestones } = require('../services/milestoneService');
+
 const router = express.Router();
 
 async function requireAuthOrStreamTicket(req, res, next) {
@@ -184,6 +186,8 @@ router.post(
       );
 
       await connection.commit();
+      connection.release();
+      connection = null;
       getSearchTrie(true).catch(() => {});
 
       return res.status(201).json({
@@ -195,6 +199,7 @@ router.post(
         stream_uri: streamUri,
         mime_type: storedFile.mimeType,
         file_size_bytes: storedFile.sizeBytes,
+        new_milestones: await newMilestones(userId),
       });
     } catch (err) {
       if (connection) await connection.rollback().catch(() => {});

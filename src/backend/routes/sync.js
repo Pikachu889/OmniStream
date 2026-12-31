@@ -16,6 +16,8 @@ const {
   resolvePlaylistDrift,
 } = require('../services/playlistDriftService');
 
+const { newMilestones } = require('../services/milestoneService');
+
 const router = express.Router();
 const driftCheckRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
 
@@ -322,7 +324,9 @@ router.post('/jobs/:jobId/resume', requireAuth, async (req, res, next) => {
       job.idempotency_key,
       50
     );
-    return res.status(result.rate_limited ? 429 : 200).json({ job_id: jobId, ...result });
+    return res.status(result.rate_limited ? 429 : 200).json({
+      job_id: jobId, ...result, new_milestones: await newMilestones(req.user.user_id),
+    });
   } catch (err) {
     next(err);
   }
@@ -445,7 +449,9 @@ router.post('/:platform/import-page', requireAuth, async (req, res, next) => {
       idemKey ? String(idemKey) : null,
       Math.min(Math.max(Number(limit) || 25, 1), 50)
     );
-    return res.status(result.rate_limited ? 429 : 200).json(result);
+    return res.status(result.rate_limited ? 429 : 200).json({
+      ...result, new_milestones: await newMilestones(req.user.user_id),
+    });
   } catch (err) {
     next(err);
   }

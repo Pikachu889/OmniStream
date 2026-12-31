@@ -322,7 +322,8 @@
   color: var(--color-signal);
 }
 .liked-row-tile,
-.drift-row-tile {
+.drift-row-tile,
+.atlas-row-tile {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -330,6 +331,11 @@
   height: 42px;
   flex: 0 0 auto;
   border-radius: 6px;
+}
+.atlas-row-tile {
+  color: var(--color-signal);
+  background: color-mix(in srgb, var(--color-signal) 10%, var(--color-surface));
+  border: 1px solid color-mix(in srgb, var(--color-signal) 30%, transparent);
 }
 .liked-row-tile {
   background: linear-gradient(145deg, color-mix(in srgb, var(--color-coral) 32%, var(--color-raised)) 0%, var(--color-ink-deep) 100%);
@@ -383,6 +389,74 @@
 /* --------------------------------------------------------- Mobile Nav */
 .mobile-nav {
   display: none;
+}
+.milestone-toast-region {
+  position: fixed;
+  inset: auto 1rem 6.2rem auto;
+  z-index: 59;
+  width: min(22rem, calc(100% - 2rem));
+  pointer-events: none;
+}
+.milestone-toast {
+  display: grid;
+  gap: 0.6rem;
+  padding: 0.85rem;
+  border: 1px solid var(--color-line-strong);
+  border-left: 3px solid var(--color-ok);
+  border-radius: 8px;
+  background: var(--color-raised);
+  box-shadow: 0 8px 24px #0008;
+  pointer-events: auto;
+}
+.milestone-toast p {
+  font-size: 0.78rem;
+  color: var(--color-secondary);
+  overflow-wrap: anywhere;
+}
+.milestone-toast strong {
+  display: block;
+  color: var(--color-paper);
+  font-size: 0.95rem;
+}
+
+.atlas-view {
+  container-type: inline-size;
+}
+.atlas-view .atlas-svg-wrap {
+  max-height: 520px;
+  overflow: auto;
+  background: var(--color-ink);
+}
+.atlas-view .atlas-svg {
+  width: 100%;
+  min-width: 256px;
+  max-width: 400px;
+  min-height: 0;
+  max-height: none;
+  margin-inline: auto;
+}
+.atlas-view .atlas-chip {
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+@container (max-width: 620px) {
+  .atlas-view .atlas-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .atlas-view .atlas-track-list {
+    max-height: none;
+  }
+}
+
+@media (1024px <= width <= 1199px) {
+  .header-atlas-btn {
+    padding-inline: 0.45rem;
+  }
+  .header-atlas-btn > span {
+    display: none;
+  }
 }
 
 /* ------------------------------------------------- Responsive Breakpoints */
@@ -442,6 +516,9 @@
 }
 
 @media (max-width: 767px) {
+  .milestone-toast-region {
+    bottom: calc(8.25rem + env(safe-area-inset-bottom));
+  }
   .shell-header {
     display: none;
   }
@@ -521,6 +598,9 @@
   }
   .mobile-nav-btn[aria-current="page"] svg {
     color: var(--color-signal);
+  }
+  .mobile-nav-atlas:focus-visible {
+    outline-offset: -2px;
   }
 }
 

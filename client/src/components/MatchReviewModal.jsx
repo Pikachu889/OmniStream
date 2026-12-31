@@ -30,9 +30,9 @@ export default function MatchReviewModal({ open, onClose, token, onResolved }) {
     setWorkingId(item.review_id);
     setError('');
     try {
-      await resolveMatchReview(item.review_id, action, token);
+      const data = await resolveMatchReview(item.review_id, action, token);
       setItems((previous) => previous.filter((entry) => entry.review_id !== item.review_id));
-      onResolved?.();
+      onResolved?.(data);
     } catch (err) {
       setError(err.message || 'The review could not be resolved.');
     } finally {

@@ -29,7 +29,49 @@ const {
   getProviderStatusSummary,
 } = require('../providers');
 
+const listening = require('../services/listeningHistoryService');
+
 const router = express.Router();
+
+async function saveConnectedAccount(userId, platform, externalUserId, encAccess, encRefresh, expiresIn, grantedScopes) {
+  const params = [userId, platform, externalUserId, encAccess, encRefresh, expiresIn, grantedScopes];
+  const upsert = (query, withGeneration = true) => query(`INSERT INTO Connected_Accounts
+    (user_id, platform_name, external_user_id, access_token, refresh_token, token_expires_at, granted_scopes)
+    VALUES (?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND), ?)
+    ON DUPLICATE KEY UPDATE
+      ${withGeneration ? 'subject_generation = IF(BINARY external_user_id = BINARY VALUES(external_user_id), subject_generation, subject_generation + 1),' : ''}
+      refresh_token = IF(BINARY external_user_id = BINARY VALUES(external_user_id),
+        COALESCE(VALUES(refresh_token), refresh_token), VALUES(refresh_token)),
+      external_user_id = VALUES(external_user_id),
+      access_token = VALUES(access_token),
+      token_expires_at = VALUES(token_expires_at),
+      granted_scopes = VALUES(granted_scopes)`, params);
+  if (platform !== 'Spotify') return upsert(db.query, false);
+  if (typeof db.getPool().getConnection !== 'function') return upsert(db.query);
+
+  try {
+    return await listening.transaction(async query => {
+      await listening.lockUser(query, userId);
+      const [prior] = await query(`SELECT external_user_id FROM Connected_Accounts
+        WHERE user_id = ? AND platform_name = 'Spotify' FOR UPDATE`, [userId]);
+      await upsert(query);
+      if (prior && prior.external_user_id !== externalUserId) {
+        await listening.purgeObservations(query, userId, 'spotify_recent');
+        await query(`UPDATE Spotify_History_Sync s JOIN Connected_Accounts ca ON ca.connection_id = s.connection_id
+          SET s.external_user_id = ca.external_user_id, s.subject_generation = ca.subject_generation
+          WHERE s.user_id = ?`, [userId]);
+      } else if (prior && !listening.hasSpotifyScope(grantedScopes)) {
+        await query(`UPDATE Spotify_History_Sync SET enabled = FALSE, status = 'reconnect_required',
+          lease_owner = NULL, lease_expires_at = NULL, next_poll_at = NULL, last_error = NULL
+          WHERE user_id = ?`, [userId]);
+      }
+    });
+  } catch (error) {
+    if (!listening.missingHistoryTable(error)) throw error;
+    // Support installations that have yet to apply the listening history migration.
+    return upsert(db.query, false);
+  }
+}
 
 router.post('/password-reset/request', async (req, res, next) => {
   try {
@@ -453,17 +495,8 @@ router.get('/:platform/callback', async (req, res) => {
       ? tokenData.scope.trim().slice(0, 512)
       : null;
 
-    await db.query(
-      `INSERT INTO Connected_Accounts
-         (user_id, platform_name, external_user_id, access_token, refresh_token, token_expires_at, granted_scopes)
-       VALUES (?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND), ?)
-       ON DUPLICATE KEY UPDATE
-         external_user_id = VALUES(external_user_id),
-         access_token = VALUES(access_token),
-         refresh_token = COALESCE(VALUES(refresh_token), refresh_token),
-         token_expires_at = VALUES(token_expires_at),
-         granted_scopes = VALUES(granted_scopes)`,
-      [verifiedState.user_id, platform, profile.external_user_id, encAccess, encRefresh, expiresIn, grantedScopes]
+    await saveConnectedAccount(
+      verifiedState.user_id, platform, profile.external_user_id, encAccess, encRefresh, expiresIn, grantedScopes
     );
 
     return sendOAuthCallbackResult(res, {
@@ -539,13 +572,17 @@ router.post('/:platform/refresh', requireAuth, async (req, res, next) => {
     const encRefresh = refreshed.refresh_token ? encryptToken(refreshed.refresh_token) : conn.refresh_token;
     const expiresIn = Math.max(Number(refreshed.expires_in) || 3600, 60);
 
-    await db.query(
+    const result = await db.query(
       `UPDATE Connected_Accounts
        SET access_token = ?, refresh_token = ?, token_expires_at = DATE_ADD(NOW(), INTERVAL ? SECOND),
            granted_scopes = COALESCE(?, granted_scopes)
-       WHERE connection_id = ? AND user_id = ?`,
-      [encAccess, encRefresh, expiresIn, refreshed.scope || null, conn.connection_id, req.user.user_id]
+       WHERE connection_id = ? AND user_id = ?${platform === 'Spotify' ? ' AND BINARY refresh_token = BINARY ?' : ''}`,
+      [encAccess, encRefresh, expiresIn, refreshed.scope || null, conn.connection_id, req.user.user_id,
+        ...(platform === 'Spotify' ? [conn.refresh_token] : [])]
     );
+    if (platform === 'Spotify' && result.affectedRows === 0) {
+      return res.status(409).json({ error: 'Spotify connection changed during refresh' });
+    }
 
     return res.json({ refreshed: true, platform, expires_in: expiresIn });
   } catch (err) {
@@ -667,12 +704,31 @@ router.delete('/:platform', requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: 'Unsupported OAuth platform' });
     }
 
+    const userId = req.user.user_id;
+    if (platform === 'Spotify' && typeof db.getPool().getConnection === 'function') {
+      try {
+        const disconnected = await listening.transaction(async query => {
+          await listening.lockUser(query, userId);
+          const [current] = await query(`SELECT connection_id FROM Connected_Accounts
+            WHERE user_id = ? AND platform_name = 'Spotify' FOR UPDATE`, [userId]);
+          if (!current) return false;
+          await listening.purgeObservations(query, userId, 'spotify_recent');
+          await query('DELETE FROM Connected_Accounts WHERE connection_id = ? AND user_id = ?', [current.connection_id, userId]);
+          return true;
+        });
+        return disconnected ? res.json({ disconnected: true, platform })
+          : res.status(404).json({ error: 'No Spotify connection found' });
+      } catch (error) {
+        if (!listening.missingHistoryTable(error)) throw error;
+      }
+    }
+
     const rows = await db.query(
       `SELECT connection_id, access_token
        FROM Connected_Accounts
        WHERE user_id = ? AND platform_name = ?
        LIMIT 1`,
-      [req.user.user_id, platform]
+      [userId, platform]
     );
 
     const conn = rows[0];
@@ -688,8 +744,7 @@ router.delete('/:platform', requireAuth, async (req, res, next) => {
     }
 
     await db.query(
-      `DELETE FROM Connected_Accounts WHERE connection_id = ? AND user_id = ?`,
-      [conn.connection_id, req.user.user_id]
+      'DELETE FROM Connected_Accounts WHERE connection_id = ? AND user_id = ?', [conn.connection_id, userId]
     );
 
     return res.json({ disconnected: true, platform });

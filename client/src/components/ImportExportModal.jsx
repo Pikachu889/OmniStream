@@ -89,6 +89,7 @@ export default function ImportExportModal({
   currentUserId = null,
   authToken,
   initialMode = 'import',
+  initialPlatform = '',
   initialExportPlaylistId = '',
   onSynced,
   onRequestSignIn,
@@ -177,6 +178,7 @@ export default function ImportExportModal({
     if (initialExportPlaylistId) {
       setExportPlaylistId(String(initialExportPlaylistId));
     }
+    if (initialPlatform) setPlatform(initialPlatform);
 
     let cancelled = false;
     setMetaLoading(true);
@@ -207,7 +209,7 @@ export default function ImportExportModal({
     return () => {
       cancelled = true;
     };
-  }, [open, authToken, initialMode, initialExportPlaylistId]);
+  }, [open, authToken, initialMode, initialExportPlaylistId, initialPlatform]);
 
   useEffect(() => {
     if (!open || !authToken) return undefined;
@@ -348,7 +350,7 @@ export default function ImportExportModal({
       setImportedItems((previous) => [...previous, ...(res.items || [])]);
       setImportCursor(res.next_cursor || res.resume_cursor || '');
       await refreshImportJobs();
-      onSynced?.();
+      onSynced?.(res);
     } catch (err) {
       captureAuthRecovery(err);
       if (err.payload?.resume_cursor) {
@@ -370,7 +372,7 @@ export default function ImportExportModal({
       setImportedCount((count) => Math.min(50, count + (Number(res.tracks_processed) || 0)));
       setImportedItems((previous) => [...previous, ...(res.items || [])]);
       await refreshImportJobs();
-      onSynced?.();
+      onSynced?.(res);
     } catch (err) {
       setError(providerErrorText(err, 'The import job could not be resumed.'));
       await refreshImportJobs();

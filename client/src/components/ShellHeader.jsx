@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import SearchBar from './SearchBar';
+import { AtlasIcon } from './ListeningAtlasView';
 import { fetchMyAvatar } from '../api';
 import {
   ArrowLeftIcon,
@@ -177,6 +178,11 @@ export default function ShellHeader({
             <span>Sync</span>
           </button>
           {auth?.user && <>
+            <button type="button" onClick={() => onNavigate('atlas')} className="header-text-btn header-atlas-btn"
+              aria-current={activeView === 'atlas' ? 'page' : undefined} aria-label="Open Listening Atlas">
+              <AtlasIcon width={16} height={16} />
+              <span>Atlas</span>
+            </button>
             <button type="button" onClick={onOpenHistory} className="header-text-btn" aria-label="Recently played history"><span>History</span></button>
             <button type="button" onClick={onOpenMatchReview} className="header-text-btn" aria-label="Review possible track matches"><span>Review</span></button>
             <button type="button" onClick={onOpenAccountData} className="header-text-btn" aria-label="Account data controls"><span>Data</span></button>

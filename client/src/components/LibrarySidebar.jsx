@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { AtlasIcon } from './ListeningAtlasView';
 import {
   AlertIcon,
   BlendIcon,
@@ -47,6 +48,7 @@ export default function LibrarySidebar({
   onSelectPlaylist,
   onNavigateLibrary,
   onNavigateLikes,
+  onNavigateAtlas,
   driftCount = 0,
   onOpenDrift,
   onRetry,
@@ -135,6 +137,16 @@ export default function LibrarySidebar({
       )}
 
       <div className="sidebar-scroll">
+        {onNavigateAtlas && (
+          <button type="button" className="sidebar-pl-row" title="Listening Atlas" aria-label="Listening Atlas"
+            aria-current={activeView === 'atlas' ? 'page' : undefined}
+            onClick={() => { onNavigateAtlas(); onCloseDrawer?.(); }}>
+            <span className="atlas-row-tile" aria-hidden="true"><AtlasIcon /></span>
+            <span className="sidebar-pl-text min-w-0 flex-1">
+              <span className="sidebar-pl-title">Listening Atlas</span>
+            </span>
+          </button>
+        )}
         {onNavigateLikes && (
           <button
             type="button"

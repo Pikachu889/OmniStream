@@ -4,7 +4,38 @@ const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { getProviderAdapter, normalizeArtworkUrl } = require('../providers');
 const { getTrackPlayCounts } = require('../services/playStatsService');
 
+const listening = require('../services/listeningHistoryService');
+
 const router = express.Router();
+
+function privateHistory(handler) {
+  return async (req, res, next) => {
+    try {
+      const result = await handler(req.user.user_id, req);
+      return res.status(result.status ?? 200).json(result.body ?? result);
+    } catch (error) {
+      next(error);
+    }
+  };
+}
+
+router.get('/summary', listening.privateResponse, requireAuth, privateHistory(listening.summary));
+router.get('/listens', listening.privateResponse, requireAuth, privateHistory(
+  (userId, req) => listening.list(userId, req.query)
+));
+router.post('/import/spotify', listening.privateResponse, requireAuth,
+  (req, res, next) => req.is('application/octet-stream') ||
+    /^application\/octet-stream(?:\s*;|\s*$)/i.test(req.get('Content-Type') || '')
+    ? next() : res.status(415).json({ error: 'Use application/octet-stream for Spotify history uploads' }),
+  express.raw({ type: 'application/octet-stream', limit: listening.MAX_IMPORT_BYTES, inflate: false }),
+  privateHistory((userId, req) => listening.importExtended(userId, req.body))
+);
+router.put('/spotify-sync', listening.privateResponse, requireAuth, privateHistory(
+  (userId, req) => listening.setSpotifySync(userId, req.body?.enabled)
+));
+router.delete('/imported', listening.privateResponse, requireAuth, privateHistory(
+  (userId, req) => listening.removeImported(userId, req.body)
+));
 
 function createFeedbackRateLimiter({ windowMs = 60_000, max = 60 } = {}) {
   const hits = new Map();
@@ -287,6 +318,14 @@ router.post('/', requireAuth, async (req, res, next) => {
         }
       }
       throw insertErr;
+    }
+
+    try {
+      await listening.syncAppOccurrence(req.user.user_id, occurrenceId, {
+        verifiedYouTube: verifiedLiveMeta?.category_id === '10' && /^[A-Za-z0-9_-]{11}$/.test(externalId ?? ''),
+      });
+    } catch {
+      // A canonical history failure cannot undo the qualified history insert.
     }
 
     try {

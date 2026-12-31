@@ -1,5 +1,74 @@
-import { useEffect, useState } from 'react';
-import { deleteAccount, deleteImportedAccountData, disconnectProvider, fetchMyConnections } from '../api';
+import { useEffect, useRef, useState } from 'react';
+import { deleteAccount, deleteImportedAccountData, deleteImportedListeningHistory, disconnectProvider, fetchMyConnections } from '../api';
+import { formatCount } from '../lib/format';
+
+export function RemoveListeningHistory({ token, fixedScope, disabled, onRemoved, onBusyChange }) {
+  const [scope, setScope] = useState('all');
+  const [confirmed, setConfirmed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const request = useRef(null);
+  const selectedScope = fixedScope || scope;
+
+  useEffect(() => () => request.current?.abort(), [token]);
+
+  async function remove() {
+    if (disabled || !confirmed || request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(true);
+    onBusyChange?.(true);
+    setError('');
+    setNotice('');
+    try {
+      const result = await deleteImportedListeningHistory(token, { scope: selectedScope }, controller.signal);
+      if (controller.signal.aborted) return;
+      setConfirmed(false);
+      setNotice(`Removed ${formatCount(result.observations_removed)} observations and ${formatCount(result.listens_removed)} listens. Updated ${formatCount(result.listens_rebuilt)} listens from remaining observations.`);
+      onRemoved?.(result);
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err.message || 'Imported listening history could not be removed.');
+    } finally {
+      if (!controller.signal.aborted) {
+        request.current = null;
+        setBusy(false);
+        onBusyChange?.(false);
+      }
+    }
+  }
+
+  return (
+    <section className="result-panel form-stack">
+      <h3 className="result-panel-title">{fixedScope ? 'Remove imported Spotify JSON history' : 'Remove imported listening history'}</h3>
+      <p className="field-hint">Verified OmniStream app plays remain intact.</p>
+      {!fixedScope && (
+        <label className="field-label">History to remove
+          <select className="field" value={scope} disabled={busy} onChange={(event) => {
+            setScope(event.target.value);
+            setConfirmed(false);
+            setNotice('');
+            setError('');
+          }}>
+            <option value="all">All imported listening history</option>
+            <option value="spotify_extended">Spotify JSON imports</option>
+            <option value="spotify_recent">Spotify Recently Played sync</option>
+          </select>
+        </label>
+      )}
+      {selectedScope !== 'spotify_extended' && <p className="field-hint">Removing Spotify Recently Played observations also turns off Spotify history sync.</p>}
+      <label className="check-row">
+        <input type="checkbox" checked={confirmed} disabled={busy} onChange={(event) => setConfirmed(event.target.checked)} />
+        <span>I confirm permanent removal of the selected imported listening history.</span>
+      </label>
+      <button type="button" className="btn btn-secondary btn-sm self-start" disabled={disabled || busy || !confirmed} onClick={remove}>
+        {busy ? 'Removing…' : 'Remove listening history'}
+      </button>
+      {notice && <p className="alert alert-info" role="status">{notice}</p>}
+      {error && <p className="alert alert-error" role="alert">{error}</p>}
+    </section>
+  );
+}
 
 export default function AccountDataPanel({ token, onDeleted }) {
   const [connections, setConnections] = useState([]);
@@ -100,10 +169,13 @@ export default function AccountDataPanel({ token, onDeleted }) {
           ) : (
             <div className="form-stack mt-2">
               <label className="check-row"><input type="checkbox" checked={clearConfirmed} onChange={(event) => setClearConfirmed(event.target.checked)} /><span>I understand this removes my imported library entries and imported playlists.</span></label>
-              <button type="button" className="btn btn-secondary btn-sm" disabled={!clearConfirmed || busy === 'imported'} onClick={handleClearImported}>{busy === 'imported' ? 'Removing…' : 'Remove imported data'}</button>
+              <button type="button" className="btn btn-secondary btn-sm" disabled={!clearConfirmed || Boolean(busy)} onClick={handleClearImported}>{busy === 'imported' ? 'Removing…' : 'Remove imported data'}</button>
             </div>
           )}
         </section>
+
+        <RemoveListeningHistory token={token} disabled={Boolean(busy && busy !== 'history')}
+          onBusyChange={(working) => setBusy(working ? 'history' : '')} />
 
         <section className="result-panel">
           <h3 className="result-panel-title text-demo">Delete account</h3>

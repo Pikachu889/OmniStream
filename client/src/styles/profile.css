@@ -62,18 +62,16 @@
   line-height: 1.55;
 }
 .profile-tabs {
+  position: relative;
   display: flex;
   gap: 0.3rem;
   margin: 0.8rem 0 1.1rem;
   border-bottom: 1px solid var(--color-line);
   overflow-x: auto;
-  scrollbar-width: none;
   white-space: nowrap;
 }
-.profile-tabs::-webkit-scrollbar {
-  display: none;
-}
 .profile-tab {
+  flex: 0 0 auto;
   min-height: 2.5rem;
   padding: 0.55rem 0.8rem;
   border: 0;
@@ -82,6 +80,193 @@
   color: var(--color-muted);
   font-size: 0.8rem;
   font-weight: 700;
+}
+.profile-tab:focus-visible {
+  outline-offset: -2px;
+}
+.profile-page-atlas {
+  width: min(100%, 82rem);
+}
+
+.listening-kpis,
+.listening-details {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: 0.65rem;
+  margin: 0;
+}
+.listening-kpis > div {
+  padding: 0.85rem;
+  border: 1px solid var(--color-line);
+  border-top: 2px solid var(--color-signal-dim);
+  border-radius: 6px;
+  background: var(--color-surface);
+}
+.listening-kpis dt,
+.listening-details dt {
+  color: var(--color-secondary);
+  font-size: 0.74rem;
+}
+.listening-kpis dd,
+.listening-details dd {
+  margin: 0.2rem 0 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.listening-kpis dd {
+  font-size: 1.15rem;
+  font-weight: 700;
+}
+.listening-details dd {
+  font-size: 0.8rem;
+}
+.listening-table {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.listening-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+.listening-table caption {
+  padding-bottom: 0.4rem;
+  text-align: left;
+  font-weight: 700;
+}
+.listening-table th,
+.listening-table td {
+  padding: 0.55rem;
+  border-bottom: 1px solid var(--color-line);
+  text-align: left;
+}
+.listening-table thead th {
+  color: var(--color-secondary);
+}
+.listening-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 0.65rem;
+}
+.listening-filters select {
+  width: 100%;
+  margin-top: 0.25rem;
+}
+.listening-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.listening-list li {
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.listening-dropzone {
+  display: grid;
+  justify-items: start;
+  gap: 0.65rem;
+  padding: clamp(0.9rem, 3vw, 1.5rem);
+  border: 1px dashed var(--color-line-strong);
+  border-radius: 8px;
+  background: var(--color-surface);
+  overflow-wrap: anywhere;
+}
+.listening-dropzone.is-dragging {
+  border-color: var(--color-signal);
+  background: var(--color-raised);
+}
+.listening-progress {
+  width: min(100%, 27rem);
+  accent-color: var(--color-signal);
+}
+.milestone-level-card,
+.milestone-card,
+.milestone-history-row {
+  min-width: 0;
+  padding: 0.85rem;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  background: var(--color-surface);
+  overflow-wrap: anywhere;
+}
+.milestone-level-card {
+  border-top: 2px solid var(--color-signal);
+}
+.milestone-level-top,
+.milestone-level-heading,
+.milestone-level-meta,
+.milestones-subhead,
+.milestone-card-head,
+.milestone-card-foot,
+.milestone-progress-labels,
+.milestone-history-row,
+.milestone-history-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.75rem;
+}
+.milestone-level-top,
+.milestones-subhead,
+.milestone-card-head,
+.milestone-card-foot,
+.milestone-progress-labels,
+.milestone-history-row {
+  justify-content: space-between;
+}
+.milestone-level-number {
+  font-size: 1.35rem;
+  font-weight: 700;
+}
+.milestone-level-kicker,
+.milestone-level-meta,
+.milestone-card-desc,
+.milestone-card-foot,
+.milestone-progress-labels,
+.milestone-history-meta,
+.milestone-history-seq,
+.milestone-timestamp {
+  color: var(--color-secondary);
+  font-size: 0.75rem;
+}
+.milestones-grid,
+.milestone-history-list {
+  display: grid;
+  gap: 0.55rem;
+  margin-top: 0.55rem;
+}
+.milestones-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+}
+.milestone-card {
+  display: grid;
+  align-content: start;
+  gap: 0.55rem;
+}
+.milestone-card.is-unlocked {
+  border-left: 2px solid var(--color-ok);
+}
+.milestone-progress-wrap {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 0.5rem;
+}
+.milestone-progress-track {
+  height: 0.35rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--color-raised);
+}
+.milestone-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--color-signal);
+}
+.milestone-progress-track.is-unlocked .milestone-progress-fill {
+  background: var(--color-ok);
 }
 .profile-tab:hover,
 .profile-tab[aria-current="page"] {

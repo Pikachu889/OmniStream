@@ -763,6 +763,30 @@ async function fetchRecentlyPlayedPage(accessToken, cursor = '', limit = 25) {
   return { items, nextCursor };
 }
 
+async function fetchRecentlyPlayedHistoryPage(accessToken, { limit = 50, after = null, before = null } = {}) {
+  if (after != null && before != null) throw new TypeError('Use one Spotify history cursor');
+  const params = new URLSearchParams({ limit: String(Math.min(Math.max(Math.trunc(Number(limit)) || 50, 1), 50)) });
+  if (after != null) params.set('after', String(after));
+  if (before != null) params.set('before', String(before));
+  const data = await requestProviderJson(
+    `https://api.spotify.com/v1/me/player/recently-played?${params}`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      timeoutMs: LIST_TIMEOUT_MS, retry: false, operation: 'spotify.history.recently_played',
+    },
+    PROVIDER
+  );
+  return {
+    items: (data.items || []).map(entry => ({
+      track_id: entry?.track?.id, title: entry?.track?.name,
+      artists: (entry?.track?.artists || []).map(artist => artist?.name),
+      played_at: entry?.played_at, is_local: Boolean(entry?.track?.is_local || entry?.is_local),
+      is_episode: ['episode', 'chapter', 'audiobook'].includes(entry?.track?.type),
+    })),
+    cursors: data.cursors ?? null, next: data.next ?? null,
+  };
+}
+
 async function fetchPlaylistTracksPage(accessToken, playlistId, cursor = '0', limit = 25) {
   if (playlistId === '__spotify_saved_tracks__') return fetchSavedTracksPage(accessToken, cursor, limit);
   if (playlistId === '__spotify_recently_played__') return fetchRecentlyPlayedPage(accessToken, cursor, limit);
@@ -961,5 +985,6 @@ module.exports = {
   listUserPlaylists,
   getPlaylistMetadata,
   fetchPlaylistTracksPage,
+  fetchRecentlyPlayedHistoryPage,
   exportPlaylistTracks,
 };

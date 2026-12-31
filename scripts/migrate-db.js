@@ -20,6 +20,7 @@ const MIGRATIONS = [
   'db/17_playback_likes_sync.sql',
   'db/18_listening_history_lookup.sql',
   'db/19_playback_feedback.sql',
+  'db/20_listening_atlas_milestones.sql',
 ];
 
 async function main() {

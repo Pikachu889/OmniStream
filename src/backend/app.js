@@ -13,6 +13,8 @@ const syncRoutes = require('./routes/sync');
 const catalogRoutes = require('./routes/catalog');
 const uploadRoutes = require('./routes/uploads');
 const historyRoutes = require('./routes/history');
+const atlasRoutes = require('./routes/atlas');
+const milestoneRoutes = require('./routes/milestones');
 const adminRoutes = require('./routes/admin');
 const userPreferenceRoutes = require('./routes/userPreferences');
 const trackInformationRoutes = require('./routes/trackInformation');
@@ -53,6 +55,10 @@ app.use(
   })
 );
 
+app.all([
+  '/api/history/summary', '/api/history/listens', '/api/history/import/spotify',
+  '/api/history/spotify-sync', '/api/history/imported', '/api/atlas', '/api/milestones',
+], require('./services/listeningHistoryService').privateResponse);
 app.use(express.json({ limit: '1mb' }));
 app.use('/api', createRateLimiter({ windowMs: 60_000, max: 120 }));
 
@@ -89,6 +95,8 @@ app.use('/api/sync', syncRoutes);
 app.use('/api/catalog', catalogRoutes);
 app.use('/api/uploads', uploadRoutes);
 app.use('/api/history', historyRoutes);
+app.use('/api/atlas', atlasRoutes);
+app.use('/api/milestones', milestoneRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/users', userPreferenceRoutes);
 app.use('/api/track-information', trackInformationRoutes);
@@ -101,6 +109,9 @@ app.use((req, res) => {
 
 // Safe error handler without leaking internal stack traces
 app.use((err, req, res, _next) => {
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request body is too large' });
+  }
   if (err.name === 'ProviderError') {
     console.warn('[provider-error]', JSON.stringify({
       provider: err.provider,

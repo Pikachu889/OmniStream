@@ -606,6 +606,7 @@ async function verifySource(externalTrackId, streamUri, options = {}) {
     embed_url,
     checked_at,
     ...(video.snippet?.title ? { title: String(video.snippet.title) } : {}),
+    ...(video.snippet?.categoryId ? { category_id: String(video.snippet.categoryId) } : {}),
     ...(video.snippet?.channelTitle ? { artists: [String(video.snippet.channelTitle)] } : {}),
     ...(video.contentDetails?.duration ? { duration_ms: parseIso8601DurationMs(video.contentDetails.duration) } : {}),
     ...(video.snippet?.thumbnails?.medium?.url || video.snippet?.thumbnails?.default?.url

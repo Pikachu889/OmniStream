@@ -3,10 +3,13 @@ const app = require('./app');
 const db = require('./config/db');
 const { getStorageStatus } = require('./services/mediaStorage');
 
+const { startSpotifyHistoryScheduler } = require('./services/spotifyHistoryPoller');
+
 const port = Number(process.env.PORT || 3001);
 
 app.listen(port, async () => {
   console.log(`OmniStream API listening on http://localhost:${port}`);
+  startSpotifyHistoryScheduler();
 
   // Startup diagnostics: report connectivity without logging secrets
   try {

@@ -2,17 +2,422 @@ import { useEffect, useRef, useState } from 'react';
 import {
   confirmEmailChange,
   deleteMyAvatar,
+  fetchCanonicalListens,
+  fetchListeningSummary,
   fetchMyAvatar,
   fetchMyProfile,
+  importSpotifyExtendedHistory,
   requestEmailChange,
+  setSpotifyHistorySync,
   updateMyProfile,
   uploadMyAvatar,
+  validateSpotifyHistoryFile,
 } from '../api';
-import AccountDataPanel from './AccountDataModal';
+import { displayArtists, formatBytes, formatCount, formatMilliseconds } from '../lib/format';
+import AccountDataPanel, { RemoveListeningHistory } from './AccountDataModal';
+import ListeningAtlasView from './ListeningAtlasView';
+import MilestonesPanel from './MilestonesPanel';
 import { EyeIcon } from './ui/Icons';
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 const AVATAR_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const SECTIONS = [
+  ['profile', 'Profile'],
+  ['stats', 'Listen stats'],
+  ['import-json', 'Import JSON'],
+  ['milestones', 'Milestones'],
+  ['atlas', 'Atlas'],
+  ['data', 'Privacy & data'],
+];
+const PROVENANCE = {
+  app: 'OmniStream',
+  spotify_recent: 'Spotify API',
+  spotify_extended: 'Spotify JSON',
+};
+const SYNC_STATUS = {
+  disabled: 'Off',
+  active: 'Active',
+  paused_rate_limit: 'Paused by Spotify rate limit',
+  reconnect_required: 'Reconnect required',
+  error: 'Sync error',
+  feature_disabled: 'Unavailable on this server',
+};
+const HISTORY_METRICS = [
+  ['plays', 'Plays'],
+  ['distinct_songs', 'Distinct songs'],
+  ['listened_ms', 'Measured listening time'],
+  ['plays_with_known_time', 'Plays with known time'],
+];
+const timestamp = (value) => value ? new Date(value).toLocaleString() : '—';
+const knownTime = (ms) => ms == null ? 'Time not reported' : formatMilliseconds(ms);
+const metricValue = (row, key) => key === 'listened_ms'
+  ? (row.plays_with_known_time ? knownTime(row[key]) : '—')
+  : formatCount(row[key]);
+
+function SpotifySync({ status, busy, onToggle, onConnect }) {
+  return (
+    <section className="result-panel form-stack">
+      <h3 className="result-panel-title">Spotify Recently Played sync</h3>
+      <p className="field-hint">Turn on sync to let OmniStream periodically import recently played Spotify tracks from your connected account.</p>
+      <label className="check-row">
+        <input type="checkbox" role="switch" checked={status.enabled} disabled={busy} onChange={(event) => onToggle(event.target.checked)} />
+        <span>Sync Spotify Recently Played</span>
+      </label>
+      <p role="status"><strong>{SYNC_STATUS[status.status] || 'Status unavailable'}</strong>{busy ? ' · Updating…' : ''}</p>
+      <dl className="listening-details">
+        <div><dt>Sync feature</dt><dd>{status.feature_enabled ? 'Available' : 'Disabled by server'}</dd></div>
+        <div><dt>Spotify account</dt><dd>{status.connected ? 'Connected' : 'Disconnected'}</dd></div>
+        <div><dt>Recently Played permission</dt><dd>{status.has_required_scope ? 'Granted' : 'Missing'}</dd></div>
+        <div><dt>Coverage started</dt><dd>{timestamp(status.coverage_started_at)}</dd></div>
+        <div><dt>Last successful sync</dt><dd>{timestamp(status.last_success_at)}</dd></div>
+        <div><dt>Next scheduled sync</dt><dd>{timestamp(status.next_poll_at)}</dd></div>
+        <div><dt>Coverage</dt><dd>{status.coverage_gap ? 'There may be missing plays between syncs' : 'No gap reported'}</dd></div>
+        {status.last_error && <div><dt>Last error</dt><dd>{status.last_error.message || String(status.last_error)}</dd></div>}
+      </dl>
+      {!status.feature_enabled && <p className="field-hint">Your OmniStream operator can enable Spotify history sync on this server.</p>}
+      {(!status.connected || !status.has_required_scope || status.reconnect_required) && (
+        <div>
+          <p className="field-hint">Connect or reconnect Spotify and grant Recently Played access to start syncing.</p>
+          <button type="button" className="btn btn-secondary btn-sm mt-2" onClick={onConnect}>{status.connected ? 'Reconnect Spotify' : 'Connect Spotify'}</button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function ListenStats({ token, onPlayTrack, onOpenProviderSync, connectionsRevision }) {
+  const [summary, setSummary] = useState(null);
+  const [summaryError, setSummaryError] = useState('');
+  const [summaryRevision, setSummaryRevision] = useState(0);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncError, setSyncError] = useState('');
+  const [provider, setProvider] = useState('');
+  const [provenance, setProvenance] = useState('');
+  const [notes, setNotes] = useState([]);
+  const [cursor, setCursor] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [listError, setListError] = useState('');
+  const listRequest = useRef(null);
+  const syncRequest = useRef(null);
+  const filters = JSON.stringify([provider, provenance]);
+  const filterRef = useRef(filters);
+  filterRef.current = filters;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setSummaryError('');
+    fetchListeningSummary(token, controller.signal)
+      .then((data) => { if (!controller.signal.aborted) setSummary(data); })
+      .catch((err) => { if (!controller.signal.aborted) setSummaryError(err.message); });
+    return () => controller.abort();
+  }, [token, summaryRevision, connectionsRevision]);
+
+  useEffect(() => () => syncRequest.current?.abort(), [token]);
+
+  useEffect(() => {
+    setNotes([]);
+    setCursor(null);
+    loadListens();
+    return () => listRequest.current?.abort();
+  }, [token, filters]);
+
+  async function loadListens(nextCursor) {
+    listRequest.current?.abort();
+    const controller = new AbortController();
+    listRequest.current = controller;
+    const current = () => !controller.signal.aborted && filterRef.current === filters;
+    setLoading(true);
+    setListError('');
+    try {
+      const data = await fetchCanonicalListens(token, { provider, provenance, cursor: nextCursor, limit: 30 }, controller.signal);
+      if (!current()) return;
+      setNotes((previous) => nextCursor
+        ? [...new Map([...previous, ...data.tracks].map((row) => [row.id, row])).values()]
+        : data.tracks);
+      setCursor(data.next_cursor);
+    } catch (err) {
+      if (current()) setListError(err.message || 'Listens could not be loaded.');
+    } finally {
+      if (current()) setLoading(false);
+    }
+  }
+
+  async function toggleSync(enabled) {
+    if (syncRequest.current) return;
+    const controller = new AbortController();
+    syncRequest.current = controller;
+    setSyncBusy(true);
+    setSyncError('');
+    try {
+      const result = await setSpotifyHistorySync(enabled, token, controller.signal);
+      if (!controller.signal.aborted) setSummary((current) => ({ ...current, spotify_sync: result.spotify_sync }));
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setSyncError(err.message || 'Spotify sync could not be updated.');
+      if (err.payload?.spotify_sync) {
+        setSummary((current) => ({ ...current, spotify_sync: err.payload.spotify_sync }));
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        syncRequest.current = null;
+        setSyncBusy(false);
+      }
+    }
+  }
+
+  return (
+    <div className="profile-section">
+      <div className="profile-section-head">
+        <h2>Listen stats</h2>
+        <p>See recorded plays across OmniStream and your imported listening history.</p>
+      </div>
+      {!summary && !summaryError && <p className="field-hint" role="status">Loading listening summary…</p>}
+      {summaryError && (
+        <div className="alert alert-error" role="alert">
+          {summaryError} <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSummaryRevision((value) => value + 1)}>Retry summary</button>
+        </div>
+      )}
+      {summary && (
+        <>
+          <dl className="listening-kpis">
+            {HISTORY_METRICS.map(([key, name]) => (
+              <div key={key}><dt>{name}</dt><dd>{metricValue(summary.total, key)}</dd></div>
+            ))}
+          </dl>
+          {summary.total.plays_with_known_time < summary.total.plays && (
+            <p className="field-hint">Some plays have no reported duration. Measured listening time includes only plays with a reported duration.</p>
+          )}
+          {summary.providers.length > 0 && (
+            <div className="listening-table" tabIndex={0} role="region" aria-label="Scroll per-provider listening stats">
+              <table>
+                <caption>Listening by provider</caption>
+                <thead><tr><th scope="col">Provider</th>{HISTORY_METRICS.map(([key, name]) => <th scope="col" key={key}>{name}</th>)}</tr></thead>
+                <tbody>
+                  {summary.providers.map((row) => (
+                    <tr key={row.provider}><th scope="row">{row.provider}</th>{HISTORY_METRICS.map(([key]) => <td key={key}>{metricValue(row, key)}</td>)}</tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <SpotifySync status={summary.spotify_sync} busy={syncBusy} onToggle={toggleSync} onConnect={onOpenProviderSync} />
+          {syncError && <p className="alert alert-error" role="alert">{syncError}</p>}
+          <details className="result-panel">
+            <summary className="result-panel-title">Source coverage</summary>
+            <dl className="listening-details mt-2">
+              {Object.entries(PROVENANCE).map(([key, name]) => {
+                const coverage = summary.source_coverage[key];
+                const plays = typeof coverage === 'number' ? coverage : coverage?.plays ?? coverage?.count;
+                const description = typeof coverage === 'string' ? coverage : coverage?.description;
+                return <div key={key}><dt>{name}</dt><dd>{description || (plays != null ? `${formatCount(plays)} plays` : 'Coverage not reported')}</dd></div>;
+              })}
+            </dl>
+            <p className="field-hint mt-2">{typeof summary.source_coverage.youtube === 'string' ? summary.source_coverage.youtube : 'The YouTube Data API does not expose watch history. YouTube plays recorded in OmniStream can appear here.'}</p>
+          </details>
+        </>
+      )}
+      <section className="result-panel form-stack">
+        <h3 className="result-panel-title">Recorded listens</h3>
+        <div className="listening-filters">
+          <label className="field-label">Provider
+            <select className="field" value={provider} onChange={(event) => setProvider(event.target.value)}>
+              <option value="">All providers</option>
+              {[...new Set(['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload', ...summary?.providers.map((row) => row.provider) || []])].map((name) => (
+                <option key={name} value={name}>{name === 'Local_Upload' ? 'Local uploads' : name}</option>
+              ))}
+            </select>
+          </label>
+          <label className="field-label">Provenance
+            <select className="field" value={provenance} onChange={(event) => setProvenance(event.target.value)}>
+              <option value="">All sources</option>
+              {Object.entries(PROVENANCE).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+            </select>
+          </label>
+        </div>
+        {loading && <p className="field-hint" role="status">Loading listens…</p>}
+        {listError && <div className="alert alert-error" role="alert">{listError} <button type="button" className="btn btn-secondary btn-sm" onClick={() => loadListens(cursor)}>Retry</button></div>}
+        {!loading && !listError && !notes.length && <p className="field-hint">No listens match these filters.</p>}
+        <ul className="result-list listening-list">
+          {notes.map((row) => (
+            <li key={row.id}>
+              <div className="min-w-0">
+                <strong>{row.title}</strong>
+                <p className="field-hint">{displayArtists(row.artists)} · {row.provider} · {timestamp(row.played_at)} · {knownTime(row.listened_ms)}</p>
+                <div className="listening-actions mt-1">
+                  {row.provenance.map((source) => <span key={source} className="badge badge-muted">{PROVENANCE[source] || source}</span>)}
+                </div>
+              </div>
+              {row.playable && (
+                <button type="button" className="btn btn-secondary btn-sm" aria-label={`Play ${row.title}`}
+                  onClick={() => {
+                    if (row.master_track_id != null) {
+                      onPlayTrack({ ...row, _kind: 'local' });
+                      return;
+                    }
+                    const id = String(row.external_id || '');
+                    const urls = row.provider === 'Spotify' && /^[A-Za-z0-9]{22}$/.test(id)
+                      ? { canonical_url: `https://open.spotify.com/track/${id}`, embed_url: `https://open.spotify.com/embed/track/${id}` }
+                      : row.provider === 'YouTube' && /^[A-Za-z0-9_-]{11}$/.test(id)
+                        ? { canonical_url: `https://www.youtube.com/watch?v=${id}`, embed_url: `https://www.youtube.com/embed/${id}` }
+                        : {};
+                    onPlayTrack({ ...row, ...urls, _kind: 'live' });
+                  }}>Play</button>
+              )}
+            </li>
+          ))}
+        </ul>
+        {cursor && !listError && <button type="button" className="btn btn-secondary btn-sm self-start" disabled={loading} onClick={() => loadListens(cursor)}>Load more</button>}
+      </section>
+    </div>
+  );
+}
+
+const IMPORT_COUNTS = [
+  ['rows_received', 'Rows received'], ['accepted', 'Accepted'], ['inserted', 'Inserted'],
+  ['duplicates', 'Duplicates'], ['merged', 'Merged'],
+];
+const SKIPS = {
+  episodes: 'Episodes',
+  local_files: 'Local files',
+  invalid_uri: 'Invalid track URI',
+  invalid_timestamp: 'Invalid timestamp',
+  invalid_duration: 'Invalid duration',
+  zero_duration: 'Zero duration',
+  below_threshold: 'Below threshold',
+};
+
+function SpotifyHistoryImport({ token }) {
+  const [file, setFile] = useState(null);
+  const [validating, setValidating] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [dragging, setDragging] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const uploadRef = useRef(null);
+  const selectionEpoch = useRef(0);
+  const inputRef = useRef(null);
+
+  useEffect(() => () => {
+    selectionEpoch.current += 1;
+    uploadRef.current?.abort();
+  }, [token]);
+
+  function reset() {
+    selectionEpoch.current += 1;
+    setFile(null);
+    setValidating(false);
+    setProgress(0);
+    setResult(null);
+    setError('');
+    setNotice('');
+    if (inputRef.current) inputRef.current.value = '';
+  }
+
+  async function choose(files) {
+    if (uploadRef.current || !files.length) return;
+    const fileCount = files.length;
+    const chosen = files[0];
+    reset();
+    if (fileCount > 1) {
+      setError('Choose one Spotify JSON file at a time.');
+      return;
+    }
+    const epoch = selectionEpoch.current;
+    setValidating(true);
+    try {
+      await validateSpotifyHistoryFile(chosen);
+      if (selectionEpoch.current === epoch) setFile(chosen);
+    } catch (err) {
+      if (selectionEpoch.current === epoch) setError(err.message);
+    } finally {
+      if (selectionEpoch.current === epoch) setValidating(false);
+    }
+  }
+
+  async function upload() {
+    if (!file || uploadRef.current || removing) return;
+    const controller = new AbortController();
+    uploadRef.current = controller;
+    setUploading(true);
+    setProgress(0);
+    setError('');
+    setNotice('');
+    setResult(null);
+    try {
+      const data = await importSpotifyExtendedHistory(file, token, {
+        signal: controller.signal,
+        onProgress: ({ percent }) => { if (!controller.signal.aborted) setProgress(percent); },
+      });
+      if (!controller.signal.aborted) setResult(data);
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err.message || 'History import failed.');
+    } finally {
+      if (!controller.signal.aborted) {
+        uploadRef.current = null;
+        setUploading(false);
+      }
+    }
+  }
+
+  function cancelUpload() {
+    uploadRef.current?.abort();
+    uploadRef.current = null;
+    setUploading(false);
+    setNotice('Upload stopped. If processing already started, some plays may have been imported. Check Listen stats.');
+  }
+
+  return (
+    <div className="profile-section">
+      <div className="profile-section-head">
+        <h2>Import Spotify history</h2>
+        <p>Choose an audio JSON file from your Spotify Extended Streaming History export. Extract ZIP archives first. Each file can be up to 10 MiB.</p>
+      </div>
+      <p className="field-hint">The file goes only to OmniStream. The server strips raw IP, device, country, and incognito metadata during import and never retains it.</p>
+      <div className={`listening-dropzone${dragging ? ' is-dragging' : ''}`}
+        onDragOver={(event) => { event.preventDefault(); if (!uploading) setDragging(true); }}
+        onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDragging(false); }}
+        onDrop={(event) => { event.preventDefault(); setDragging(false); choose(event.dataTransfer.files); }}>
+        <p>Drop one Spotify JSON file here</p>
+        <input ref={inputRef} type="file" accept=".json,application/json" className="visually-hidden" tabIndex={-1}
+          aria-label="Spotify history JSON file" disabled={uploading} onChange={(event) => choose(event.target.files)} />
+        <button type="button" className="btn btn-secondary btn-sm" disabled={uploading} onClick={() => inputRef.current.click()}>Choose JSON file</button>
+        {file && <p className="field-hint">{file.name} · {formatBytes(file.size)}</p>}
+        {validating && <p role="status" className="field-hint">Checking file…</p>}
+      </div>
+      <div className="listening-actions">
+        <button type="button" className="btn btn-primary btn-sm" disabled={!file || uploading || removing || Boolean(result)} onClick={upload}>Upload history</button>
+        {uploading && <button type="button" className="btn btn-secondary btn-sm" onClick={cancelUpload}>Cancel upload</button>}
+        <button type="button" className="btn btn-ghost btn-sm" disabled={uploading} onClick={reset}>Reset</button>
+      </div>
+      {uploading && (
+        <div>
+          <progress className="listening-progress" role="progressbar" aria-label="History upload progress" value={progress} max="100" />
+          <p className="field-hint" role={progress === 100 ? 'status' : undefined}>{progress === 100 ? 'Upload complete. Processing history…' : `${progress}% uploaded`}</p>
+        </div>
+      )}
+      {notice && <p className="alert alert-info" role="status">{notice}</p>}
+      {error && <p className="alert alert-error" role="alert">{error}</p>}
+      {result && (
+        <section className="result-panel form-stack" aria-label="Import summary">
+          <h3 className="result-panel-title" role="status">Import complete</h3>
+          <dl className="listening-details">
+            {IMPORT_COUNTS.map(([key, name]) => <div key={key}><dt>{name}</dt><dd>{formatCount(result[key])}</dd></div>)}
+            <div><dt>Minimum listening time</dt><dd>{formatCount(result.threshold_ms)} ms</dd></div>
+          </dl>
+          <h4>Skipped rows</h4>
+          <dl className="listening-details">
+            {Object.entries(SKIPS).map(([key, name]) => <div key={key}><dt>{name}</dt><dd>{formatCount(result.skipped[key])}</dd></div>)}
+          </dl>
+        </section>
+      )}
+      <RemoveListeningHistory token={token} fixedScope="spotify_extended" disabled={uploading}
+        onBusyChange={setRemoving} onRemoved={() => setResult(null)} />
+    </div>
+  );
+}
 
 function formatEmailChangeError(err, fallback) {
   const retryAfter = Number(err?.payload?.retry_after_seconds);
@@ -28,11 +433,17 @@ function formatEmailChangeError(err, fallback) {
 
 export default function ProfilePage({
   token,
+  accountId,
   section = 'profile',
   onSectionChange,
   onProfileUpdated,
   onEmailChanged,
   onDeleted,
+  onPlayTrack,
+  onOpenEntity,
+  onSearchFallback,
+  onOpenProviderSync,
+  connectionsRevision,
 }) {
   const [profile, setProfile] = useState(null);
   const [avatarUrl, setAvatarUrl] = useState('');
@@ -61,8 +472,19 @@ export default function ProfilePage({
   const tokenRef = useRef(token);
   const emailEpochRef = useRef(0);
   const lastRotatedTokenRef = useRef('');
+  const activeTabRef = useRef(null);
 
   tokenRef.current = token;
+
+  useEffect(() => {
+    const tab = activeTabRef.current;
+    const bar = tab?.parentElement;
+    if (!bar) return;
+    if (tab.offsetLeft < bar.scrollLeft) bar.scrollLeft = tab.offsetLeft;
+    if (tab.offsetLeft + tab.offsetWidth > bar.scrollLeft + bar.clientWidth) {
+      bar.scrollLeft = tab.offsetLeft + tab.offsetWidth - bar.clientWidth;
+    }
+  }, [section]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -353,7 +775,7 @@ export default function ProfilePage({
   const expiryMinutes = emailExpiresIn ? Math.max(1, Math.round(emailExpiresIn / 60)) : null;
 
   return (
-    <section className="profile-page" aria-labelledby="profile-page-title">
+    <section className={`profile-page${section === 'atlas' ? ' profile-page-atlas' : ''}`} aria-labelledby="profile-page-title">
       <header className="profile-page-head">
         <div>
           <p className="profile-kicker">Your account</p>
@@ -363,17 +785,27 @@ export default function ProfilePage({
       </header>
 
       <nav className="profile-tabs" aria-label="Profile sections">
-        <button type="button" className="profile-tab" aria-current={section === 'profile' ? 'page' : undefined} onClick={() => onSectionChange('profile')}>Profile</button>
-        <button type="button" className="profile-tab" aria-current={section === 'data' ? 'page' : undefined} onClick={() => onSectionChange('data')}>Privacy &amp; data</button>
+        {SECTIONS.map(([id, name]) => (
+          <button key={id} type="button" className="profile-tab" ref={section === id ? activeTabRef : null}
+            aria-current={section === id ? 'page' : undefined} onClick={() => onSectionChange(id)}>{name}</button>
+        ))}
       </nav>
 
-      {section === 'data' ? (
+      {section === 'stats' ? (
+        <ListenStats key={`${accountId}:${token}`} token={token} onPlayTrack={onPlayTrack} onOpenProviderSync={onOpenProviderSync} connectionsRevision={connectionsRevision} />
+      ) : section === 'import-json' ? (
+        <SpotifyHistoryImport key={`${accountId}:${token}`} token={token} />
+      ) : section === 'milestones' ? (
+        <MilestonesPanel key={`${accountId}:${token}`} token={token} />
+      ) : section === 'atlas' ? (
+        <ListeningAtlasView token={token} accountId={accountId} embedded onPlayTrack={onPlayTrack} onOpenEntity={onOpenEntity} onSearchFallback={onSearchFallback} />
+      ) : section === 'data' ? (
         <div className="profile-section">
           <div className="profile-section-head">
             <h2>Privacy &amp; data</h2>
             <p>Profile details are separate from provider connections, imported library data, and account deletion controls.</p>
           </div>
-          <AccountDataPanel token={token} onDeleted={onDeleted} />
+          <AccountDataPanel key={`${accountId}:${token}`} token={token} onDeleted={onDeleted} />
         </div>
       ) : (
         <div className="profile-section">

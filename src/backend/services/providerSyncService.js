@@ -12,6 +12,8 @@ const {
   recordAuditLog,
 } = require('./operationalSafety');
 
+const { hasSpotifyScope } = require('./listeningHistoryService');
+
 const EXPORT_PLATFORMS = new Set(['Spotify', 'YouTube']);
 const MAX_EXPORT_SEARCH_LOOKUPS = 10;
 const MAX_EXPORT_SEARCH_BUDGET_MS = 8_000;
@@ -51,13 +53,17 @@ async function getValidAccessToken(userId, platform, options = {}) {
         : conn.refresh_token;
       const expiresIn = Math.max(Number(refreshed.expires_in) || 3600, 60);
 
-      await db.query(
+      const result = await db.query(
         `UPDATE Connected_Accounts
          SET access_token = ?, refresh_token = ?, token_expires_at = DATE_ADD(NOW(), INTERVAL ? SECOND),
              granted_scopes = COALESCE(?, granted_scopes)
-         WHERE connection_id = ? AND user_id = ?`,
-        [encAccess, encRefresh, expiresIn, refreshed.scope || null, conn.connection_id, userId]
+         WHERE connection_id = ? AND user_id = ?${platform === 'Spotify' ? ' AND BINARY access_token = BINARY ?' : ''}`,
+        [encAccess, encRefresh, expiresIn, refreshed.scope || null, conn.connection_id, userId,
+          ...(platform === 'Spotify' ? [conn.access_token] : [])]
       );
+      if (platform === 'Spotify' && result.affectedRows === 0) {
+        throw new ProviderError(409, platform, 'STALE_CONNECTION', 'Spotify connection changed during refresh');
+      }
       await recordAuditLog({
         userId,
         action: 'oauth_token_refresh',
@@ -91,6 +97,49 @@ async function getValidAccessToken(userId, platform, options = {}) {
     grantedScopes: conn.granted_scopes || null,
     refreshed: false,
   };
+}
+
+async function getFencedValidAccessToken(userId, {
+  connectionId, expectedExternalUserId, expectedSubjectGeneration, forceRefresh = false,
+}) {
+  const platform = 'Spotify';
+  const adapter = getProviderAdapter(platform);
+  adapter.assertConfigured();
+  const fence = [connectionId, userId, expectedExternalUserId, String(expectedSubjectGeneration)];
+  const lockKey = JSON.stringify(['spotify-history', ...fence]);
+  return withTokenRefreshLock(lockKey, async () => {
+    const rows = await db.query(`SELECT connection_id, external_user_id, CAST(subject_generation AS CHAR) AS subject_generation,
+        access_token, refresh_token, token_expires_at, granted_scopes
+      FROM Connected_Accounts WHERE connection_id = ? AND user_id = ? AND platform_name = 'Spotify'`,
+    [connectionId, userId]);
+    const conn = rows[0];
+    const stale = () => new ProviderError(409, platform, 'STALE_CONNECTION', 'Spotify connection changed');
+    const missingScope = () => new ProviderError(409, platform, 'MISSING_SCOPE', 'Reconnect Spotify to grant history access');
+    if (!conn || conn.external_user_id !== expectedExternalUserId || String(conn.subject_generation) !== fence[3]) throw stale();
+    if (!hasSpotifyScope(conn.granted_scopes)) throw missingScope();
+
+    const expiresAt = conn.token_expires_at ? new Date(conn.token_expires_at).getTime() : Infinity;
+    if (!forceRefresh && expiresAt - Date.now() >= 60_000) return decryptToken(conn.access_token);
+    if (!conn.refresh_token) {
+      if (!forceRefresh && expiresAt > Date.now()) return decryptToken(conn.access_token);
+      throw new ProviderError(401, platform, 'TOKEN_EXPIRED', 'Reconnect Spotify to refresh authorization');
+    }
+
+    const refreshed = await adapter.refreshAccessToken(decryptToken(conn.refresh_token));
+    const scopes = refreshed.scope || null;
+    const result = await db.query(`UPDATE Connected_Accounts
+      SET access_token = ?, refresh_token = ?, token_expires_at = DATE_ADD(NOW(), INTERVAL ? SECOND),
+          granted_scopes = COALESCE(?, granted_scopes)
+      WHERE connection_id = ? AND user_id = ? AND BINARY external_user_id = BINARY ?
+        AND subject_generation = CAST(? AS UNSIGNED) AND BINARY access_token = BINARY ?`, [
+      encryptToken(refreshed.access_token),
+      refreshed.refresh_token ? encryptToken(refreshed.refresh_token) : conn.refresh_token,
+      Math.max(Number(refreshed.expires_in) || 3600, 60), scopes, ...fence, conn.access_token,
+    ]);
+    if (result.affectedRows !== 1) throw stale();
+    if (scopes && !hasSpotifyScope(scopes)) throw missingScope();
+    return refreshed.access_token;
+  });
 }
 
 async function matchTracksAgainstCatalog(platform, items) {
@@ -1184,6 +1233,7 @@ async function exportOmniStreamPlaylist(userId, platform, omniPlaylistId, approv
 
 module.exports = {
   getValidAccessToken,
+  getFencedValidAccessToken,
   hasRequiredExportScope,
   previewProviderPlaylistPage,
   importProviderPlaylistPage,

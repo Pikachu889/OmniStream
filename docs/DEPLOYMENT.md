@@ -176,8 +176,31 @@ Configure all provider and API credentials exclusively in the Render backend Web
 - Recommendation scoring (`GET /api/recommendations`) bounds both `Listening_History` and `Playback_Feedback` reads to the most recent **90 days** (`INTERVAL 90 DAY`) with explicit row limits and recency decay.
 - **Retention & Pruning Guidance:** Periodically prune or archive rows older than 90–180 days from `Playback_Feedback` (indexed by `(user_id, created_at)` and `(master_track_id, created_at)`) during off-peak maintenance windows to keep storage bounded on managed MySQL plans. Full lyrics text is never persisted to MySQL, disk, or application logs.
 
+### Listening History, Atlas, and Milestones
+
+Apply `db/20_listening_atlas_milestones.sql` through `npm run db:migrate` before serving these APIs. The migration adds private canonical listens and observations, Spotify polling state, and milestone history. Atlas uses account saves and qualified listens. Demo tracks, suspended tracks, other users' private uploads, and history rows without an occurrence UUID do not count.
+
+- **Spotify Recently Played** is off by default (`SPOTIFY_HISTORY_POLLING_ENABLED=false`). Obtain operator approval after reviewing Spotify's Developer Policy and any applicable Spotify approvals before enabling it. Each user must opt in and grant `user-read-recently-played` on their connected Spotify account. The API reports timestamps and a limited recent window. It does not report measured listening duration. See https://developer.spotify.com/personal/documentation/web-api/reference/get-recently-played and https://developer.spotify.com/policy.
+- **Spotify Extended Streaming History** is a separate, explicit JSON upload. Extract individual JSON files from Spotify's archive before uploading. Each file may contain up to 50,000 rows and be up to 10 MiB. Tracks qualify at 30,000 measured milliseconds. Episodes, audiobooks, and local files are excluded. See https://support.spotify.com/sm-en/article/understanding-your-data/.
+- **YouTube listens** come from verified OmniStream playback occurrences. The YouTube Data API v3 playlist-items endpoint does not expose watch history. See https://developers.google.com/youtube/data/reference/rest/v3/playlistItems/list.
+- **Scheduling** uses a private Render Cron job with `node scripts/poll-spotify-history.js` about every 30 minutes. The web service and job both need the feature flag. Sharing the same database lets workers coordinate leases and rate limits. Render Free web services spin down when idle. For an always-on service, `SPOTIFY_HISTORY_IN_PROCESS_ENABLED=true` enables the optional in-process worker. The default per-account interval is approximately 30 minutes with staggered due times and up to 25 accounts per run. See https://render.com/docs/free and https://render.com/docs/cronjobs.
+- **Owner deletion** is available through `DELETE /api/history/imported` with `confirm: true` and scope `all`, `spotify_extended`, or `spotify_recent`. Removing recent Spotify observations also disables polling. Turning off Spotify sync or disconnecting Spotify purges only Spotify API observations and rebuilds listens from remaining app occurrences and explicit file imports.
+
+Milestone unlocks preserve their award snapshots and sequence. The milestones page evaluates existing qualifying activity. Successful saves, review resolutions, uploads, playlist track additions and blends, and provider import actions can return newly earned awards.
+
+| Milestone | Qualifying activity |
+| --- | --- |
+| First steps | Save one active, non-demo track accessible to the account. |
+| Artist discovery | Save eligible tracks linked to five distinct catalog artist IDs. |
+| Genre exploration | Save eligible tracks in three real genres. Unknown and Unclassified genres are excluded. |
+| Playlist craft | Add three distinct eligible tracks to the same owned Standard playlist. |
+| Across the dial | Save one eligible track with available, verified sources from at least two of Spotify, YouTube, and SoundCloud. |
+| Library in transit | Complete an actual provider playlist import with at least one imported or matched track. Pseudo playlists, reviews-only jobs, and partial imports are excluded. |
+| Shared signal | Add an eligible track as an Editor to another active user's playlist or add an eligible track to an owned playlist with another active authorized collaborator. |
+| Local signal | Commit one rights-confirmed local upload linked to an active, non-demo track. |
+
 ### Running Migrations on Render
-- **Paid Render Web Services:** Set the **Pre-Deploy Command** to `npm run db:migrate` so new migrations (including `db/19_playback_feedback.sql`) apply automatically before traffic cuts over to the new container.
+- **Paid Render Web Services:** Set the **Pre-Deploy Command** to `npm run db:migrate` so new migrations (including `db/19_playback_feedback.sql` and `db/20_listening_atlas_milestones.sql`) apply automatically before traffic cuts over to the new container.
 - **Render Free / Plans Without Pre-Deploy Commands:** Run `npm run db:migrate` from a secure, authorized runner (for example an authenticated CI job or operator workstation with `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, and `DB_SSL=true`) before or immediately alongside deploying the backend release. Do not run `npm run db:reseed` against production.
 
 ### Render Health Checks, Port & CORS Wiring

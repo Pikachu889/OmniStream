@@ -21,6 +21,8 @@ const {
   scheduleTrackGenreEnrichment,
 } = require('../services/musicBrainzService');
 
+const { newMilestones } = require('../services/milestoneService');
+
 const router = express.Router();
 
 // Ephemeral in-memory caches (60s TTL) to avoid redundant quota hits (especially YouTube search.list)
@@ -1000,7 +1002,9 @@ router.post('/save', requireAuth, async (req, res, next) => {
       requirePlayable: false,
       originType: 'live_search',
     });
-    return res.status(201).json({ saved: true, master_track_id: result.master_track_id });
+    return res.status(201).json({
+      saved: true, master_track_id: result.master_track_id, new_milestones: await newMilestones(req.user.user_id),
+    });
   } catch (err) {
     next(err);
   }
@@ -1173,7 +1177,12 @@ router.post('/review-queue/:reviewId/resolve', requireAuth, async (req, res, nex
       artists: String(review.artists || '').split(',').map((name) => name.trim()).filter(Boolean),
       duration_ms: review.duration_ms,
     });
-    return res.json({ review_id: reviewId, action, master_track_id: masterTrackId, resolved: true });
+    connection.release();
+    connection = null;
+    return res.json({
+      review_id: reviewId, action, master_track_id: masterTrackId, resolved: true,
+      new_milestones: await newMilestones(req.user.user_id),
+    });
   } catch (err) {
     if (connection) await connection.rollback().catch(() => {});
     next(err);
