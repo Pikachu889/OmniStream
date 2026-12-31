@@ -231,6 +231,11 @@ export function sanitizePlaybackSession(raw, now = Date.now(), options = {}) {
   const ownerEpoch = Number.isInteger(ownerEpochRaw) && ownerEpochRaw >= 0 ? ownerEpochRaw : 0;
   const writeSeqRaw = Number(raw.writeSeq);
   const writeSeq = Number.isInteger(writeSeqRaw) && writeSeqRaw >= 0 ? writeSeqRaw : 0;
+  const audioActive = raw.audioActive === true;
+  const isPlaying = raw.isPlaying === true;
+  const accountScope = typeof raw.accountScope === 'string' && /^[a-zA-Z0-9._:-]{1,80}$/.test(raw.accountScope)
+    ? raw.accountScope
+    : undefined;
 
   return {
     v: PLAYBACK_SESSION_VERSION,
@@ -238,6 +243,9 @@ export function sanitizePlaybackSession(raw, now = Date.now(), options = {}) {
     ownerTabId,
     ownerEpoch,
     writeSeq,
+    audioActive,
+    isPlaying,
+    ...(accountScope ? { accountScope } : {}),
     queue,
     ...(baseQueue && baseQueue.length > 0 ? { baseQueue } : {}),
     currentUid,
@@ -278,22 +286,26 @@ export function serializePlaybackSession(session, now = Date.now()) {
   if (utf8ByteLength(encoded) <= MAX_SESSION_BYTES) return encoded;
 
   // Trim queue entries farthest from currentUid until within budget
+  const hadCurrentUid = sanitized.currentUid != null;
   let entries = [...sanitized.queue];
   while (entries.length > 0 && utf8ByteLength(encoded) > MAX_SESSION_BYTES) {
-    const currentIdx = sanitized.currentUid
+    const currentIdx = hadCurrentUid
       ? entries.findIndex((e) => e.uid === sanitized.currentUid)
-      : 0;
-    if (entries.length - 1 > currentIdx) {
+      : -1;
+    if (currentIdx >= 0 && entries.length - 1 > currentIdx) {
       entries.pop();
     } else if (currentIdx > 0) {
       entries.shift();
     } else {
-      entries = [];
+      entries.pop();
     }
+    const nextCurrentUid = hadCurrentUid && entries.some((e) => e.uid === sanitized.currentUid)
+      ? sanitized.currentUid
+      : null;
     sanitized = {
       ...sanitized,
       queue: entries,
-      currentUid: entries.some((e) => e.uid === sanitized.currentUid) ? sanitized.currentUid : (entries[0]?.uid || null),
+      currentUid: nextCurrentUid,
     };
     encoded = JSON.stringify(sanitized);
   }

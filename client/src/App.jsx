@@ -6,9 +6,11 @@ import {
   fetchPlaylistDetail,
   fetchPlaylistDrift,
   fetchPlaylists,
+  fetchRecommendations,
   fetchSmartShuffle,
   fetchSavedTracks,
   fetchTrackSources,
+  recordPlaybackFeedback,
   removeSavedTrack,
   removeTrackFromPlaylist,
   resolvePlaybackFallback,
@@ -42,6 +44,11 @@ import HistoryPanel from './components/HistoryPanel';
 import MatchReviewModal from './components/MatchReviewModal';
 import ProfilePage from './components/ProfilePage';
 import StartupIntro from './components/StartupIntro';
+import SongCreditsDialog, {
+  getTrackInformationIdentity,
+  parseCreditsParam,
+} from './components/SongCreditsDialog';
+import ChartsView from './components/ChartsView';
 import { DataIcon, HistoryIcon, HomeIcon, LibraryIcon, ReviewIcon, SearchIcon, SyncIcon } from './components/ui/Icons';
 import { buildArtistDiscographies } from './lib/artists';
 import { isPlayableArtistSearchResult } from './lib/artistSearch';
@@ -50,10 +57,13 @@ import { useLocalUploadSrc } from './lib/useLocalUploadSrc';
 import { likesStore } from './lib/likes';
 import {
   advanceOccurrenceProgress,
+  buildFeedbackPayload,
   buildOccurrencePayload,
   buildStatsKey,
   createOccurrenceState,
   generateOccurrenceId,
+  isCompletionFeedback,
+  shouldSendSkipFeedback,
 } from './lib/listeningOccurrence';
 import {
   isSameResolvedSource,
@@ -61,17 +71,18 @@ import {
 } from './lib/playbackSession';
 import { createPlaybackOwnershipCoordinator } from './lib/playbackOwnership';
 import {
-  clearUpcomingQueue,
-  enqueueLast,
-  enqueueNext,
-  insertIntoBaseQueue,
-  playTrackImmediate,
-  removeQueueEntry,
-  replaceQueueWithTracks,
-  restoreOrderFromBase,
+  applyClearUpcoming,
+  applyEnqueueLast,
+  applyEnqueueNext,
+  applyPlayTrackImmediate,
+  applyRemoveQueueEntry,
+  applyReorderQueue,
+  applyReplaceQueue,
+  applyStepQueue,
+  applyToggleShuffle,
+  getTrackKey,
+  normalizeQueueSnapshot,
   restoreQueueEntries,
-  shuffleQueueEntries,
-  stepQueueWithOptions,
 } from './lib/queue';
 
 const AUTH_STORAGE_KEY = 'omnistream_auth';
@@ -152,6 +163,16 @@ function mergeSearchGroups(existing = [], incoming = []) {
   return result;
 }
 
+function readCreditsParamFromUrl() {
+  if (typeof window === 'undefined') return null;
+  try {
+    const url = new URL(window.location.href);
+    return parseCreditsParam(url.searchParams.get('credits'));
+  } catch {
+    return null;
+  }
+}
+
 function readPasswordResetToken() {
   if (typeof window === 'undefined') return '';
   const url = new URL(window.location.href);
@@ -202,9 +223,27 @@ export default function App() {
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [tabletDrawerOpen, setTabletDrawerOpen] = useState(false);
-  const [rightPanelMode, setRightPanelMode] = useState('closed'); // 'now-playing' | 'queue' | 'closed'
+  const [rightPanelMode, setRightPanelMode] = useState('closed'); // 'now-playing' | 'lyrics' | 'queue' | 'closed'
   const [stageExpanded, setStageExpanded] = useState(false);
   const [pendingSearchFocus, setPendingSearchFocus] = useState(false);
+  const [queueAnnouncement, setQueueAnnouncement] = useState('');
+  const playerRef = useRef(null);
+  const takeoverReqSeqRef = useRef(0);
+
+  // Song credits dialog + URL deep-link (?credits=...)
+  const [creditsTarget, setCreditsTarget] = useState(() => readCreditsParamFromUrl());
+  const [creditsSeedTrack, setCreditsSeedTrack] = useState(null);
+
+  // Recommendations & separate opt-in auto-queue state
+  const [recommendations, setRecommendations] = useState(null);
+  const [recommendationsLoading, setRecommendationsLoading] = useState(false);
+  const [recommendationsError, setRecommendationsError] = useState('');
+  const [dismissedAutoQueueKeys, setDismissedAutoQueueKeys] = useState(() => new Set());
+  const [autoContinue, setAutoContinue] = useState(false);
+  const autoContinueRef = useRef(autoContinue);
+  autoContinueRef.current = autoContinue;
+  const recommendationsAbortRef = useRef(null);
+  const recommendationsSeqRef = useRef(0);
 
   // Selected playlist detail state
   const [playlistDetail, setPlaylistDetail] = useState(null);
@@ -338,7 +377,7 @@ export default function App() {
   const [streamError, setStreamError] = useState('');
   const [fallbackExhausted, setFallbackExhausted] = useState(null);
   const [preferredPlatform, setPreferredPlatform] = useState('');
-  const [queueState, setQueueState] = useState({ queue: [], queueIndex: -1 });
+  const [queueState, setQueueState] = useState({ queue: [], baseQueue: null, currentUid: null, queueIndex: -1 });
   const [playHistory, setPlayHistory] = useState([]);
   const activeTrackRef = useRef(activeTrack);
   activeTrackRef.current = activeTrack;
@@ -392,7 +431,8 @@ export default function App() {
     createPlaylistOpen ||
     matchReviewOpen ||
     historyOpen ||
-    playlistTrack
+    playlistTrack ||
+    creditsTarget
   );
 
   const { localAudioSrc, localNotice } = useLocalUploadSrc(activeTrack, stream, authToken);
@@ -648,16 +688,15 @@ export default function App() {
   }, [getActiveStatsTracks, runStatsBatch]);
 
   const buildSessionPayload = useCallback(() => {
-    const qs = queueStateRef.current;
-    const currentUid = qs.queueIndex >= 0 && qs.queue[qs.queueIndex]
-      ? qs.queue[qs.queueIndex].uid
-      : null;
+    const qs = normalizeQueueSnapshot(queueStateRef.current);
     return {
       v: 2,
       savedAt: Date.now(),
+      audioActive: Boolean(ownershipRef.current?.isAudioOwner?.()),
+      isPlaying: Boolean(isPlayingRef.current),
       queue: qs.queue,
-      ...(baseQueueRef.current && baseQueueRef.current.length > 0 ? { baseQueue: baseQueueRef.current } : {}),
-      currentUid,
+      ...(qs.baseQueue && qs.baseQueue.length > 0 ? { baseQueue: qs.baseQueue } : {}),
+      currentUid: qs.currentUid,
       activeTrack: activeTrackRef.current,
       requestedPlatform: preferredPlatformRef.current,
       lastResolved: lastResolvedRef.current,
@@ -673,17 +712,173 @@ export default function App() {
     };
   }, []);
 
-  const persistCurrentSession = useCallback(({ force = false } = {}) => {
+  const persistCurrentSession = useCallback(({ force = false, payloadOverride = null, audioActive } = {}) => {
     const coordinator = ownershipRef.current;
     if (!coordinator || !coordinator.isOwner()) return false;
     coordinator.markDirty();
-    const res = coordinator.writeIfOwner(buildSessionPayload(), { force });
+    const res = coordinator.writeIfOwner(payloadOverride || buildSessionPayload(), {
+      force,
+      ...(typeof audioActive === 'boolean' ? { audioActive } : {}),
+    });
     if (res?.ok) {
       lastSessionWriteAtRef.current = Date.now();
       return true;
     }
     return false;
   }, [buildSessionPayload]);
+
+  const applyRemoteSnapshot = useCallback((snapshot) => {
+    if (!snapshot) return;
+    setRepeatMode(snapshot.repeat || 'off');
+    repeatModeRef.current = snapshot.repeat || 'off';
+    setShuffle(Boolean(snapshot.shuffle));
+    shuffleRef.current = Boolean(snapshot.shuffle);
+    const vol = typeof snapshot.volume === 'number' ? snapshot.volume : 1;
+    const isMuted = Boolean(snapshot.muted || vol === 0);
+    const lnz = typeof snapshot.lastNonZeroVolume === 'number' ? snapshot.lastNonZeroVolume : (vol >= 0.02 ? vol : 0.8);
+    setMuted(isMuted);
+    mutedRef.current = isMuted;
+    setLastNonZeroVolume(lnz);
+    lastNonZeroVolumeRef.current = lnz;
+    if (!isMuted) {
+      setPreferredVolume(vol);
+      preferredVolumeRef.current = vol;
+    }
+    effectiveVolumeRef.current = isMuted ? 0 : vol;
+
+    // Reconcile true empty queues and currentUid: null cleanly (never ignore empty queues!)
+    const incomingQueue = Array.isArray(snapshot.queue) ? snapshot.queue : [];
+    const restored = restoreQueueEntries(incomingQueue, snapshot.currentUid ?? null);
+    const nextQueueState = {
+      queue: restored.queue,
+      baseQueue: Array.isArray(snapshot.baseQueue) && snapshot.baseQueue.length > 0
+        ? snapshot.baseQueue
+        : (snapshot.shuffle && restored.queue.length > 0 ? restored.queue : null),
+      currentUid: restored.queueIndex >= 0 ? restored.queue[restored.queueIndex]?.uid || null : null,
+      queueIndex: restored.queueIndex,
+    };
+    baseQueueRef.current = nextQueueState.baseQueue;
+    queueStateRef.current = nextQueueState;
+    setQueueState(nextQueueState);
+
+    if (incomingQueue.length === 0 && !snapshot.activeTrack) {
+      activeTrackRef.current = null;
+      setActiveTrack(null);
+      setStream(null);
+      setIsPlaying(false);
+    }
+  }, []);
+
+  const announceQueueStatus = useCallback((msg) => {
+    setQueueAnnouncement('');
+    window.requestAnimationFrame(() => setQueueAnnouncement(msg));
+  }, []);
+
+  const openCreditsForTrack = useCallback((track) => {
+    const identity = getTrackInformationIdentity(track);
+    if (!identity) {
+      showNotice('Song credits are not available for this item.');
+      return;
+    }
+    setCreditsSeedTrack(track);
+    setCreditsTarget(identity);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('credits', identity.paramValue);
+      window.history.pushState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+  }, [showNotice]);
+
+  const closeCreditsDialog = useCallback(() => {
+    setCreditsTarget(null);
+    setCreditsSeedTrack(null);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('credits')) {
+        url.searchParams.delete('credits');
+        window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+      }
+    }
+  }, []);
+
+  // Sync ?credits= deep-link on browser back/forward
+  useEffect(() => {
+    function handlePopState() {
+      const next = readCreditsParamFromUrl();
+      setCreditsTarget(next);
+      if (!next) setCreditsSeedTrack(null);
+    }
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const loadRecommendations = useCallback(async () => {
+    recommendationsAbortRef.current?.abort();
+    const controller = new AbortController();
+    recommendationsAbortRef.current = controller;
+    const seq = ++recommendationsSeqRef.current;
+    const capturedEpoch = accountEpochRef.current;
+    setRecommendationsLoading(true);
+    setRecommendationsError('');
+    try {
+      const data = await fetchRecommendations(12, authTokenRef.current, controller.signal);
+      if (controller.signal.aborted || seq !== recommendationsSeqRef.current || capturedEpoch !== accountEpochRef.current) {
+        return;
+      }
+      setRecommendations(data || null);
+      const tracksToHydrate = [
+        ...((data?.shelves || []).flatMap((s) => (s.items || []).map((i) => i.track))),
+        ...((data?.autoQueue || []).map((i) => i.track)),
+      ].filter(Boolean);
+      if (authTokenRef.current && tracksToHydrate.length > 0) {
+        likesStore.hydrateFromTracks(tracksToHydrate.slice(0, 50), authTokenRef.current);
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted || seq !== recommendationsSeqRef.current || capturedEpoch !== accountEpochRef.current) {
+        return;
+      }
+      setRecommendationsError(err?.message || 'Recommendations are unavailable right now.');
+    } finally {
+      if (seq === recommendationsSeqRef.current && capturedEpoch === accountEpochRef.current) {
+        setRecommendationsLoading(false);
+      }
+    }
+  }, []);
+
+  const sendPlaybackFeedback = useCallback((outcome, trackOverride = null, streamOverride = null, options = {}) => {
+    const token = authTokenRef.current;
+    const occ = occurrenceRef.current;
+    if (!token || !occ) return;
+    const track = trackOverride || activeTrackRef.current;
+    const streamObj = streamOverride || streamRef.current;
+    const dur = options.durationSeconds ?? durationSecondsRef.current;
+    if (outcome === 'completed' && !isCompletionFeedback(occ, dur)) return;
+    if (outcome === 'skipped' && !shouldSendSkipFeedback(occ, dur)) return;
+    const payload = buildFeedbackPayload(occ, outcome, track, streamObj);
+    if (!payload) return;
+
+    const capturedEpoch = accountEpochRef.current;
+    const capturedOccId = occ.occurrenceId;
+    occ.feedbackSubmitting = true;
+    recordPlaybackFeedback(payload, token, { keepalive: options.keepalive })
+      .then(() => {
+        if (capturedEpoch !== accountEpochRef.current) return;
+        if (occurrenceRef.current?.occurrenceId === capturedOccId) {
+          occurrenceRef.current.feedbackSent = true;
+          occurrenceRef.current.feedbackSubmitting = false;
+        }
+      })
+      .catch((err) => {
+        if (capturedEpoch !== accountEpochRef.current) return;
+        if (occurrenceRef.current?.occurrenceId === capturedOccId) {
+          // 200/409 mean server already recorded an outcome for this occurrence
+          if (err?.status === 409) {
+            occurrenceRef.current.feedbackSent = true;
+          }
+          occurrenceRef.current.feedbackSubmitting = false;
+        }
+      });
+  }, []);
 
   const handleVolumeChange = useCallback((nextValue) => {
     const clamped = Math.min(Math.max(Number(nextValue) || 0, 0), 1);
@@ -737,6 +932,9 @@ export default function App() {
     driftAbortRef.current?.abort();
     driftAbortRef.current = null;
     driftInFlightRef.current = false;
+    recommendationsAbortRef.current?.abort();
+    recommendationsAbortRef.current = null;
+    recommendationsSeqRef.current += 1;
     if (driftDebounceRef.current) {
       window.clearTimeout(driftDebounceRef.current);
       driftDebounceRef.current = 0;
@@ -843,6 +1041,7 @@ export default function App() {
     likesStore.setAccount(authToken, currentUserId);
     loadLibrary();
     loadPlaylists();
+    loadRecommendations();
     fetchUsers()
       .then((d) => setUsers(d.users || []))
       .catch(() => {});
@@ -904,22 +1103,47 @@ export default function App() {
     setDriftOpen(true);
   }, [authToken, currentUserId, activeView, driftState.checked, unsuppressedDriftLinks, anyOtherModalOpen, stageExpanded]);
 
-  // Persist playback session on visibilitychange (hidden), blur, and pagehide (owner only)
+  // Stable lifecycle listeners: flush dirty owner on hidden/blur; reconcile newer remote on focus/visible/pageshow; yield on pagehide
   useEffect(() => {
     function handleFlush() {
       if (hydratedAccountRef.current !== (currentUserIdRef.current ?? 'guest')) return;
       persistCurrentSession({ force: false });
     }
+    function handleReconcile() {
+      if (hydratedAccountRef.current !== (currentUserIdRef.current ?? 'guest')) return;
+      ownershipRef.current?.reconcileFromStorage();
+    }
     function handleVisibility() {
       if (document.visibilityState === 'hidden') handleFlush();
+      else if (document.visibilityState === 'visible') handleReconcile();
+    }
+    function handlePageHide() {
+      if (hydratedAccountRef.current !== (currentUserIdRef.current ?? 'guest')) return;
+      // Persist audioActive: false / isPlaying: false, stop playback synchronously, then yield & release lock
+      isPlayingRef.current = false;
+      persistCurrentSession({
+        force: true,
+        audioActive: false,
+        payloadOverride: {
+          ...buildSessionPayload(),
+          audioActive: false,
+          isPlaying: false,
+        },
+      });
+      playerRef.current?.stopPlaybackNow?.();
+      ownershipRef.current?.yieldOwnership();
     }
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('blur', handleFlush);
-    window.addEventListener('pagehide', handleFlush);
+    window.addEventListener('focus', handleReconcile);
+    window.addEventListener('pageshow', handleReconcile);
+    window.addEventListener('pagehide', handlePageHide);
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('blur', handleFlush);
-      window.removeEventListener('pagehide', handleFlush);
+      window.removeEventListener('focus', handleReconcile);
+      window.removeEventListener('pageshow', handleReconcile);
+      window.removeEventListener('pagehide', handlePageHide);
     };
   }, [persistCurrentSession]);
 
@@ -1128,6 +1352,10 @@ export default function App() {
 
     setTracks([]);
     setPlaylists([]);
+    setRecommendations(null);
+    setRecommendationsError('');
+    setRecommendationsLoading(false);
+    setDismissedAutoQueueKeys(new Set());
     setPlaylistDetail(null);
     setPlaylistDetailError('');
     setPlaylistActionError('');
@@ -1173,7 +1401,9 @@ export default function App() {
     setFallbackLoading(false);
     setFallbackExhausted(null);
     setPreferredPlatform('');
-    setQueueState({ queue: [], queueIndex: -1 });
+    const emptyQueue = { queue: [], baseQueue: null, currentUid: null, queueIndex: -1 };
+    queueStateRef.current = emptyQueue;
+    setQueueState(emptyQueue);
     setPlayHistory([]);
     setPositionSeconds(0);
     setDurationSeconds(0);
@@ -1333,6 +1563,13 @@ export default function App() {
           externalTrackId: resolved.external_track_id != null ? String(resolved.external_track_id) : '',
           sourceId: resolved.source_id != null ? String(resolved.source_id) : '',
         };
+        if (occurrenceRef.current) {
+          occurrenceRef.current = {
+            ...occurrenceRef.current,
+            sourceFallback: true,
+            lastPositionSeconds: null,
+          };
+        }
         if (session.autoplay) {
           wantsAutoplayRef.current = true;
           autoplayConfirmedRef.current = false;
@@ -1425,6 +1662,7 @@ export default function App() {
         occurrenceRef.current = {
           ...occurrenceRef.current,
           lastPositionSeconds: null,
+          sourceUsed: platformToUse || occurrenceRef.current.sourceUsed,
         };
       }
 
@@ -1708,55 +1946,222 @@ export default function App() {
     [triggerPlaybackFallback, fetchStatsForTracks]
   );
 
+  // Keep occurrence sourceUsed in sync with resolved stream
+  const syncOccurrenceSource = useCallback((resolved) => {
+    if (!occurrenceRef.current || !resolved?.platform) return;
+    if (!occurrenceRef.current.sourceUsed || occurrenceRef.current.sourceUsed !== resolved.platform) {
+      occurrenceRef.current = {
+        ...occurrenceRef.current,
+        sourceUsed: resolved.platform,
+        externalId: resolved.external_track_id || occurrenceRef.current.externalId,
+      };
+    }
+  }, []);
+
+  useEffect(() => {
+    if (stream) syncOccurrenceSource(stream);
+  }, [stream, syncOccurrenceSource]);
+
+  // Derived auto-queue strictly separate from manual queue; filters dismissed keys and manual queue items
+  const visibleAutoQueue = useMemo(() => {
+    const raw = Array.isArray(recommendations?.autoQueue) ? recommendations.autoQueue : [];
+    const manualKeys = new Set(queueState.queue.map((e) => getTrackKey(e.track)));
+    const activeKey = activeTrack ? getTrackKey(activeTrack) : '';
+    return raw.filter((item) => {
+      const t = item?.track;
+      if (!t) return false;
+      const key = getTrackKey(t);
+      if (!key) return false;
+      if (dismissedAutoQueueKeys.has(key)) return false;
+      if (manualKeys.has(key) || (activeKey && key === activeKey)) return false;
+      return true;
+    });
+  }, [recommendations?.autoQueue, queueState.queue, activeTrack, dismissedAutoQueueKeys]);
+  const visibleAutoQueueRef = useRef(visibleAutoQueue);
+  visibleAutoQueueRef.current = visibleAutoQueue;
+
+  const commitQueueMutationLocally = useCallback((nextQueueState, { persistNow = true } = {}) => {
+    const normalized = normalizeQueueSnapshot(nextQueueState);
+    const prev = queueStateRef.current;
+    baseQueueRef.current = normalized.baseQueue;
+    queueStateRef.current = normalized;
+    setQueueState(normalized);
+    if (persistNow && ownershipRef.current?.isOwner()) {
+      const ok = persistCurrentSession({
+        force: true,
+        payloadOverride: {
+          ...buildSessionPayload(),
+          queue: normalized.queue,
+          ...(normalized.baseQueue && normalized.baseQueue.length > 0 ? { baseQueue: normalized.baseQueue } : {}),
+          currentUid: normalized.currentUid,
+        },
+      });
+      if (!ok) {
+        // Roll back to canonical before-state when persistence fails
+        baseQueueRef.current = prev.baseQueue;
+        queueStateRef.current = prev;
+        setQueueState(prev);
+        const msg = 'Could not save queue change. Restored previous queue order.';
+        showNotice(msg);
+        announceQueueStatus(msg);
+        return { ok: false, reason: msg };
+      }
+      return {
+        ok: true,
+        snapshot: {
+          ...buildSessionPayload(),
+          queue: normalized.queue,
+          ...(normalized.baseQueue && normalized.baseQueue.length > 0 ? { baseQueue: normalized.baseQueue } : {}),
+          currentUid: normalized.currentUid,
+          ...ownershipRef.current.getCursor(),
+        },
+      };
+    }
+    return { ok: true, snapshot: null };
+  }, [buildSessionPayload, persistCurrentSession, showNotice, announceQueueStatus]);
+
+  const applyQueueMutationDescriptor = useCallback((state, mutation) => {
+    if (!mutation || typeof mutation !== 'object') return null;
+    switch (mutation.type) {
+      case 'enqueue_next':
+        return mutation.track ? applyEnqueueNext(state, mutation.track) : null;
+      case 'enqueue_last':
+        return mutation.track ? applyEnqueueLast(state, mutation.track) : null;
+      case 'remove':
+        return mutation.uid ? applyRemoveQueueEntry(state, mutation.uid) : null;
+      case 'clear_upcoming':
+        return applyClearUpcoming(state);
+      case 'reorder': {
+        const res = applyReorderQueue(state, mutation.fromIndex, mutation.toIndex);
+        return res.moved ? res : null;
+      }
+      default:
+        return null;
+    }
+  }, []);
+
+  const executeQueueEdit = useCallback(async (mutation, nextState, description = 'Queue updated.') => {
+    const coordinator = ownershipRef.current;
+    const prev = queueStateRef.current;
+    if (!nextState) return false;
+
+    // 1. This tab owns playback/write session: commit atomically & persist
+    if (coordinator?.isOwner()) {
+      const res = commitQueueMutationLocally(nextState, { persistNow: true });
+      return res.ok;
+    }
+
+    // 2. Another tab actively owns audio: request mutation over BroadcastChannel with ACK timeout
+    if (coordinator?.hasActiveRemoteAudioOwner()) {
+      const normalized = normalizeQueueSnapshot(nextState);
+      baseQueueRef.current = normalized.baseQueue;
+      queueStateRef.current = normalized;
+      setQueueState(normalized);
+      const ack = await coordinator.requestQueueMutation(mutation);
+      if (ack?.ok) {
+        if (ack.snapshot) applyRemoteSnapshot(ack.snapshot);
+        return true;
+      }
+      // Roll back to canonical before-state (or newer snapshot if returned)
+      if (ack?.snapshot) {
+        applyRemoteSnapshot(ack.snapshot);
+      } else {
+        baseQueueRef.current = prev.baseQueue;
+        queueStateRef.current = prev;
+        setQueueState(prev);
+      }
+      const errMsg = ack?.reason || `${description} could not be synced to the active player tab. Reverted.`;
+      showNotice(errMsg);
+      announceQueueStatus(errMsg);
+      return false;
+    }
+
+    // 3. Idle (no active audio owner): obtain mutation-only ownership without claiming audio lock
+    if (coordinator) {
+      const claimRes = coordinator.claimMutationOwnership();
+      if (!claimRes?.ok) {
+        const ack = await coordinator.requestQueueMutation(mutation);
+        if (ack?.ok) {
+          if (ack.snapshot) applyRemoteSnapshot(ack.snapshot);
+          return true;
+        }
+        if (ack?.snapshot) {
+          applyRemoteSnapshot(ack.snapshot);
+        } else {
+          baseQueueRef.current = prev.baseQueue;
+          queueStateRef.current = prev;
+          setQueueState(prev);
+        }
+        const errMsg = ack?.reason || `${description} was blocked because another tab owns playback.`;
+        showNotice(errMsg);
+        announceQueueStatus(errMsg);
+        return false;
+      }
+      const res = commitQueueMutationLocally(nextState, { persistNow: true });
+      return res.ok;
+    }
+
+    baseQueueRef.current = nextState.baseQueue || null;
+    queueStateRef.current = nextState;
+    setQueueState(nextState);
+    return true;
+  }, [commitQueueMutationLocally, applyRemoteSnapshot, showNotice, announceQueueStatus]);
+
+  const acquirePlaybackOwnership = useCallback(async () => {
+    const reqSeq = ++takeoverReqSeqRef.current;
+    const coordinator = ownershipRef.current;
+    if (!coordinator) return true;
+    const res = await coordinator.claimPlaybackOwnership();
+    if (reqSeq !== takeoverReqSeqRef.current) return false;
+    return Boolean(res?.ok);
+  }, []);
+
   // Initialize cross-tab playback ownership coordinator once
   useEffect(() => {
     const coordinator = createPlaybackOwnershipCoordinator({
+      onBeforeYield: () => {
+        // FIRST synchronously stop/pause controller & increment sourceGeneration, THEN flush dirty owner state
+        wantsAutoplayRef.current = false;
+        autoplayConfirmedRef.current = false;
+        suppressPauseIdentityRef.current = null;
+        isPlayingRef.current = false;
+        playSessionRef.current.sessionId += 1;
+        setSourceGeneration(playSessionRef.current.sessionId);
+        playerRef.current?.stopPlaybackNow?.();
+        persistCurrentSession({
+          force: true,
+          audioActive: false,
+          payloadOverride: {
+            ...buildSessionPayload(),
+            audioActive: false,
+            isPlaying: false,
+          },
+        });
+      },
       onYieldOwnership: ({ snapshot }) => {
         wantsAutoplayRef.current = false;
         autoplayConfirmedRef.current = false;
         suppressPauseIdentityRef.current = null;
         playSessionRef.current.sessionId += 1;
         setSourceGeneration(playSessionRef.current.sessionId);
+        playerRef.current?.stopPlaybackNow?.();
         setIsPlaying(false);
         setRestoredPaused(true);
         if (snapshot) {
-          setRepeatMode(snapshot.repeat || 'off');
-          setShuffle(Boolean(snapshot.shuffle));
-          const vol = typeof snapshot.volume === 'number' ? snapshot.volume : 1;
-          const isMuted = Boolean(snapshot.muted || vol === 0);
-          const lnz = typeof snapshot.lastNonZeroVolume === 'number' ? snapshot.lastNonZeroVolume : (vol >= 0.02 ? vol : 0.8);
-          setMuted(isMuted);
-          mutedRef.current = isMuted;
-          setLastNonZeroVolume(lnz);
-          lastNonZeroVolumeRef.current = lnz;
-          if (!isMuted) {
-            setPreferredVolume(vol);
-            preferredVolumeRef.current = vol;
-          }
-          effectiveVolumeRef.current = isMuted ? 0 : vol;
+          applyRemoteSnapshot(snapshot);
         }
       },
       onRemoteUpdate: (snapshot) => {
         if (!snapshot || coordinator.isOwner()) return;
-        setRepeatMode(snapshot.repeat || 'off');
-        setShuffle(Boolean(snapshot.shuffle));
-        const vol = typeof snapshot.volume === 'number' ? snapshot.volume : 1;
-        const isMuted = Boolean(snapshot.muted || vol === 0);
-        const lnz = typeof snapshot.lastNonZeroVolume === 'number' ? snapshot.lastNonZeroVolume : (vol >= 0.02 ? vol : 0.8);
-        setMuted(isMuted);
-        mutedRef.current = isMuted;
-        setLastNonZeroVolume(lnz);
-        lastNonZeroVolumeRef.current = lnz;
-        if (!isMuted) {
-          setPreferredVolume(vol);
-          preferredVolumeRef.current = vol;
+        applyRemoteSnapshot(snapshot);
+      },
+      onQueueMutationRequest: (mutation) => {
+        const nextState = applyQueueMutationDescriptor(queueStateRef.current, mutation);
+        if (!nextState) {
+          return { ok: false, reason: 'Queue change was invalid or out of date.' };
         }
-        effectiveVolumeRef.current = isMuted ? 0 : vol;
-        if (Array.isArray(snapshot.queue) && snapshot.queue.length > 0) {
-          const restored = restoreQueueEntries(snapshot.queue, snapshot.currentUid);
-          setQueueState({ queue: restored.queue, queueIndex: restored.queueIndex });
-          baseQueueRef.current = Array.isArray(snapshot.baseQueue) ? snapshot.baseQueue : (snapshot.shuffle ? restored.queue : null);
-        }
+        const committed = commitQueueMutationLocally(nextState, { persistNow: true });
+        return committed;
       },
     });
     ownershipRef.current = coordinator;
@@ -1764,7 +2169,7 @@ export default function App() {
       coordinator.destroy();
       ownershipRef.current = null;
     };
-  }, []);
+  }, [applyRemoteSnapshot, applyQueueMutationDescriptor, commitQueueMutationLocally, persistCurrentSession, buildSessionPayload]);
 
   // Hydrate account-scoped playback session (always PAUSED follower until user claims ownership)
   useEffect(() => {
@@ -1779,7 +2184,9 @@ export default function App() {
     if (!session) return;
 
     setRepeatMode(session.repeat || 'off');
+    repeatModeRef.current = session.repeat || 'off';
     setShuffle(Boolean(session.shuffle));
+    shuffleRef.current = Boolean(session.shuffle);
     const vol = typeof session.volume === 'number' ? session.volume : 1;
     const isMuted = Boolean(session.muted || vol === 0);
     const lnz = typeof session.lastNonZeroVolume === 'number' ? session.lastNonZeroVolume : (vol >= 0.02 ? vol : 0.8);
@@ -1795,13 +2202,19 @@ export default function App() {
     preferredPlatformRef.current = session.requestedPlatform || '';
     playbackContextRef.current = session.context || null;
 
-    const restored = restoreQueueEntries(session.queue || [], session.currentUid);
-    setQueueState({ queue: restored.queue, queueIndex: restored.queueIndex });
-    if (Array.isArray(session.baseQueue) && session.baseQueue.length > 0) {
-      baseQueueRef.current = session.baseQueue;
-    } else if (session.shuffle) {
-      baseQueueRef.current = restored.queue;
-    }
+    const restored = restoreQueueEntries(session.queue || [], session.currentUid ?? null);
+    const restoredBase = Array.isArray(session.baseQueue) && session.baseQueue.length > 0
+      ? session.baseQueue
+      : (session.shuffle && restored.queue.length > 0 ? restored.queue : null);
+    const hydratedQueueState = {
+      queue: restored.queue,
+      baseQueue: restoredBase,
+      currentUid: restored.queueIndex >= 0 ? restored.queue[restored.queueIndex]?.uid || null : null,
+      queueIndex: restored.queueIndex,
+    };
+    baseQueueRef.current = restoredBase;
+    queueStateRef.current = hydratedQueueState;
+    setQueueState(hydratedQueueState);
 
     const trackToRestore = session.activeTrack || restored.activeTrack;
     if (trackToRestore) {
@@ -1863,54 +2276,65 @@ export default function App() {
     [triggerPlaybackFallback]
   );
 
-  const handleRetryPlayback = useCallback(() => {
+  const handleRetryPlayback = useCallback(async () => {
     if (!activeTrack) return;
-    ownershipRef.current?.claimOwnership();
+    const ok = await acquirePlaybackOwnership();
+    if (!ok) return;
     resolveAndPlay(activeTrack, preferredPlatform, true, { keepOccurrence: true });
-  }, [activeTrack, preferredPlatform, resolveAndPlay]);
+  }, [activeTrack, preferredPlatform, resolveAndPlay, acquirePlaybackOwnership]);
 
-  function handlePlayTrackDirect(track, platformOverride) {
+  async function handlePlayTrackDirect(track, platformOverride) {
     if (!track) return;
-    ownershipRef.current?.claimOwnership();
+    const prevTrack = activeTrackRef.current;
+    if (prevTrack && getTrackKey(prevTrack) !== getTrackKey(track)) {
+      sendPlaybackFeedback('skipped', prevTrack, streamRef.current);
+    }
+    const ok = await acquirePlaybackOwnership();
+    if (!ok) return;
     if (platformOverride !== undefined) {
       setPreferredPlatform(platformOverride);
       preferredPlatformRef.current = platformOverride;
     }
-    baseQueueRef.current = null;
     setPlayHistory([]);
-    setQueueState((prev) => playTrackImmediate(prev, track));
+    const next = applyPlayTrackImmediate(track);
+    commitQueueMutationLocally(next, { persistNow: true });
     resolveAndPlay(track, platformOverride, true, { keepOccurrence: false });
   }
 
-  function handlePlayAll(trackList, context = null) {
-    ownershipRef.current?.claimOwnership();
-    const next = replaceQueueWithTracks(trackList, 0);
+  async function handlePlayAll(trackList, context = null) {
+    const ok = await acquirePlaybackOwnership();
+    if (!ok) return;
+    const next = applyReplaceQueue(trackList, 0);
     if (context) playbackContextRef.current = context;
-    baseQueueRef.current = next.queue;
     setPlayHistory([]);
     if (shuffle && next.queue.length > 1) {
-      const shuffled = shuffleQueueEntries({ queue: next.queue, queueIndex: next.queueIndex });
-      setQueueState(shuffled);
+      const shuffled = applyToggleShuffle(next, true);
+      commitQueueMutationLocally(shuffled, { persistNow: true });
       if (shuffled.queue[0]?.track) {
         resolveAndPlay(shuffled.queue[0].track, undefined, true, { keepOccurrence: false });
       }
       return;
     }
-    setQueueState({ queue: next.queue, queueIndex: next.queueIndex });
+    commitQueueMutationLocally(next, { persistNow: true });
     if (next.activeTrack) {
       resolveAndPlay(next.activeTrack, undefined, true, { keepOccurrence: false });
     }
   }
 
-  function handlePlayAllShuffled(trackList, context = null) {
-    ownershipRef.current?.claimOwnership();
-    const next = replaceQueueWithTracks(trackList, 0);
+  async function handlePlayAllShuffled(trackList, context = null) {
+    const ok = await acquirePlaybackOwnership();
+    if (!ok) return;
+    const next = applyReplaceQueue(trackList, 0);
     if (context) playbackContextRef.current = context;
-    baseQueueRef.current = next.queue;
     setShuffle(true);
+    shuffleRef.current = true;
     setPlayHistory([]);
-    const shuffled = shuffleQueueEntries({ queue: next.queue, queueIndex: -1 });
-    setQueueState({ queue: shuffled.queue, queueIndex: shuffled.queue.length ? 0 : -1 });
+    const shuffled = applyToggleShuffle({ ...next, currentUid: null, queueIndex: -1 }, true);
+    const firstUid = shuffled.queue[0]?.uid || null;
+    commitQueueMutationLocally(
+      { ...shuffled, currentUid: firstUid, queueIndex: shuffled.queue.length ? 0 : -1 },
+      { persistNow: true }
+    );
     if (shuffled.queue[0]?.track) {
       resolveAndPlay(shuffled.queue[0].track, undefined, true, { keepOccurrence: false });
     }
@@ -2087,50 +2511,87 @@ export default function App() {
   }
 
   function handlePlayNext(track) {
-    setQueueState((prev) => {
-      const next = enqueueNext(prev, track);
-      const inserted = next.queue.find((e) => !prev.queue.some((pe) => pe.uid === e.uid));
-      const anchorUid = prev.queueIndex >= 0 ? prev.queue[prev.queueIndex]?.uid : null;
-      if (baseQueueRef.current && inserted) {
-        baseQueueRef.current = insertIntoBaseQueue(baseQueueRef.current, inserted, 'next', anchorUid);
-      }
-      return next;
-    });
+    if (!track) return;
+    // Generate entry UID ONCE outside React state updaters
+    const next = applyEnqueueNext(queueStateRef.current, track);
+    executeQueueEdit({ type: 'enqueue_next', track }, next, 'Play next');
     if (rightPanelMode === 'closed') {
       setRightPanelMode('queue');
     }
   }
 
   function handleAddToQueue(track) {
-    setQueueState((prev) => {
-      const next = enqueueLast(prev, track);
-      const inserted = next.queue[next.queue.length - 1];
-      if (baseQueueRef.current && inserted && !prev.queue.some((pe) => pe.uid === inserted.uid)) {
-        baseQueueRef.current = insertIntoBaseQueue(baseQueueRef.current, inserted, 'last');
-      }
-      return next;
-    });
+    if (!track) return;
+    const next = applyEnqueueLast(queueStateRef.current, track);
+    executeQueueEdit({ type: 'enqueue_last', track }, next, 'Add to queue');
     if (rightPanelMode === 'closed') {
       setRightPanelMode('queue');
     }
   }
 
-  function handlePlayQueueIndex(idx) {
-    const entry = queueState.queue[idx];
+  function handleReorderQueue(fromIndex, toIndex) {
+    const next = applyReorderQueue(queueStateRef.current, fromIndex, toIndex);
+    if (!next.moved) return;
+    // NEVER restart or reload currently playing audio on reorder!
+    executeQueueEdit({ type: 'reorder', fromIndex, toIndex }, next, 'Queue reorder');
+  }
+
+  function handlePromoteAutoQueue(suggestion) {
+    const track = suggestion?.track;
+    if (!track) return;
+    const key = getTrackKey(track);
+    handleAddToQueue(track);
+    setDismissedAutoQueueKeys((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+    announceQueueStatus(`Added ${track.title} to your queue.`);
+  }
+
+  function handleDismissAutoQueue(trackKey) {
+    if (!trackKey) return;
+    setDismissedAutoQueueKeys((prev) => {
+      const next = new Set(prev);
+      next.add(trackKey);
+      return next;
+    });
+    announceQueueStatus('Suggestion dismissed for this session.');
+  }
+
+  async function handlePlayQueueIndex(idx) {
+    const entry = queueStateRef.current.queue[idx];
     if (!entry) return;
-    ownershipRef.current?.claimOwnership();
-    if (activeTrack && entry.track !== activeTrack) {
-      setPlayHistory((prev) => [...prev, activeTrack].slice(-50));
+    if (activeTrackRef.current && getTrackKey(entry.track) !== getTrackKey(activeTrackRef.current)) {
+      sendPlaybackFeedback('skipped', activeTrackRef.current, streamRef.current);
     }
-    setQueueState((prev) => ({ ...prev, queueIndex: idx }));
+    const ok = await acquirePlaybackOwnership();
+    if (!ok) return;
+    if (activeTrackRef.current && entry.track !== activeTrackRef.current) {
+      setPlayHistory((prev) => [...prev, activeTrackRef.current].slice(-50));
+    }
+    const nextState = {
+      ...normalizeQueueSnapshot(queueStateRef.current),
+      queueIndex: idx,
+      currentUid: entry.uid,
+    };
+    commitQueueMutationLocally(nextState, { persistNow: true });
     resolveAndPlay(entry.track, undefined, true);
   }
 
-  function handleStepQueue(delta, autoplay = true, isAutoAdvance = false) {
+  async function handleStepQueue(delta, autoplay = true, isAutoAdvance = false) {
     if (autoplay && !isAutoAdvance) {
-      ownershipRef.current?.claimOwnership();
+      const ok = await acquirePlaybackOwnership();
+      if (!ok) return;
     }
+
+    // Natural track end: emit completed feedback before Repeat One replay or advancing
+    if (isAutoAdvance && activeTrackRef.current) {
+      sendPlaybackFeedback('completed', activeTrackRef.current, streamRef.current);
+    }
+
     if (isAutoAdvance && repeatModeRef.current === 'one' && activeTrackRef.current) {
+      // Mint a FRESH occurrence_id UUID for the Repeat One replay
       occurrenceRef.current = createOccurrenceState({
         occurrenceId: generateOccurrenceId(),
         measuredSeconds: 0,
@@ -2144,7 +2605,12 @@ export default function App() {
       return;
     }
 
-    const target = stepQueueWithOptions(queueStateRef.current, delta, {
+    // Intentional manual Next on a different track emits skipped feedback if eligible
+    if (!isAutoAdvance && delta > 0 && activeTrackRef.current) {
+      sendPlaybackFeedback('skipped', activeTrackRef.current, streamRef.current);
+    }
+
+    const target = applyStepQueue(queueStateRef.current, delta, {
       repeat: repeatModeRef.current,
       shuffle: shuffleRef.current,
       isAutoAdvance,
@@ -2152,6 +2618,28 @@ export default function App() {
     });
     if (!target) {
       if (isAutoAdvance) {
+        // Opt-in auto-continue ONLY when manual queue ended AND repeat is off
+        if (repeatModeRef.current === 'off' && autoContinueRef.current && visibleAutoQueueRef.current.length > 0) {
+          const nextSuggestion = visibleAutoQueueRef.current[0]?.track;
+          if (nextSuggestion) {
+            const sugKey = getTrackKey(nextSuggestion);
+            setDismissedAutoQueueKeys((prev) => {
+              const next = new Set(prev);
+              next.add(sugKey);
+              return next;
+            });
+            const appended = applyEnqueueLast(queueStateRef.current, nextSuggestion);
+            const lastIdx = appended.queue.length - 1;
+            const nextState = {
+              ...appended,
+              queueIndex: lastIdx,
+              currentUid: appended.queue[lastIdx]?.uid || null,
+            };
+            commitQueueMutationLocally(nextState, { persistNow: true });
+            resolveAndPlay(nextSuggestion, undefined, true, { keepOccurrence: false });
+            return;
+          }
+        }
         wantsAutoplayRef.current = false;
         autoplayConfirmedRef.current = false;
         setIsPlaying(false);
@@ -2161,63 +2649,56 @@ export default function App() {
     if (delta > 0 && activeTrackRef.current) {
       setPlayHistory((prev) => [...prev, activeTrackRef.current].slice(-50));
     }
-    setQueueState({ queue: target.queue, queueIndex: target.queueIndex });
+    commitQueueMutationLocally(
+      {
+        queue: target.queue,
+        baseQueue: target.baseQueue,
+        currentUid: target.currentUid,
+        queueIndex: target.queueIndex,
+      },
+      { persistNow: true }
+    );
     resolveAndPlay(target.track, undefined, autoplay, { keepOccurrence: false });
   }
 
   function handleCycleRepeat() {
     setRepeatMode((prev) => {
-      if (prev === 'off') return 'all';
-      if (prev === 'all') return 'one';
-      return 'off';
-    });
-  }
-
-  function handleToggleShuffle() {
-    setShuffle((prev) => {
-      const next = !prev;
-      if (next) {
-        const snapshotQueue = queueStateRef.current.queue;
-        baseQueueRef.current = snapshotQueue;
-        setQueueState((qs) => shuffleQueueEntries(qs));
-      } else if (baseQueueRef.current && baseQueueRef.current.length > 0) {
-        const qs = queueStateRef.current;
-        const currentUid = qs.queueIndex >= 0 ? qs.queue[qs.queueIndex]?.uid : null;
-        const restored = restoreOrderFromBase(qs.queue, baseQueueRef.current, currentUid);
-        setQueueState(restored);
-        baseQueueRef.current = null;
-      }
+      const next = prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off';
+      repeatModeRef.current = next;
       return next;
     });
   }
 
-  function togglePlayback() {
+  function handleToggleShuffle() {
+    const next = !shuffleRef.current;
+    shuffleRef.current = next;
+    setShuffle(next);
+    const updatedQueue = applyToggleShuffle(queueStateRef.current, next);
+    commitQueueMutationLocally(updatedQueue, { persistNow: true });
+  }
+
+  async function togglePlayback() {
     if (!activeTrack) return;
-    setIsPlaying((playing) => {
-      if (playing) {
-        wantsAutoplayRef.current = false;
-        suppressPauseIdentityRef.current = null;
-      } else {
-        ownershipRef.current?.claimOwnership();
-        setRestoredPaused(false);
-      }
-      return !playing;
-    });
+    if (isPlayingRef.current) {
+      wantsAutoplayRef.current = false;
+      suppressPauseIdentityRef.current = null;
+      setIsPlaying(false);
+      return;
+    }
+    const ok = await acquirePlaybackOwnership();
+    if (!ok) return;
+    setRestoredPaused(false);
+    setIsPlaying(true);
   }
 
   function handleRemoveQueueEntry(uid) {
-    setQueueState((prev) => removeQueueEntry(prev, uid));
-    if (baseQueueRef.current) {
-      baseQueueRef.current = baseQueueRef.current.filter((e) => e.uid !== uid);
-    }
+    const next = applyRemoveQueueEntry(queueStateRef.current, uid);
+    executeQueueEdit({ type: 'remove', uid }, next, 'Remove from queue');
   }
 
   function handleClearQueue() {
-    setQueueState((prev) => {
-      const cleared = clearUpcomingQueue(prev);
-      baseQueueRef.current = cleared.queue.length ? cleared.queue : null;
-      return cleared;
-    });
+    const next = applyClearUpcoming(queueStateRef.current);
+    executeQueueEdit({ type: 'clear_upcoming' }, next, 'Clear queue');
   }
 
   function handleChangePlatform(nextPlatform) {
@@ -2257,9 +2738,8 @@ export default function App() {
           (track) => Number(track.master_track_id) === Number(activeTrack.master_track_id)
         );
         if (activeIndex >= 0) {
-          const shuffledQueue = replaceQueueWithTracks(nextTracks, activeIndex);
-          baseQueueRef.current = shuffledQueue.queue;
-          setQueueState({ queue: shuffledQueue.queue, queueIndex: shuffledQueue.queueIndex });
+          const shuffledQueue = applyReplaceQueue(nextTracks, activeIndex);
+          commitQueueMutationLocally(shuffledQueue, { persistNow: true });
         }
       }
     } catch (err) {
@@ -2628,6 +3108,7 @@ export default function App() {
         onSelectSearchTrack={(t) => handlePlayTrackDirect(t)}
         onPlayNext={handlePlayNext}
         onAddToQueue={handleAddToQueue}
+        onOpenCredits={openCreditsForTrack}
         onRequestAddToPlaylist={requestAddToPlaylist}
         onSaveToLibrary={handleSaveToLibrary}
         onSubmitSearch={(q) => handleFullSearch(q)}
@@ -2707,6 +3188,12 @@ export default function App() {
               onPlayTrack={(t) => handlePlayTrackDirect(t)}
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
+              onOpenCredits={openCreditsForTrack}
+              onOpenCharts={() => navigateTo({ view: 'charts', playlistId: null, artistName: '' })}
+              recommendations={recommendations}
+              recommendationsLoading={recommendationsLoading}
+              recommendationsError={recommendationsError}
+              onRefreshRecommendations={loadRecommendations}
               onSelectPlaylist={loadPlaylistDetail}
               onSelectArtist={(name) =>
                 navigateTo({ view: 'artist', playlistId: null, artistName: name })
@@ -2727,6 +3214,22 @@ export default function App() {
             />
           )}
 
+          {activeView === 'charts' && (
+            <ChartsView
+              authToken={authToken}
+              activeTrackKey={activeTrack ? getTrackKey(activeTrack) : ''}
+              onPlayTrack={(t) => {
+                playbackContextRef.current = { type: 'single' };
+                handlePlayTrackDirect(t);
+              }}
+              onPlayNext={handlePlayNext}
+              onAddToQueue={handleAddToQueue}
+              onOpenCredits={openCreditsForTrack}
+              onRequireAuth={() => setAuthOpen(true)}
+              onLikeError={showNotice}
+            />
+          )}
+
           {activeView === 'likes' && (
             <LikedSongsView
               key={currentUserId || 'guest'}
@@ -2740,6 +3243,7 @@ export default function App() {
               onPlayAllShuffled={(list) => handlePlayAllShuffled(list, { type: 'likes' })}
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
+              onOpenCredits={openCreditsForTrack}
               onRequestAddToPlaylist={requestAddToPlaylist}
               onSelectArtist={(name) =>
                 navigateTo({ view: 'artist', playlistId: null, artistName: name })
@@ -2763,6 +3267,7 @@ export default function App() {
               }}
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
+              onOpenCredits={openCreditsForTrack}
               onRequestAddToPlaylist={requestAddToPlaylist}
               playlists={playlists.filter((playlist) => ['Owner', 'Editor'].includes(playlist.user_permission))}
               scope={libraryScope}
@@ -2798,6 +3303,7 @@ export default function App() {
               onPlayAllShuffled={(list) => handlePlayAllShuffled(list, { type: 'playlist', id: String(selectedPlaylistId || '') })}
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
+              onOpenCredits={openCreditsForTrack}
               onSmartShuffle={handleSmartShuffle}
               onRefresh={() => fetchDetailForId(selectedPlaylistId)}
               onExport={(playlistId) => openSyncModal('export', playlistId)}
@@ -2828,6 +3334,7 @@ export default function App() {
               onPlayAll={(list) => handlePlayAll(list, { type: 'artist', id: selectedEntity?.external_id || selectedArtistName || '' })}
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
+              onOpenCredits={openCreditsForTrack}
               onOpenEntity={handleOpenEntity}
               onTracksLoaded={handleRegisterVisibleTracks}
               onBack={() =>
@@ -2859,6 +3366,7 @@ export default function App() {
               }}
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
+              onOpenCredits={openCreditsForTrack}
               onRequestAddToPlaylist={requestAddToPlaylist}
               onSaveToLibrary={handleSaveToLibrary}
               onFocusSearch={focusSearch}
@@ -2906,6 +3414,7 @@ export default function App() {
         </motion.main>
 
         <NowPlayingPanel
+          playerRef={playerRef}
           mode={rightPanelMode}
           expanded={stageExpanded}
           onChangeMode={(mode) => setRightPanelMode(mode)}
@@ -2925,11 +3434,19 @@ export default function App() {
           onUseAutoSource={() => handleChangePlatform('')}
           onRetryPlayback={handleRetryPlayback}
           onEmbedFailure={handleEmbedFailure}
+          onOpenCredits={openCreditsForTrack}
           queue={queueState.queue}
           queueIndex={queueState.queueIndex}
           onPlayQueueIndex={handlePlayQueueIndex}
           onRemoveQueueEntry={handleRemoveQueueEntry}
+          onReorderQueue={handleReorderQueue}
           onClearQueue={handleClearQueue}
+          autoQueue={visibleAutoQueue}
+          autoContinue={autoContinue}
+          onToggleAutoContinue={() => setAutoContinue((v) => !v)}
+          onPromoteAutoQueue={handlePromoteAutoQueue}
+          onDismissAutoQueue={handleDismissAutoQueue}
+          queueAnnouncement={queueAnnouncement}
           isPlaying={isPlaying}
           volume={effectiveVolume}
           muted={muted}
@@ -2977,6 +3494,7 @@ export default function App() {
         stageExpanded={stageExpanded}
         onToggleRightPanel={handleToggleRightPanel}
         onToggleExpand={() => setStageExpanded((v) => !v)}
+        onOpenCredits={openCreditsForTrack}
         isPlaying={isPlaying}
         onTogglePlay={togglePlayback}
         canGoPrev={canGoPrev}
@@ -3038,6 +3556,17 @@ export default function App() {
         >
           <LibraryIcon width={18} height={18} />
           <span>Library</span>
+        </button>
+        <button
+          type="button"
+          className="mobile-nav-btn"
+          aria-current={activeView === 'charts' ? 'page' : undefined}
+          onClick={() => navigateTo({ view: 'charts', playlistId: null, artistName: '' })}
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />
+          </svg>
+          <span>Charts</span>
         </button>
         <button
           type="button"
@@ -3205,6 +3734,14 @@ export default function App() {
             navigateTo({ view: 'home', playlistId: null, artistName: '' });
           }
         }}
+      />
+
+      <SongCreditsDialog
+        open={Boolean(creditsTarget)}
+        target={creditsTarget}
+        seedTrack={creditsSeedTrack}
+        authToken={authToken}
+        onClose={closeCreditsDialog}
       />
     </div>
   );

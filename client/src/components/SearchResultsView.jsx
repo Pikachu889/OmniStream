@@ -26,6 +26,7 @@ export default function SearchResultsView({
   onPlayTrack,
   onPlayNext,
   onAddToQueue,
+  onOpenCredits,
   onRequestAddToPlaylist,
   onSaveToLibrary,
   onFocusSearch,
@@ -97,6 +98,7 @@ export default function SearchResultsView({
           onSelectTrack={onPlayTrack}
           onPlayNext={onPlayNext}
           onAddToQueue={onAddToQueue}
+          onOpenCredits={onOpenCredits}
           onRequestAddToPlaylist={onRequestAddToPlaylist}
           onSaveToLibrary={onSaveToLibrary}
           onSubmitSearch={onSubmitSearch}
@@ -485,6 +487,12 @@ export default function SearchResultsView({
                                 icon: <ListPlusIcon width={14} height={14} />,
                                 onSelect: () => onRequestAddToPlaylist?.(item),
                               },
+                              ...(onOpenCredits ? [{
+                                id: 'credits',
+                                label: 'Song credits',
+                                icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></svg>,
+                                onSelect: () => onOpenCredits(item),
+                              }] : []),
                             ]}
                           />
                         </div>

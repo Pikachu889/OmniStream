@@ -149,6 +149,10 @@
   color: var(--color-paper);
   transform: scale(1.02);
 }
+.header-text-btn[aria-current="page"] {
+  color: var(--color-signal);
+  background: color-mix(in srgb, var(--color-signal) 12%, transparent);
+}
 
 .header-divider {
   width: 1px;

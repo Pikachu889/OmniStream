@@ -42,6 +42,7 @@ export default function PlaylistView({
   onPlayAllShuffled,
   onPlayNext,
   onAddToQueue,
+  onOpenCredits,
   onSmartShuffle,
   onRefresh,
   onExport,
@@ -260,6 +261,14 @@ export default function PlaylistView({
                       onSelect: () => onAddToQueue(track),
                     },
                   ];
+                  if (onOpenCredits) {
+                    menuItems.push({
+                      id: 'credits',
+                      label: 'Song credits',
+                      icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></svg>,
+                      onSelect: () => onOpenCredits(track),
+                    });
+                  }
                   if (canEdit && onRemoveTrack) {
                     menuItems.push({
                       id: 'remove-from-playlist',

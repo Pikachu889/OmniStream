@@ -15,6 +15,9 @@ const uploadRoutes = require('./routes/uploads');
 const historyRoutes = require('./routes/history');
 const adminRoutes = require('./routes/admin');
 const userPreferenceRoutes = require('./routes/userPreferences');
+const trackInformationRoutes = require('./routes/trackInformation');
+const recommendationRoutes = require('./routes/recommendations');
+const chartRoutes = require('./routes/charts');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -88,6 +91,9 @@ app.use('/api/uploads', uploadRoutes);
 app.use('/api/history', historyRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/users', userPreferenceRoutes);
+app.use('/api/track-information', trackInformationRoutes);
+app.use('/api/recommendations', recommendationRoutes);
+app.use('/api/charts', chartRoutes);
 
 app.use((req, res) => {
   res.status(404).json({ error: 'Endpoint not found' });

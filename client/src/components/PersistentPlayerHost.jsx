@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { providerLabel } from './ui/ProviderMark';
 import SignalLoader from './ui/SignalLoader';
 import { AlertIcon, MusicIcon } from './ui/Icons';
@@ -104,6 +104,7 @@ function LocalAudio({
   replayToken = 0,
   playbackIdentity,
   sourceGeneration = 0,
+  stopSignal = 0,
   onEnded,
   onPlaybackStateChange,
   onProgress,
@@ -113,6 +114,13 @@ function LocalAudio({
   const lastReplayRef = useRef(replayToken);
   const handlersRef = useRef({ onEnded, onPlaybackStateChange, onProgress, onSeekApplied, playbackIdentity, sourceGeneration });
   handlersRef.current = { onEnded, onPlaybackStateChange, onProgress, onSeekApplied, playbackIdentity, sourceGeneration };
+
+  useEffect(() => {
+    if (!stopSignal) return;
+    try {
+      audioRef.current?.pause?.();
+    } catch {}
+  }, [stopSignal]);
 
   useEffect(() => {
     seekAppliedRef.current = false;
@@ -212,6 +220,7 @@ function YouTubePlayer({
   replayToken = 0,
   playbackIdentity,
   sourceGeneration = 0,
+  stopSignal = 0,
   onEnded,
   onPlaybackStateChange,
   onEmbedFailure,
@@ -412,6 +421,20 @@ function YouTubePlayer({
   }, [replayToken]);
 
   useEffect(() => {
+    if (!stopSignal) return;
+    isPlayingRef.current = false;
+    clearPlayTimers();
+    if (progressTimerRef.current) {
+      window.clearInterval(progressTimerRef.current);
+      progressTimerRef.current = 0;
+    }
+    try {
+      playerRef.current?.pauseVideo?.();
+      playerRef.current?.stopVideo?.();
+    } catch {}
+  }, [stopSignal]);
+
+  useEffect(() => {
     const player = playerRef.current;
     if (!player) return;
     if (isPlaying) schedulePlay(player);
@@ -449,6 +472,7 @@ function SpotifyPlayer({
   replayToken = 0,
   playbackIdentity,
   sourceGeneration = 0,
+  stopSignal = 0,
   onEnded,
   onPlaybackStateChange,
   onEmbedFailure,
@@ -474,6 +498,7 @@ function SpotifyPlayer({
   const lastKickAtRef = useRef(0);
   const ignorePauseUntilRef = useRef(0);
   const playTimerRef = useRef(0);
+  const kickTimersRef = useRef([]);
   const spotifyAutoStartRef = useRef(false);
   const [apiFailed, setApiFailed] = useState(false);
   const spotifyId = stream.external_track_id || track?.external_id || stream.embed_url?.match(/\/track\/([^/?]+)/)?.[1];
@@ -483,6 +508,11 @@ function SpotifyPlayer({
   spotifyIdRef.current = spotifyId;
   trackKnownDurationRef.current = Number(track?.duration_seconds) || (Number(track?.duration_ms) ? Number(track.duration_ms) / 1000 : 0);
   handlersRef.current = { onEnded, onPlaybackStateChange, onEmbedFailure, onProgress, playbackIdentity, sourceGeneration };
+
+  function clearKickTimers() {
+    kickTimersRef.current.forEach((id) => window.clearTimeout(id));
+    kickTimersRef.current = [];
+  }
 
   function clearReadyTimer() {
     if (readyTimerRef.current) {
@@ -578,7 +608,11 @@ function SpotifyPlayer({
                 lastPositionRef.current = 0;
                 kickCountRef.current = 0;
                 lastKickAtRef.current = 0;
-                window.setTimeout(kickPlay, 80);
+                const capturedGen = handlersRef.current.sourceGeneration;
+                const t = window.setTimeout(() => {
+                  if (!cancelled && handlersRef.current.sourceGeneration === capturedGen) kickPlay();
+                }, 80);
+                kickTimersRef.current.push(t);
               }
               if (endedRef.current) return;
 
@@ -668,6 +702,7 @@ function SpotifyPlayer({
     return () => {
       cancelled = true;
       clearReadyTimer();
+      clearKickTimers();
       window.clearTimeout(playTimerRef.current);
       controllerRef.current?.destroy?.();
       controllerRef.current = null;
@@ -679,6 +714,18 @@ function SpotifyPlayer({
       isReadyRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!stopSignal) return;
+    isPlayingRef.current = false;
+    spotifyAutoStartRef.current = false;
+    clearReadyTimer();
+    clearKickTimers();
+    window.clearTimeout(playTimerRef.current);
+    try {
+      controllerRef.current?.pause?.();
+    } catch {}
+  }, [stopSignal]);
 
   useEffect(() => {
     const controller = controllerRef.current;
@@ -694,9 +741,11 @@ function SpotifyPlayer({
     kickCountRef.current = 0;
     lastKickAtRef.current = 0;
     window.clearTimeout(playTimerRef.current);
+    clearKickTimers();
     if (typeof controller.loadUri === 'function') controller.loadUri(uri);
+    const capturedGen = handlersRef.current.sourceGeneration;
     playTimerRef.current = window.setTimeout(() => {
-      if (!isPlayingRef.current) return;
+      if (!isPlayingRef.current || handlersRef.current.sourceGeneration !== capturedGen) return;
       awaitingUriRef.current = false;
       endedRef.current = false;
       spotifyAutoStartRef.current = true;
@@ -704,11 +753,19 @@ function SpotifyPlayer({
       kickCountRef.current = 0;
       lastKickAtRef.current = 0;
       kickPlay();
-      window.setTimeout(kickPlay, 500);
-      window.setTimeout(kickPlay, 1100);
+      const t1 = window.setTimeout(() => {
+        if (handlersRef.current.sourceGeneration === capturedGen) kickPlay();
+      }, 500);
+      const t2 = window.setTimeout(() => {
+        if (handlersRef.current.sourceGeneration === capturedGen) kickPlay();
+      }, 1100);
+      kickTimersRef.current.push(t1, t2);
     }, 250);
 
-    return () => window.clearTimeout(playTimerRef.current);
+    return () => {
+      window.clearTimeout(playTimerRef.current);
+      clearKickTimers();
+    };
   }, [spotifyId]);
 
   useEffect(() => {
@@ -771,6 +828,7 @@ function SoundCloudPlayer({
   replayToken = 0,
   playbackIdentity,
   sourceGeneration = 0,
+  stopSignal = 0,
   onEnded,
   onPlaybackStateChange,
   onEmbedFailure,
@@ -925,6 +983,15 @@ function SoundCloudPlayer({
   }, [replayToken]);
 
   useEffect(() => {
+    if (!stopSignal) return;
+    isPlayingRef.current = false;
+    scPlayingRef.current = false;
+    try {
+      widgetRef.current?.pause?.();
+    } catch {}
+  }, [stopSignal]);
+
+  useEffect(() => {
     const widget = widgetRef.current;
     if (!widget) return;
     if (isPlaying) widget.play();
@@ -956,6 +1023,7 @@ function ProviderEmbed({
   replayToken,
   playbackIdentity,
   sourceGeneration,
+  stopSignal = 0,
   onEnded,
   onPlaybackStateChange,
   onEmbedFailure,
@@ -978,6 +1046,7 @@ function ProviderEmbed({
         replayToken={replayToken}
         playbackIdentity={playbackIdentity}
         sourceGeneration={sourceGeneration}
+        stopSignal={stopSignal}
         onEnded={onEnded}
         onPlaybackStateChange={onPlaybackStateChange}
         onEmbedFailure={onEmbedFailure}
@@ -995,6 +1064,7 @@ function ProviderEmbed({
         replayToken={replayToken}
         playbackIdentity={playbackIdentity}
         sourceGeneration={sourceGeneration}
+        stopSignal={stopSignal}
         onEnded={onEnded}
         onPlaybackStateChange={onPlaybackStateChange}
         onEmbedFailure={onEmbedFailure}
@@ -1017,6 +1087,7 @@ function ProviderEmbed({
         replayToken={replayToken}
         playbackIdentity={playbackIdentity}
         sourceGeneration={sourceGeneration}
+        stopSignal={stopSignal}
         onEnded={onEnded}
         onPlaybackStateChange={onPlaybackStateChange}
         onEmbedFailure={onEmbedFailure}
@@ -1049,7 +1120,7 @@ function UnavailableEmbed({ track, openUrl, platform }) {
   );
 }
 
-export default function PersistentPlayerHost({
+const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
   track,
   stream,
   loading,
@@ -1073,7 +1144,21 @@ export default function PersistentPlayerHost({
   onTrackEnded,
   onPlaybackStateChange,
   onProgress,
-}) {
+}, ref) {
+  const [stopSignal, setStopSignal] = useState(0);
+  const hostContainerRef = useRef(null);
+
+  useImperativeHandle(ref, () => ({
+    stopPlaybackNow() {
+      // Synchronously pause any DOM audio element immediately before React re-renders
+      try {
+        hostContainerRef.current?.querySelectorAll('audio, video').forEach((el) => {
+          try { el.pause?.(); } catch {}
+        });
+      } catch {}
+      setStopSignal((s) => s + 1);
+    },
+  }), []);
   if (!track) {
     return (
       <div className="state-block">
@@ -1181,7 +1266,7 @@ export default function PersistentPlayerHost({
   const embedKey = platform === 'Spotify' ? 'spotify' : mediaKey;
 
   return (
-    <div className="persistent-host">
+    <div ref={hostContainerRef} className="persistent-host">
       {isLocal ? (
         localAudioSrc ? (
           <LocalAudio
@@ -1195,6 +1280,7 @@ export default function PersistentPlayerHost({
             replayToken={replayToken}
             playbackIdentity={playbackIdentity}
             sourceGeneration={sourceGeneration}
+            stopSignal={stopSignal}
             onEnded={onTrackEnded}
             onPlaybackStateChange={onPlaybackStateChange}
             onProgress={onProgress}
@@ -1217,6 +1303,7 @@ export default function PersistentPlayerHost({
           replayToken={replayToken}
           playbackIdentity={playbackIdentity}
           sourceGeneration={sourceGeneration}
+          stopSignal={stopSignal}
           onEnded={onTrackEnded}
           onPlaybackStateChange={onPlaybackStateChange}
           onEmbedFailure={onEmbedFailure}
@@ -1228,4 +1315,6 @@ export default function PersistentPlayerHost({
       )}
     </div>
   );
-}
+});
+
+export default PersistentPlayerHost;

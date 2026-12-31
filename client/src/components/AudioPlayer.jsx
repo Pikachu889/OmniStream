@@ -34,6 +34,7 @@ export default function AudioPlayer({
   stageExpanded,
   onToggleRightPanel,
   onToggleExpand,
+  onOpenCredits,
   isPlaying,
   onTogglePlay,
   canGoPrev,
@@ -377,6 +378,39 @@ export default function AudioPlayer({
               <ExternalIcon />
             </a>
           )}
+
+          {track && onOpenCredits && (
+            <button
+              type="button"
+              onClick={() => onOpenCredits(track)}
+              className="btn btn-ghost btn-sm"
+              aria-label={`Song credits for ${track.title}`}
+              title="Song credits"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 11v5M12 8h.01" />
+              </svg>
+              <span className="dock-open-label">Credits</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onToggleRightPanel('lyrics')}
+            aria-pressed={rightPanelMode === 'lyrics'}
+            aria-controls="now-playing-panel"
+            className="btn btn-ghost btn-sm"
+            aria-label="Toggle Lyrics panel"
+            title="Lyrics"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M4 6h16M4 11h12M4 16h9" />
+              <circle cx="18" cy="16" r="2.2" />
+              <path d="M20.2 16V9" />
+            </svg>
+            <span className="dock-open-label">Lyrics</span>
+          </button>
 
           <button
             type="button"

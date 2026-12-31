@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import PersistentPlayerHost from './PersistentPlayerHost';
+import LyricsPanel from './LyricsPanel';
 import ProviderMark, { providerLabel } from './ui/ProviderMark';
 import TrackArtwork from './ui/TrackArtwork';
 import LikeButton from './ui/LikeButton';
@@ -10,6 +11,7 @@ import {
   CollapseIcon,
   ExpandIcon,
   ExternalIcon,
+  ListPlusIcon,
   RepeatIcon,
   ShuffleIcon,
   TrashIcon,
@@ -24,7 +26,38 @@ const ROW_TRANSITION = {
   ease: [0.22, 1, 0.36, 1],
 };
 
+function GripIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <circle cx="9" cy="6" r="1.8" />
+      <circle cx="15" cy="6" r="1.8" />
+      <circle cx="9" cy="12" r="1.8" />
+      <circle cx="15" cy="12" r="1.8" />
+      <circle cx="9" cy="18" r="1.8" />
+      <circle cx="15" cy="18" r="1.8" />
+    </svg>
+  );
+}
+
+function ChevronMini({ dir = 'up' }) {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {dir === 'up' ? <path d="m6 15 6-6 6 6" /> : <path d="m6 9 6 6 6-6" />}
+    </svg>
+  );
+}
+
+function CreditsMiniIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 11v5M12 8h.01" />
+    </svg>
+  );
+}
+
 export default function NowPlayingPanel({
+  playerRef,
   mode,
   expanded,
   onChangeMode,
@@ -44,11 +77,19 @@ export default function NowPlayingPanel({
   onUseAutoSource,
   onRetryPlayback,
   onEmbedFailure,
+  onOpenCredits,
   queue,
   queueIndex,
   onPlayQueueIndex,
   onRemoveQueueEntry,
+  onReorderQueue,
   onClearQueue,
+  autoQueue = [],
+  autoContinue = false,
+  onToggleAutoContinue,
+  onPromoteAutoQueue,
+  onDismissAutoQueue,
+  queueAnnouncement = '',
   isPlaying,
   volume = 1,
   muted = false,
@@ -74,12 +115,156 @@ export default function NowPlayingPanel({
   onProgress,
 }) {
   const [notesOpen, setNotesOpen] = useState(false);
+  const [dragState, setDragState] = useState(null); // { fromIdx, overIdx, pointerId, offsetY, startY }
+  const [keyboardGrabIdx, setKeyboardGrabIdx] = useState(-1);
+  const [localAnnouncement, setLocalAnnouncement] = useState('');
+  const queueListRef = useRef(null);
   const reduceMotion = useReducedMotion();
   const npVolumeWrapRef = useRef(null);
+  const dragStateRef = useRef(null);
+  dragStateRef.current = dragState;
 
   const isClosed = mode === 'closed' && !expanded;
   const showNowPlaying = mode === 'now-playing' || expanded;
+  const showLyrics = mode === 'lyrics' && !expanded;
   const showQueue = mode === 'queue' && !expanded;
+
+  const announce = (msg) => {
+    setLocalAnnouncement('');
+    window.requestAnimationFrame(() => setLocalAnnouncement(msg));
+  };
+
+  useEffect(() => {
+    if (!dragState) return undefined;
+    function onKeyDown(e) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDragState(null);
+        announce('Reorder cancelled.');
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [Boolean(dragState)]);
+
+  function findDropIndex(clientY) {
+    const listEl = queueListRef.current;
+    if (!listEl) return -1;
+    const rows = Array.from(listEl.querySelectorAll('[data-queue-row-idx]'));
+    if (rows.length === 0) return -1;
+    for (let i = 0; i < rows.length; i += 1) {
+      const rect = rows[i].getBoundingClientRect();
+      if (clientY < rect.top + rect.height / 2) {
+        return i;
+      }
+    }
+    return rows.length - 1;
+  }
+
+  function handleDragPointerDown(event, idx) {
+    if (queue.length <= 1 || !onReorderQueue) return;
+    if (event.button != null && event.button !== 0 && event.pointerType === 'mouse') return;
+    event.preventDefault();
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    } catch {}
+    setKeyboardGrabIdx(-1);
+    setDragState({
+      fromIdx: idx,
+      overIdx: idx,
+      pointerId: event.pointerId,
+      startY: event.clientY,
+      offsetY: 0,
+    });
+  }
+
+  function handleDragPointerMove(event) {
+    const active = dragStateRef.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    const overIdx = findDropIndex(event.clientY);
+    setDragState((prev) => {
+      if (!prev || prev.pointerId !== event.pointerId) return prev;
+      return {
+        ...prev,
+        overIdx: overIdx >= 0 ? overIdx : prev.overIdx,
+        offsetY: event.clientY - prev.startY,
+      };
+    });
+  }
+
+  function handleDragPointerUp(event) {
+    const active = dragStateRef.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    try {
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+    } catch {}
+    setDragState(null);
+    if (active.overIdx >= 0 && active.overIdx !== active.fromIdx) {
+      const movedTitle = queue[active.fromIdx]?.track?.title || 'Track';
+      onReorderQueue?.(active.fromIdx, active.overIdx);
+      announce(`Moved ${movedTitle} to position ${active.overIdx + 1} of ${queue.length}.`);
+    }
+  }
+
+  function handleDragPointerCancel(event) {
+    const active = dragStateRef.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    try {
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+    } catch {}
+    setDragState(null);
+    announce('Reorder cancelled.');
+  }
+
+  function moveRowBy(idx, delta) {
+    if (!onReorderQueue) return;
+    const toIdx = idx + delta;
+    if (toIdx < 0 || toIdx >= queue.length) return;
+    const movedTitle = queue[idx]?.track?.title || 'Track';
+    onReorderQueue(idx, toIdx);
+    announce(`Moved ${movedTitle} to position ${toIdx + 1} of ${queue.length}.`);
+  }
+
+  function handleHandleKeyDown(event, idx) {
+    if (!onReorderQueue || queue.length <= 1) return;
+    if (event.altKey && event.key === 'ArrowUp') {
+      event.preventDefault();
+      moveRowBy(idx, -1);
+      return;
+    }
+    if (event.altKey && event.key === 'ArrowDown') {
+      event.preventDefault();
+      moveRowBy(idx, 1);
+      return;
+    }
+    if (event.key === ' ' || event.key === 'Enter') {
+      event.preventDefault();
+      if (keyboardGrabIdx === idx) {
+        setKeyboardGrabIdx(-1);
+        announce(`Dropped ${queue[idx]?.track?.title || 'track'} at position ${idx + 1}.`);
+      } else {
+        setKeyboardGrabIdx(idx);
+        announce(`Grabbed ${queue[idx]?.track?.title || 'track'} at position ${idx + 1}. Use Arrow Up or Down to move, Enter to drop, Escape to cancel.`);
+      }
+      return;
+    }
+    if (keyboardGrabIdx === idx) {
+      if (event.key === 'ArrowUp' && idx > 0) {
+        event.preventDefault();
+        moveRowBy(idx, -1);
+        setKeyboardGrabIdx(idx - 1);
+      } else if (event.key === 'ArrowDown' && idx < queue.length - 1) {
+        event.preventDefault();
+        moveRowBy(idx, 1);
+        setKeyboardGrabIdx(idx + 1);
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        setKeyboardGrabIdx(-1);
+        announce('Reorder cancelled.');
+      }
+    }
+  }
 
   const platform = stream?.platform || '';
   const supportsVolume = platform === 'Local_Upload' || platform === 'YouTube' || platform === 'SoundCloud';
@@ -112,7 +297,7 @@ export default function NowPlayingPanel({
   return (
     <aside
       id="now-playing-panel"
-      aria-label="Now playing and queue"
+      aria-label="Now playing, lyrics, and queue"
       aria-hidden={isClosed}
       inert={isClosed}
       className={`right-panel ${isClosed ? 'is-closed' : ''} ${expanded ? 'is-expanded' : ''}`.trim()}
@@ -127,6 +312,18 @@ export default function NowPlayingPanel({
             onClick={() => onChangeMode('now-playing')}
           >
             Now playing
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={showLyrics}
+            className="segment"
+            onClick={() => {
+              if (expanded) onToggleExpand();
+              onChangeMode('lyrics');
+            }}
+          >
+            Lyrics
           </button>
           <button
             type="button"
@@ -170,13 +367,14 @@ export default function NowPlayingPanel({
       </div>
 
       <motion.div className="right-panel-scroll" layoutScroll>
-        {/* Single persistent player container: hidden via CSS when viewing Queue or closed so iframe/audio never unmounts */}
+        {/* Single persistent player container: hidden via CSS when viewing Lyrics, Queue, or closed so iframe/audio never unmounts */}
         <div
           className={`np-stage-slot ${showNowPlaying ? '' : 'is-hidden'}`.trim()}
           aria-hidden={!showNowPlaying}
           inert={!showNowPlaying}
         >
           <PersistentPlayerHost
+            ref={playerRef}
             track={track}
             stream={stream}
             loading={loading}
@@ -308,6 +506,16 @@ export default function NowPlayingPanel({
                   );
                 })()}
               </select>
+              {onOpenCredits && (
+                <button
+                  type="button"
+                  onClick={() => onOpenCredits(track)}
+                  className="btn btn-secondary btn-sm"
+                >
+                  <CreditsMiniIcon />
+                  Credits
+                </button>
+              )}
               {openUrl && (
                 <a
                   href={openUrl}
@@ -415,8 +623,22 @@ export default function NowPlayingPanel({
           </div>
         )}
 
+        {showLyrics && (
+          <LyricsPanel
+            active={showLyrics}
+            track={track}
+            stream={stream}
+            positionSeconds={positionSeconds}
+            authToken={authToken}
+          />
+        )}
+
         {showQueue && (
           <div className="queue-section">
+            <div className="visually-hidden" role="status" aria-live="polite">
+              {localAnnouncement || queueAnnouncement}
+            </div>
+
             <div className="queue-head">
               <div>
                 <h2 className="text-sm font-semibold text-paper">Up next</h2>
@@ -436,7 +658,7 @@ export default function NowPlayingPanel({
             </div>
 
             <p className="np-notes-box">
-              Provider embeds control their own playback. Use Next / Previous in the dock or select a queued track below to advance.
+              Drag the grip handle (or use Alt+Arrow Up/Down) to reorder without interrupting playback.
             </p>
 
             {queue.length === 0 ? (
@@ -446,18 +668,48 @@ export default function NowPlayingPanel({
                 </p>
               </div>
             ) : (
-              <ol className="queue-list" aria-label="Playback queue">
+              <ol ref={queueListRef} className="queue-list" aria-label="Playback queue">
                 {queue.map((entry, idx) => {
                   const isCurrent = idx === queueIndex;
                   const item = entry.track;
                   const itemArtists = displayArtists(item.artists);
+                  const isDragging = dragState?.fromIdx === idx;
+                  const isDropTargetBefore =
+                    dragState && dragState.fromIdx !== idx && dragState.overIdx === idx && dragState.overIdx < dragState.fromIdx;
+                  const isDropTargetAfter =
+                    dragState && dragState.fromIdx !== idx && dragState.overIdx === idx && dragState.overIdx > dragState.fromIdx;
+                  const isGrabbed = keyboardGrabIdx === idx;
+
                   return (
                     <motion.li
-                      layout={reduceMotion ? false : 'position'}
+                      layout={reduceMotion || isDragging ? false : 'position'}
                       transition={reduceMotion ? { duration: 0 } : ROW_TRANSITION}
                       key={`${entry.uid}-${getTrackKey(item)}`}
-                      className={`queue-row ${isCurrent ? 'is-current' : ''}`}
+                      data-queue-row-idx={idx}
+                      style={
+                        isDragging && !reduceMotion
+                          ? { transform: `translateY(${Math.max(-160, Math.min(160, dragState.offsetY))}px)`, zIndex: 3 }
+                          : undefined
+                      }
+                      className={`queue-row has-reorder ${isCurrent ? 'is-current' : ''} ${isDragging ? 'is-dragging' : ''} ${isDropTargetBefore ? 'drop-before' : ''} ${isDropTargetAfter ? 'drop-after' : ''} ${isGrabbed ? 'is-grabbed' : ''}`.trim()}
                     >
+                      {onReorderQueue && (
+                        <button
+                          type="button"
+                          className="queue-drag-handle"
+                          aria-label={`Reorder ${item.title} (position ${idx + 1} of ${queue.length})`}
+                          title="Drag to reorder or press Space/Enter then arrows"
+                          aria-pressed={isGrabbed}
+                          disabled={queue.length <= 1}
+                          onPointerDown={(e) => handleDragPointerDown(e, idx)}
+                          onPointerMove={handleDragPointerMove}
+                          onPointerUp={handleDragPointerUp}
+                          onPointerCancel={handleDragPointerCancel}
+                          onKeyDown={(e) => handleHandleKeyDown(e, idx)}
+                        >
+                          <GripIcon />
+                        </button>
+                      )}
                       <TrackArtwork
                         src={item._kind === 'live' ? item.artwork_url : item.cover_art_url}
                         title={item.title}
@@ -479,7 +731,42 @@ export default function NowPlayingPanel({
                           {item._kind === 'live' && item.provider ? ` · ${item.provider}` : ''}
                         </span>
                       </button>
-                      <div className="flex items-center gap-0.5">
+                      <div className="queue-row-actions">
+                        {onReorderQueue && queue.length > 1 && (
+                          <div className="queue-move-btns">
+                            <button
+                              type="button"
+                              className="icon-btn icon-btn-xs"
+                              aria-label={`Move ${item.title} up`}
+                              title="Move up"
+                              disabled={idx === 0}
+                              onClick={() => moveRowBy(idx, -1)}
+                            >
+                              <ChevronMini dir="up" />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn icon-btn-xs"
+                              aria-label={`Move ${item.title} down`}
+                              title="Move down"
+                              disabled={idx === queue.length - 1}
+                              onClick={() => moveRowBy(idx, 1)}
+                            >
+                              <ChevronMini dir="down" />
+                            </button>
+                          </div>
+                        )}
+                        {onOpenCredits && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenCredits(item)}
+                            className="icon-btn icon-btn-sm"
+                            aria-label={`Song credits for ${item.title}`}
+                            title="Song credits"
+                          >
+                            <CreditsMiniIcon />
+                          </button>
+                        )}
                         <LikeButton
                           track={item}
                           authToken={authToken}
@@ -502,6 +789,98 @@ export default function NowPlayingPanel({
                 })}
               </ol>
             )}
+
+            <section className="autoqueue-section" aria-label="Auto-queue suggestions">
+              <div className="autoqueue-head">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted">
+                    Auto-queue suggestions
+                  </h3>
+                  <p className="text-xs text-muted mt-0.5">
+                    Separate from your manual queue. Auto-continue only plays when Repeat is off and your queue ends.
+                  </p>
+                </div>
+                {onToggleAutoContinue && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoContinue}
+                    onClick={onToggleAutoContinue}
+                    className={`autoqueue-toggle ${autoContinue ? 'is-on' : ''}`.trim()}
+                  >
+                    {autoContinue ? 'Auto-continue on' : 'Auto-continue off'}
+                  </button>
+                )}
+              </div>
+
+              {autoQueue.length === 0 ? (
+                <p className="text-xs text-muted py-2">
+                  No additional suggestions right now.
+                </p>
+              ) : (
+                <ul className="autoqueue-list" aria-label="Suggested next tracks">
+                  {autoQueue.map((item) => {
+                    const t = item.track;
+                    if (!t) return null;
+                    const tKey = getTrackKey(t);
+                    const tArtists = displayArtists(t.artists);
+                    const firstReason = item.reasons?.[0]?.label || '';
+                    return (
+                      <li key={tKey} className="autoqueue-row">
+                        <TrackArtwork
+                          src={t._kind === 'live' ? t.artwork_url : t.cover_art_url}
+                          title={t.title}
+                          artists={tArtists}
+                          size={32}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="queue-row-title">{t.title}</p>
+                          <p className="queue-row-sub">
+                            {tArtists}
+                            {firstReason ? ` · ${firstReason}` : ''}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-0.5">
+                          {onPromoteAutoQueue && (
+                            <button
+                              type="button"
+                              className="icon-btn icon-btn-sm"
+                              aria-label={`Add ${t.title} to queue`}
+                              title="Promote to queue"
+                              onClick={() => onPromoteAutoQueue(item)}
+                            >
+                              <ListPlusIcon width={14} height={14} />
+                            </button>
+                          )}
+                          {onOpenCredits && (
+                            <button
+                              type="button"
+                              className="icon-btn icon-btn-sm"
+                              aria-label={`Song credits for ${t.title}`}
+                              title="Song credits"
+                              onClick={() => onOpenCredits(t)}
+                            >
+                              <CreditsMiniIcon />
+                            </button>
+                          )}
+                          {onDismissAutoQueue && (
+                            <button
+                              type="button"
+                              className="icon-btn icon-btn-sm"
+                              aria-label={`Dismiss suggestion ${t.title}`}
+                              title="Dismiss for this session"
+                              onClick={() => onDismissAutoQueue(tKey)}
+                            >
+                              <CloseIcon width={13} height={13} />
+                            </button>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
           </div>
         )}
       </motion.div>

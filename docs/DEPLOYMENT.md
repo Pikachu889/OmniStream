@@ -148,3 +148,44 @@ Update each provider developer console with your deployed **backend** callback U
 - **OAuth Tokens:** Encrypted at rest using AES-256-GCM (`tokenCrypto.js`) and never returned in API responses; deleted immediately on `DELETE /api/auth/:platform`.
 - **Live Provider Metadata:** Cached ephemerally in memory (60s TTL) and not persisted unless a user explicitly imports or saves a track (`Source_Provenance` records origin and attribution). SoundCloud results obtained by scraping are marked `metadata_source: "scrape"`.
 - **User Uploads:** Objects live in a private S3 bucket; audio is served only to the authenticated owner via short-lived stream tickets (`GET /api/uploads/:id/stream`) and deleted from DB and storage on `DELETE /api/uploads/:id`.
+
+---
+
+## 8. Render Production Deployment & New Feature Configuration
+
+### Backend Environment Variables (Names Only — Never Commit Real Values)
+Configure all provider and API credentials exclusively in the Render backend Web Service **Environment** panel (never in `VITE_*` frontend variables, Vercel build envs, or git):
+
+| Variable Name | Requirement | Purpose |
+| --- | --- | --- |
+| `MUSICBRAINZ_CONTACT` | Required for MusicBrainz features | Identifying contact email/URL required for MusicBrainz genre enrichment and track credits (`/api/track-information/:kind/:id/credits`). |
+| `LRCLIB_APP_ID` | Optional | Identifying LRCLIB application ID header (`Lrclib-App-Id`) for text-only synced/plain lyrics lookups. Anonymous documented requests still work when unset. |
+| `LRCLIB_API_KEY` | Conditional (server-type registered LRCLIB app only) | Sent only when configured for a server-type registered LRCLIB app; leave blank for anonymous documented access. |
+| `GENIUS_CLIENT_ACCESS_TOKEN` | Required only for Genius lyrics features | Enables official Genius API `link_only` search fallback and (when `GENIUS_LYRICS_ENABLED=true`) the pinned `genius-lyrics` text fallback. |
+| `GENIUS_CLIENT_SECRET` | Optional (OAuth-reserved) | Unused by the read-only lyrics path; no Genius OAuth token exchange is performed. |
+| `GENIUS_LYRICS_ENABLED` | Optional (default `false`) | Opt-in gate (`true` to enable) for unofficial HTML plain-text lyrics via pinned `genius-lyrics`. Leave `false` to restrict Genius to official API `link_only` results. |
+| `YOUTUBE_API_KEY` | Required for YouTube search & charts | Powers YouTube catalog search, view counts, and per-region current YouTube Music Most Popular charts (`/api/charts`). |
+| `SPOTIFY_CHARTS_ENABLED` | Optional (default `false`) | Opt-in gate (`true` to enable) for Spotify editorial charts via `scripts/spotify_charts.py`. Independent of `SPOTIFY_SCRAPER_ENABLED`. |
+| `SPOTIFY_CHARTS_TIMEOUT_MS` | Optional (default `12000`) | Per-subprocess deadline for Spotify charts (clamped `2000`–`25000` ms). |
+| `SPOTIFY_SCRAPER_PYTHON` | Optional (auto-set in Docker) | Path to the isolated venv Python interpreter (`/opt/spotify-counts-venv/bin/python` in Docker) reused by both Spotify play counts and Spotify editorial charts. |
+
+> **Security Reminder:** Rotate both Genius credentials (`GENIUS_CLIENT_ACCESS_TOKEN` and `GENIUS_CLIENT_SECRET`) in the Genius API Clients dashboard after deployment if they were previously shared privately, then update Render environment settings and redeploy. Never expose any provider credential in `VITE_*` variables.
+
+### Playback Feedback Migration & Data Retention (`db/19_playback_feedback.sql`)
+- `db/19_playback_feedback.sql` is registered in `scripts/migrate-db.js` and adds the additive, idempotent `Playback_Feedback` table (`skipped` / `completed` terminal playback outcomes keyed uniquely by `(user_id, occurrence_id)`).
+- Recommendation scoring (`GET /api/recommendations`) bounds both `Listening_History` and `Playback_Feedback` reads to the most recent **90 days** (`INTERVAL 90 DAY`) with explicit row limits and recency decay.
+- **Retention & Pruning Guidance:** Periodically prune or archive rows older than 90–180 days from `Playback_Feedback` (indexed by `(user_id, created_at)` and `(master_track_id, created_at)`) during off-peak maintenance windows to keep storage bounded on managed MySQL plans. Full lyrics text is never persisted to MySQL, disk, or application logs.
+
+### Running Migrations on Render
+- **Paid Render Web Services:** Set the **Pre-Deploy Command** to `npm run db:migrate` so new migrations (including `db/19_playback_feedback.sql`) apply automatically before traffic cuts over to the new container.
+- **Render Free / Plans Without Pre-Deploy Commands:** Run `npm run db:migrate` from a secure, authorized runner (for example an authenticated CI job or operator workstation with `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, and `DB_SSL=true`) before or immediately alongside deploying the backend release. Do not run `npm run db:reseed` against production.
+
+### Render Health Checks, Port & CORS Wiring
+- **Port:** Render injects `PORT`; the backend binds `process.env.PORT` automatically.
+- **Health Checks:** Point Render's HTTP health check path to `GET /api/health/live` (process liveness) or `GET /api/health` (full MySQL connectivity + storage diagnostics; returns `503` if DB is unreachable).
+- **CORS:** Set `ALLOWED_ORIGINS` to the exact HTTPS frontend origin(s) (comma-separated, no trailing slashes), e.g., `https://omni-stream.live,https://www.omni-stream.live`.
+
+### Repository Scripts & Compatibility Note
+- **Root `package.json` scripts:** `start`, `db:migrate`, `db:reseed`, `db:backfill-genres`, `verify:live`, `test`, `test:api`, `test:client`, `test:dsa`.
+- **Client (`client/package.json`) scripts:** `dev`, `build`, `preview`.
+- Note: There are currently **no** `lint` or `typecheck` scripts configured in either root `package.json` or `client/package.json`.

@@ -19,6 +19,7 @@ const MIGRATIONS = [
   'db/16_email_change.sql',
   'db/17_playback_likes_sync.sql',
   'db/18_listening_history_lookup.sql',
+  'db/19_playback_feedback.sql',
 ];
 
 async function main() {

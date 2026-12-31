@@ -155,12 +155,17 @@ export function restoreQueueEntries(entries = [], currentUid = null) {
   if (queue.length === 0) {
     return { queue: [], queueIndex: -1, activeTrack: null };
   }
-  const matchedIndex = currentUid ? queue.findIndex((entry) => entry.uid === currentUid) : -1;
-  const queueIndex = matchedIndex >= 0 ? matchedIndex : 0;
+  if (!currentUid) {
+    return { queue, queueIndex: -1, activeTrack: null };
+  }
+  const matchedIndex = queue.findIndex((entry) => entry.uid === currentUid);
+  if (matchedIndex < 0) {
+    return { queue, queueIndex: -1, activeTrack: null };
+  }
   return {
     queue,
-    queueIndex,
-    activeTrack: queue[queueIndex].track,
+    queueIndex: matchedIndex,
+    activeTrack: queue[matchedIndex].track,
   };
 }
 
@@ -225,7 +230,262 @@ export function restoreOrderFromBase(activeQueue = [], baseQueue = [], currentUi
   const idx = currentUid ? restored.findIndex((entry) => entry.uid === currentUid) : -1;
   return {
     queue: restored,
-    queueIndex: idx >= 0 ? idx : 0,
+    queueIndex: idx >= 0 ? idx : -1,
+  };
+}
+
+export function reorderQueueEntries(state, fromIndex, toIndex) {
+  const queue = Array.isArray(state?.queue) ? state.queue : [];
+  const queueIndex = typeof state?.queueIndex === 'number' ? state.queueIndex : -1;
+  if (
+    !Number.isInteger(fromIndex) ||
+    !Number.isInteger(toIndex) ||
+    fromIndex < 0 ||
+    fromIndex >= queue.length ||
+    toIndex < 0 ||
+    toIndex >= queue.length ||
+    fromIndex === toIndex
+  ) {
+    return { queue, queueIndex, moved: false };
+  }
+  const currentUid = queueIndex >= 0 && queue[queueIndex] ? queue[queueIndex].uid : (state?.currentUid || null);
+  const nextQueue = [...queue];
+  const [movedEntry] = nextQueue.splice(fromIndex, 1);
+  nextQueue.splice(toIndex, 0, movedEntry);
+  const nextIndex = currentUid ? nextQueue.findIndex((entry) => entry.uid === currentUid) : -1;
+  return {
+    queue: nextQueue,
+    queueIndex: nextIndex,
+    currentUid: nextIndex >= 0 ? currentUid : null,
+    moved: true,
+  };
+}
+
+export function normalizeQueueSnapshot(state) {
+  const queue = Array.isArray(state?.queue) ? state.queue : [];
+  const hasBase = Array.isArray(state?.baseQueue) && state.baseQueue.length > 0;
+  const baseQueue = hasBase ? state.baseQueue : null;
+  let currentUid = typeof state?.currentUid === 'string' && state.currentUid ? state.currentUid : null;
+  let queueIndex = typeof state?.queueIndex === 'number' ? state.queueIndex : -1;
+  if (currentUid) {
+    const matched = queue.findIndex((e) => e?.uid === currentUid);
+    queueIndex = matched;
+    if (matched < 0) currentUid = null;
+  } else if (queueIndex >= 0 && queueIndex < queue.length && queue[queueIndex]?.uid) {
+    currentUid = queue[queueIndex].uid;
+  } else {
+    queueIndex = -1;
+    currentUid = null;
+  }
+  return { queue, baseQueue, currentUid, queueIndex };
+}
+
+export function applyReplaceQueue(tracks = [], startIndex = 0) {
+  const replaced = replaceQueueWithTracks(tracks, startIndex);
+  const currentUid = replaced.queueIndex >= 0 ? replaced.queue[replaced.queueIndex]?.uid || null : null;
+  return {
+    queue: replaced.queue,
+    baseQueue: replaced.queue.length ? [...replaced.queue] : null,
+    currentUid,
+    queueIndex: replaced.queueIndex,
+    activeTrack: replaced.activeTrack,
+  };
+}
+
+export function applyPlayTrackImmediate(track) {
+  if (!track) {
+    return { queue: [], baseQueue: null, currentUid: null, queueIndex: -1, activeTrack: null };
+  }
+  const replaced = replaceQueueWithTracks([track], 0);
+  const currentUid = replaced.queue[0]?.uid || null;
+  return {
+    queue: replaced.queue,
+    baseQueue: null,
+    currentUid,
+    queueIndex: replaced.queueIndex,
+    activeTrack: replaced.activeTrack,
+  };
+}
+
+export function applyEnqueueNext(state, track) {
+  const snap = normalizeQueueSnapshot(state);
+  if (!track) return snap;
+  const entry = createQueueEntry(track);
+  let nextQueue;
+  let nextIndex;
+  if (snap.queue.length === 0 || snap.queueIndex < 0) {
+    nextQueue = [entry, ...snap.queue];
+    nextIndex = -1;
+  } else {
+    const insertAt = Math.min(snap.queueIndex + 1, snap.queue.length);
+    nextQueue = [
+      ...snap.queue.slice(0, insertAt),
+      entry,
+      ...snap.queue.slice(insertAt),
+    ];
+    nextIndex = snap.queueIndex;
+  }
+  const nextBase = snap.baseQueue
+    ? insertIntoBaseQueue(snap.baseQueue, entry, 'next', snap.currentUid)
+    : null;
+  return {
+    queue: nextQueue,
+    baseQueue: nextBase,
+    currentUid: snap.currentUid,
+    queueIndex: nextIndex,
+  };
+}
+
+export function applyEnqueueLast(state, track) {
+  const snap = normalizeQueueSnapshot(state);
+  if (!track) return snap;
+  const entry = createQueueEntry(track);
+  const nextQueue = [...snap.queue, entry];
+  const nextBase = snap.baseQueue
+    ? insertIntoBaseQueue(snap.baseQueue, entry, 'last')
+    : null;
+  return {
+    queue: nextQueue,
+    baseQueue: nextBase,
+    currentUid: snap.currentUid,
+    queueIndex: snap.queueIndex,
+  };
+}
+
+export function applyRemoveQueueEntry(state, uid) {
+  const snap = normalizeQueueSnapshot(state);
+  const idx = snap.queue.findIndex((entry) => entry.uid === uid);
+  if (idx === -1) return snap;
+  const nextQueue = snap.queue.filter((entry) => entry.uid !== uid);
+  const nextBase = snap.baseQueue ? snap.baseQueue.filter((entry) => entry.uid !== uid) : null;
+  if (nextQueue.length === 0) {
+    return { queue: [], baseQueue: null, currentUid: null, queueIndex: -1 };
+  }
+  let nextIndex = snap.queueIndex;
+  let nextCurrentUid = snap.currentUid;
+  if (snap.currentUid) {
+    if (uid === snap.currentUid) {
+      nextIndex = Math.min(idx, nextQueue.length - 1);
+      nextCurrentUid = nextQueue[nextIndex]?.uid || null;
+    } else {
+      nextIndex = nextQueue.findIndex((entry) => entry.uid === snap.currentUid);
+      if (nextIndex < 0) nextCurrentUid = null;
+    }
+  } else {
+    nextIndex = -1;
+    nextCurrentUid = null;
+  }
+  return {
+    queue: nextQueue,
+    baseQueue: nextBase && nextBase.length > 0 ? nextBase : null,
+    currentUid: nextCurrentUid,
+    queueIndex: nextIndex,
+  };
+}
+
+export function applyClearUpcoming(state) {
+  const snap = normalizeQueueSnapshot(state);
+  if (snap.queueIndex < 0 || snap.queueIndex >= snap.queue.length) {
+    return { queue: [], baseQueue: null, currentUid: null, queueIndex: -1 };
+  }
+  const current = snap.queue[snap.queueIndex];
+  return {
+    queue: [current],
+    baseQueue: [current],
+    currentUid: current.uid,
+    queueIndex: 0,
+  };
+}
+
+export function applyReorderQueue(state, fromIndex, toIndex) {
+  const snap = normalizeQueueSnapshot(state);
+  const reordered = reorderQueueEntries(snap, fromIndex, toIndex);
+  if (!reordered.moved) {
+    return { ...snap, moved: false };
+  }
+  let nextBase = snap.baseQueue ? [...snap.baseQueue] : null;
+  if (nextBase) {
+    const movedEntry = reordered.queue[toIndex];
+    const baseFrom = nextBase.findIndex((entry) => entry?.uid === movedEntry?.uid);
+    if (baseFrom >= 0) {
+      nextBase.splice(baseFrom, 1);
+      const nextNeighborUid = reordered.queue[toIndex + 1]?.uid || null;
+      const prevNeighborUid = toIndex > 0 ? reordered.queue[toIndex - 1]?.uid || null : null;
+      if (nextNeighborUid) {
+        const neighborIdx = nextBase.findIndex((entry) => entry?.uid === nextNeighborUid);
+        if (neighborIdx >= 0) {
+          nextBase.splice(neighborIdx, 0, movedEntry);
+        } else {
+          nextBase.push(movedEntry);
+        }
+      } else if (prevNeighborUid) {
+        const prevIdx = nextBase.findIndex((entry) => entry?.uid === prevNeighborUid);
+        if (prevIdx >= 0) {
+          nextBase.splice(prevIdx + 1, 0, movedEntry);
+        } else {
+          nextBase.push(movedEntry);
+        }
+      } else {
+        nextBase.unshift(movedEntry);
+      }
+    }
+  }
+  return {
+    queue: reordered.queue,
+    baseQueue: nextBase,
+    currentUid: reordered.currentUid,
+    queueIndex: reordered.queueIndex,
+    moved: true,
+  };
+}
+
+export function applyToggleShuffle(state, nextShuffle, randomFn = Math.random) {
+  const snap = normalizeQueueSnapshot(state);
+  if (nextShuffle) {
+    const savedBase = [...snap.queue];
+    const shuffled = shuffleQueueEntries({ queue: snap.queue, queueIndex: snap.queueIndex }, randomFn);
+    const nextIndex = snap.currentUid ? shuffled.queue.findIndex((e) => e.uid === snap.currentUid) : -1;
+    return {
+      queue: shuffled.queue,
+      baseQueue: savedBase.length > 0 ? savedBase : null,
+      currentUid: nextIndex >= 0 ? snap.currentUid : null,
+      queueIndex: nextIndex,
+    };
+  }
+  if (snap.baseQueue && snap.baseQueue.length > 0) {
+    const restored = restoreOrderFromBase(snap.queue, snap.baseQueue, snap.currentUid);
+    const nextIndex = snap.currentUid ? restored.queue.findIndex((e) => e.uid === snap.currentUid) : -1;
+    return {
+      queue: restored.queue,
+      baseQueue: null,
+      currentUid: nextIndex >= 0 ? snap.currentUid : null,
+      queueIndex: nextIndex,
+    };
+  }
+  return {
+    ...snap,
+    baseQueue: null,
+  };
+}
+
+export function applyStepQueue(state, delta, options = {}) {
+  const snap = normalizeQueueSnapshot(state);
+  const target = stepQueueWithOptions({ queue: snap.queue, queueIndex: snap.queueIndex }, delta, options);
+  if (!target) return null;
+  const currentUid = target.queueIndex >= 0 && target.queue[target.queueIndex]
+    ? target.queue[target.queueIndex].uid
+    : null;
+  const survivingUids = new Set(target.queue.map((e) => e.uid));
+  const nextBase = snap.baseQueue
+    ? snap.baseQueue.filter((e) => survivingUids.has(e.uid))
+    : null;
+  return {
+    queue: target.queue,
+    baseQueue: nextBase && nextBase.length > 0 ? nextBase : null,
+    currentUid,
+    queueIndex: target.queueIndex,
+    track: target.track,
+    repeated: Boolean(target.repeated),
   };
 }
 

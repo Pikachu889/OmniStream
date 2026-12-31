@@ -2,7 +2,10 @@ import { sanitizeSessionUrl } from './playbackSession.js';
 
 export const QUALIFIED_LISTEN_MIN_SECONDS = 30;
 export const QUALIFIED_LISTEN_MIN_RATIO = 0.9;
+export const FEEDBACK_SKIP_MIN_SECONDS = 5;
+export const FEEDBACK_COMPLETE_MIN_RATIO = 0.85;
 const MAX_PROGRESS_STEP_SECONDS = 5;
+const FULL_MODE_PLATFORMS = new Set(['Local_Upload', 'Spotify', 'YouTube', 'SoundCloud']);
 
 export function generateOccurrenceId() {
   if (typeof globalThis !== 'undefined' && globalThis.crypto?.randomUUID) {
@@ -43,6 +46,8 @@ export function createOccurrenceState({
   track = null,
   stream = null,
   isPreview = false,
+  sourceFallback = false,
+  feedbackSent = false,
 } = {}) {
   return {
     occurrenceId,
@@ -50,7 +55,10 @@ export function createOccurrenceState({
     lastPositionSeconds: null,
     submitted: false,
     submitting: false,
+    feedbackSent: Boolean(feedbackSent),
+    feedbackSubmitting: false,
     isPreview: Boolean(isPreview),
+    sourceFallback: Boolean(sourceFallback),
     masterTrackId: track?.master_track_id != null ? Number(track.master_track_id) : null,
     sourceUsed: stream?.platform || track?.provider || '',
     externalId: stream?.external_track_id || track?.external_id || '',
@@ -58,6 +66,58 @@ export function createOccurrenceState({
     trackArtists: Array.isArray(track?.artists) ? track.artists.join(', ') : (track?.artists || ''),
     artworkUrl: sanitizeSessionUrl(track?._kind === 'live' ? track?.artwork_url : track?.cover_art_url) || '',
     durationSeconds: getKnownTrackDurationSeconds(track),
+  };
+}
+
+export function canSendFeedback(occ) {
+  if (!occ?.occurrenceId) return false;
+  if (occ.feedbackSent || occ.feedbackSubmitting) return false;
+  if (occ.isPreview || occ.sourceFallback) return false;
+  const sourceUsed = String(occ.sourceUsed || '');
+  if (!FULL_MODE_PLATFORMS.has(sourceUsed)) return false;
+  const measured = Number(occ.measuredSeconds);
+  return Number.isFinite(measured) && measured > 0;
+}
+
+export function isCompletionFeedback(occ, durationSeconds = 0) {
+  if (!canSendFeedback(occ)) return false;
+  const dur = Number(durationSeconds) || Number(occ.durationSeconds) || 0;
+  if (!Number.isFinite(dur) || dur <= 0) return false;
+  const measured = Number(occ.measuredSeconds) || 0;
+  const threshold = Math.min(dur * FEEDBACK_COMPLETE_MIN_RATIO, Math.max(dur - 5, dur * 0.8));
+  return measured >= threshold;
+}
+
+export function shouldSendSkipFeedback(occ, durationSeconds = 0) {
+  if (!canSendFeedback(occ)) return false;
+  const measured = Number(occ.measuredSeconds) || 0;
+  if (measured < FEEDBACK_SKIP_MIN_SECONDS) return false;
+  const dur = Number(durationSeconds) || Number(occ.durationSeconds) || 0;
+  if (Number.isFinite(dur) && dur > 0 && isCompletionFeedback(occ, dur)) return false;
+  return true;
+}
+
+export function buildFeedbackPayload(occ, outcome, track, stream) {
+  if (!occ?.occurrenceId) return null;
+  if (outcome !== 'skipped' && outcome !== 'completed') return null;
+  if (!canSendFeedback(occ)) return null;
+  const sourceUsed = stream?.platform || occ.sourceUsed || track?.provider || '';
+  if (!FULL_MODE_PLATFORMS.has(sourceUsed)) return null;
+  const masterTrackId = track?.master_track_id != null
+    ? Number(track.master_track_id)
+    : occ.masterTrackId;
+  const externalId = stream?.external_track_id || track?.external_id || occ.externalId || undefined;
+  if (masterTrackId == null && !externalId) return null;
+  const durationSeconds = getKnownTrackDurationSeconds(track, occ.durationSeconds);
+
+  return {
+    occurrence_id: occ.occurrenceId,
+    outcome,
+    source_used: sourceUsed,
+    ...(masterTrackId != null && Number.isInteger(masterTrackId) ? { master_track_id: masterTrackId } : {}),
+    ...(externalId ? { external_id: String(externalId) } : {}),
+    measured_seconds: Math.max(1, Math.round(Number(occ.measuredSeconds) || 0)),
+    duration_seconds: Math.max(0, Math.round(Number(durationSeconds) || 0)),
   };
 }
 

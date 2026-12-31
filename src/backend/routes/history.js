@@ -5,8 +5,56 @@ const { getProviderAdapter, normalizeArtworkUrl } = require('../providers');
 const { getTrackPlayCounts } = require('../services/playStatsService');
 
 const router = express.Router();
+
+function createFeedbackRateLimiter({ windowMs = 60_000, max = 60 } = {}) {
+  const hits = new Map();
+  let lastCleanupAt = 0;
+
+  return function feedbackRateLimitMiddleware(req, res, next) {
+    const rawMax = process.env.RATE_LIMIT_MAX;
+    const configuredMax = rawMax ? Number(rawMax) : NaN;
+    const maxAllowed = Number.isFinite(configuredMax)
+      ? (configuredMax <= 0 ? configuredMax : Math.min(configuredMax, max))
+      : max;
+    if (maxAllowed <= 0) return next();
+
+    const key = req.ip || req.socket?.remoteAddress || 'unknown';
+    const now = Date.now();
+    if (now - lastCleanupAt >= windowMs) {
+      for (const [client, entry] of hits) {
+        if (now >= entry.resetAt) hits.delete(client);
+      }
+      lastCleanupAt = now;
+    }
+
+    let entry = hits.get(key);
+    if (!entry || now >= entry.resetAt) {
+      entry = { count: 0, resetAt: now + windowMs };
+      hits.set(key, entry);
+    }
+
+    entry.count += 1;
+    const remaining = Math.max(maxAllowed - entry.count, 0);
+    res.setHeader('X-RateLimit-Limit', String(maxAllowed));
+    res.setHeader('X-RateLimit-Remaining', String(remaining));
+
+    if (entry.count > maxAllowed) {
+      const retryAfter = Math.max(Math.ceil((entry.resetAt - now) / 1000), 1);
+      res.setHeader('Retry-After', String(retryAfter));
+      return res.status(429).json({
+        error: 'Too many requests; please try again later',
+        retry_after_seconds: retryAfter,
+      });
+    }
+
+    return next();
+  };
+}
+
+const feedbackRateLimiter = createFeedbackRateLimiter({ windowMs: 60_000, max: 60 });
 const PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload']);
 const LIVE_PROVIDERS = new Set(['Spotify', 'YouTube', 'SoundCloud']);
+const FEEDBACK_OUTCOMES = new Set(['skipped', 'completed']);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 async function verifyLiveOfficialSource(platform, externalId, canonicalUrl = null) {
@@ -321,6 +369,217 @@ router.get('/recent', requireAuth, async (req, res, next) => {
     return res.json({
       tracks: recent,
       stats: { ...(statsRows[0] || { total_plays: 0, total_minutes: 0 }), top_genre: genreRows[0]?.top_genre || null },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+function feedbackMatchesExisting(existing, incoming) {
+  return (
+    String(existing.outcome) === incoming.outcome
+    && String(existing.source_used) === incoming.sourceUsed
+    && (existing.master_track_id ?? null) === (incoming.masterTrackId ?? null)
+    && (existing.external_id ?? null) === (incoming.externalId ?? null)
+  );
+}
+
+router.post('/feedback', requireAuth, feedbackRateLimiter, async (req, res, next) => {
+  try {
+    const rawOccurrenceId = req.body?.occurrence_id;
+    const occurrenceId = typeof rawOccurrenceId === 'string' ? rawOccurrenceId.trim().toLowerCase() : '';
+    if (!UUID_RE.test(occurrenceId)) {
+      return res.status(400).json({ error: 'occurrence_id must be a valid UUID' });
+    }
+
+    const outcome = typeof req.body?.outcome === 'string' ? req.body.outcome.trim().toLowerCase() : '';
+    if (!FEEDBACK_OUTCOMES.has(outcome)) {
+      return res.status(400).json({ error: 'outcome must be skipped or completed' });
+    }
+
+    const sourceUsed = typeof req.body?.source_used === 'string' ? req.body.source_used.trim() : '';
+    if (!PLATFORMS.has(sourceUsed)) {
+      return res.status(400).json({ error: 'Valid source_used is required' });
+    }
+
+    const rawMeasured = req.body?.measured_seconds;
+    const rawDuration = req.body?.duration_seconds;
+    if (
+      rawMeasured === undefined || rawMeasured === null || rawMeasured === '' || typeof rawMeasured === 'boolean'
+      || rawDuration === undefined || rawDuration === null || rawDuration === '' || typeof rawDuration === 'boolean'
+    ) {
+      return res.status(400).json({ error: 'measured_seconds and duration_seconds are required numbers' });
+    }
+    const measuredNum = Number(rawMeasured);
+    const durationNum = Number(rawDuration);
+    if (
+      !Number.isFinite(measuredNum) || measuredNum < 0 || measuredNum > 86400
+      || !Number.isFinite(durationNum) || durationNum < 0 || durationNum > 86400
+    ) {
+      return res.status(400).json({ error: 'measured_seconds and duration_seconds must be between 0 and 86400' });
+    }
+    const measuredSeconds = Math.round(measuredNum);
+    const durationSeconds = Math.round(durationNum);
+
+    const rawMasterTrackId = req.body?.master_track_id;
+    let masterTrackId = null;
+    if (rawMasterTrackId !== undefined && rawMasterTrackId !== null && rawMasterTrackId !== '') {
+      const parsedId = Number(rawMasterTrackId);
+      if (!Number.isInteger(parsedId) || parsedId <= 0) {
+        return res.status(400).json({ error: 'master_track_id must be a positive integer or null' });
+      }
+      masterTrackId = parsedId;
+    }
+
+    const rawExternalId = req.body?.external_id;
+    let externalId = null;
+    if (rawExternalId !== undefined && rawExternalId !== null && rawExternalId !== '') {
+      if (typeof rawExternalId !== 'string' || rawExternalId.trim().length > 255) {
+        return res.status(400).json({ error: 'external_id must be a string up to 255 characters' });
+      }
+      externalId = rawExternalId.trim();
+    }
+
+    if (sourceUsed === 'Local_Upload' && masterTrackId == null) {
+      return res.status(400).json({ error: 'master_track_id is required for Local_Upload feedback' });
+    }
+    if (masterTrackId == null && !externalId) {
+      return res.status(400).json({ error: 'external_id is required when master_track_id is null' });
+    }
+
+    // Authorize exact track visibility & source before idempotency/insert
+    if (masterTrackId != null) {
+      const trackRows = await db.query(
+        `SELECT mt.master_track_id, mt.status, mt.is_demo,
+                (SELECT MAX(lu.owner_id) FROM Local_Uploads lu WHERE lu.master_track_id = mt.master_track_id) AS local_upload_owner_id
+         FROM Master_Tracks mt
+         WHERE mt.master_track_id = ?
+         LIMIT 1`,
+        [masterTrackId]
+      );
+      const track = trackRows[0];
+      if (!track || track.status !== 'Active' || Boolean(track.is_demo)) {
+        return res.status(404).json({ error: 'Playable track not found' });
+      }
+      if (track.local_upload_owner_id != null && Number(track.local_upload_owner_id) !== Number(req.user.user_id)) {
+        return res.status(404).json({ error: 'Playable track not found' });
+      }
+
+      if (sourceUsed === 'Local_Upload') {
+        if (track.local_upload_owner_id == null || Number(track.local_upload_owner_id) !== Number(req.user.user_id)) {
+          return res.status(404).json({ error: 'Local upload source not found for user' });
+        }
+      } else {
+        const srcRows = await db.query(
+          `SELECT external_track_id
+           FROM Platform_Sources
+           WHERE master_track_id = ? AND platform = ? AND is_available = TRUE`,
+          [masterTrackId, sourceUsed]
+        );
+        if (!srcRows.length) {
+          return res.status(404).json({ error: 'Playable source mismatch for track' });
+        }
+        if (externalId && !srcRows.some((r) => String(r.external_track_id) === externalId)) {
+          return res.status(404).json({ error: 'External track ID mismatch for source' });
+        }
+      }
+    } else {
+      const historyRows = await db.query(
+        `SELECT 1
+         FROM Listening_History
+         WHERE user_id = ? AND occurrence_id = ? AND source_used = ? AND external_id = ?
+         LIMIT 1`,
+        [req.user.user_id, occurrenceId, sourceUsed, externalId]
+      );
+      if (!historyRows.length) {
+        const verified = await verifyLiveOfficialSource(sourceUsed, externalId, req.body?.canonical_url);
+        if (!verified) {
+          return res.status(404).json({ error: 'Playable live source could not be verified' });
+        }
+      }
+    }
+
+    const incoming = {
+      outcome,
+      sourceUsed,
+      masterTrackId,
+      externalId,
+    };
+
+    const existingRows = await db.query(
+      `SELECT feedback_id, occurrence_id, outcome, source_used, master_track_id, external_id
+       FROM Playback_Feedback
+       WHERE user_id = ? AND occurrence_id = ?
+       LIMIT 1`,
+      [req.user.user_id, occurrenceId]
+    );
+
+    if (existingRows.length) {
+      const existing = existingRows[0];
+      if (feedbackMatchesExisting(existing, incoming)) {
+        return res.status(200).json({
+          feedback_id: existing.feedback_id,
+          occurrence_id: existing.occurrence_id,
+          outcome: existing.outcome,
+          deduplicated: true,
+        });
+      }
+      return res.status(409).json({
+        error: 'Conflicting playback feedback already recorded for this occurrence',
+        code: 'FEEDBACK_CONFLICT',
+      });
+    }
+
+    let insertResult;
+    try {
+      insertResult = await db.query(
+        `INSERT INTO Playback_Feedback
+           (user_id, occurrence_id, outcome, source_used, master_track_id, external_id, measured_seconds, duration_seconds)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          req.user.user_id,
+          occurrenceId,
+          outcome,
+          sourceUsed,
+          masterTrackId,
+          externalId,
+          measuredSeconds,
+          durationSeconds,
+        ]
+      );
+    } catch (insertErr) {
+      if (insertErr?.code === 'ER_DUP_ENTRY') {
+        const dupRows = await db.query(
+          `SELECT feedback_id, occurrence_id, outcome, source_used, master_track_id, external_id
+           FROM Playback_Feedback
+           WHERE user_id = ? AND occurrence_id = ?
+           LIMIT 1`,
+          [req.user.user_id, occurrenceId]
+        );
+        if (dupRows.length) {
+          const existing = dupRows[0];
+          if (feedbackMatchesExisting(existing, incoming)) {
+            return res.status(200).json({
+              feedback_id: existing.feedback_id,
+              occurrence_id: existing.occurrence_id,
+              outcome: existing.outcome,
+              deduplicated: true,
+            });
+          }
+          return res.status(409).json({
+            error: 'Conflicting playback feedback already recorded for this occurrence',
+            code: 'FEEDBACK_CONFLICT',
+          });
+        }
+      }
+      throw insertErr;
+    }
+
+    return res.status(201).json({
+      feedback_id: insertResult.insertId,
+      occurrence_id: occurrenceId,
+      outcome,
+      deduplicated: false,
     });
   } catch (err) {
     next(err);

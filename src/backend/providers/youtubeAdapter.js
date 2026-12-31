@@ -691,6 +691,66 @@ async function fetchVideoViewCounts(videoIds = [], options = {}) {
   return results;
 }
 
+async function fetchMusicChart(regionCode, options = {}) {
+  const cleanRegion = String(regionCode || '').trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(cleanRegion)) {
+    throw new ProviderError(400, PROVIDER, 'INVALID_REGION', 'Invalid YouTube chart region code');
+  }
+
+  const apiKey = getApiKey();
+  if (!apiKey && !options.accessToken) {
+    throw new ProviderError(503, PROVIDER, 'NOT_CONFIGURED', 'YouTube API key is not configured');
+  }
+
+  const safeLimit = Math.min(Math.max(Number(options.limit) || 50, 1), 50);
+  const params = new URLSearchParams({
+    part: 'snippet,contentDetails,status,statistics',
+    chart: 'mostPopular',
+    videoCategoryId: '10',
+    regionCode: cleanRegion,
+    maxResults: String(safeLimit),
+  });
+  if (apiKey) params.set('key', apiKey);
+
+  const headers = options.accessToken ? { Authorization: `Bearer ${options.accessToken}` } : {};
+  const data = await requestProviderJson(
+    `https://www.googleapis.com/youtube/v3/videos?${params.toString()}`,
+    {
+      headers,
+      signal: options.signal,
+      timeoutMs: LIST_TIMEOUT_MS,
+      operation: 'youtube.videos.list',
+    },
+    PROVIDER
+  );
+
+  const asOf = new Date().toISOString();
+  const items = [];
+  for (const video of (data.items || []).slice(0, safeLimit)) {
+    if (!video || !video.id) continue;
+    const track = {
+      _kind: 'live',
+      ...normalizeYouTubeVideoItem(video),
+    };
+    const entry = {
+      rank: items.length + 1,
+      track,
+    };
+    const rawViews = video?.statistics?.viewCount;
+    if (rawViews != null && /^\d+$/.test(String(rawViews).trim())) {
+      entry.counts = { views: String(rawViews).trim() };
+    }
+    items.push(entry);
+  }
+
+  return {
+    title: `YouTube Music — Most Popular (${cleanRegion})`,
+    sourceUrl: 'https://charts.youtube.com/',
+    asOf,
+    items,
+  };
+}
+
 async function listUserPlaylists(accessToken, cursor = '') {
   const params = new URLSearchParams({
     part: 'snippet,contentDetails',
@@ -977,5 +1037,6 @@ module.exports = {
   getPlaylistMetadata,
   fetchPlaylistTracksPage,
   fetchVideoViewCounts,
+  fetchMusicChart,
   exportPlaylistTracks,
 };

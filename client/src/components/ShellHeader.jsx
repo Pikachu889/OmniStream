@@ -21,6 +21,7 @@ export default function ShellHeader({
   onSelectSearchTrack,
   onPlayNext,
   onAddToQueue,
+  onOpenCredits,
   onRequestAddToPlaylist,
   onSaveToLibrary,
   onSubmitSearch,
@@ -110,6 +111,7 @@ export default function ShellHeader({
           onSelectTrack={onSelectSearchTrack}
           onPlayNext={onPlayNext}
           onAddToQueue={onAddToQueue}
+          onOpenCredits={onOpenCredits}
           onRequestAddToPlaylist={onRequestAddToPlaylist}
           onSaveToLibrary={onSaveToLibrary}
           onSubmitSearch={onSubmitSearch}
@@ -135,6 +137,18 @@ export default function ShellHeader({
           </button>
         )}
         <div className="header-links">
+          <button
+            type="button"
+            onClick={() => onNavigate('charts')}
+            className="header-text-btn"
+            aria-current={activeView === 'charts' ? 'page' : undefined}
+            aria-label="Open charts"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />
+            </svg>
+            <span>Charts</span>
+          </button>
           <button
             type="button"
             onClick={onOpenBlend}

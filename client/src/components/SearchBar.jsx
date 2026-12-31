@@ -73,6 +73,7 @@ export default function SearchBar({
   onSelectTrack,
   onPlayNext,
   onAddToQueue,
+  onOpenCredits,
   onRequestAddToPlaylist,
   onSaveToLibrary,
   onSubmitSearch,
@@ -577,6 +578,20 @@ export default function SearchBar({
                       >
                         <ListPlusIcon width={14} height={14} />
                       </button>
+                      {onOpenCredits && (
+                        <button
+                          type="button"
+                          onClick={() => runTrackAction(onOpenCredits, track)}
+                          className="icon-btn icon-btn-sm result-action-btn"
+                          aria-label={`Song credits for ${track.title}`}
+                          title="Song credits"
+                        >
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <circle cx="12" cy="12" r="9" />
+                            <path d="M12 11v5M12 8h.01" />
+                          </svg>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

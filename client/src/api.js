@@ -620,3 +620,52 @@ export function createStreamTicket(uploadId, token) {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
 }
+
+export function fetchTrackCredits(kind, id, token = '', signal) {
+  return request(
+    `/api/track-information/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/credits`,
+    {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      ...(signal ? { signal } : {}),
+    }
+  );
+}
+
+export function fetchTrackLyrics(kind, id, token = '', signal) {
+  return request(
+    `/api/track-information/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/lyrics`,
+    {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      ...(signal ? { signal } : {}),
+    }
+  );
+}
+
+export function recordPlaybackFeedback(payload, token, options = {}) {
+  return request('/api/history/feedback', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(payload),
+    ...(options?.signal ? { signal: options.signal } : {}),
+    ...(options?.keepalive ? { keepalive: true } : {}),
+  });
+}
+
+export function fetchRecommendations(limit = 12, token = '', signal) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 12, 1), 30);
+  return request(`/api/recommendations?limit=${encodeURIComponent(safeLimit)}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function fetchCharts({ region = 'US', timeframe = 'current' } = {}, token = '', signal) {
+  const params = new URLSearchParams({
+    region: String(region || 'US'),
+    timeframe: String(timeframe || 'current'),
+  });
+  return request(`/api/charts?${params.toString()}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    ...(signal ? { signal } : {}),
+  });
+}

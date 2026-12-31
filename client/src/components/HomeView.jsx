@@ -43,6 +43,12 @@ export default function HomeView({
   onPlayTrack,
   onPlayNext,
   onAddToQueue,
+  onOpenCredits,
+  onOpenCharts,
+  recommendations = null,
+  recommendationsLoading = false,
+  recommendationsError = '',
+  onRefreshRecommendations,
   onSelectPlaylist,
   onSelectArtist,
   onNavigateLibrary,
@@ -163,6 +169,11 @@ export default function HomeView({
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
+          {onOpenCharts && (
+            <button type="button" onClick={onOpenCharts} className="btn btn-secondary btn-sm">
+              Charts
+            </button>
+          )}
           <button type="button" onClick={onOpenUpload} className="btn btn-secondary btn-sm">
             <UploadIcon width={14} height={14} />
             Upload audio
@@ -256,6 +267,166 @@ export default function HomeView({
         </div>
       )}
 
+      {tab === 'all' && (recommendationsLoading || recommendationsError || (recommendations?.shelves?.length > 0)) && (
+        <section className="section-block" aria-labelledby="home-recommendations-title">
+          <div className="section-head">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 id="home-recommendations-title" className="section-title">
+                  {recommendations?.mode === 'personalized' ? 'For you' : 'Popular & starter picks'}
+                </h2>
+                {recommendations?.mode && (
+                  <span className={`badge ${recommendations.mode === 'personalized' ? 'badge-signal' : 'badge-muted'}`}>
+                    {recommendations.mode === 'personalized' ? 'Personalized' : 'Starter picks'}
+                  </span>
+                )}
+              </div>
+              {recommendations?.mode === 'cold_start' && (
+                <p className="text-xs text-muted mt-0.5">
+                  Listen to or like a few tracks to personalize these shelves.
+                </p>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {onOpenCharts && (
+                <button type="button" onClick={onOpenCharts} className="section-link">
+                  View charts
+                </button>
+              )}
+              {onRefreshRecommendations && (
+                <button
+                  type="button"
+                  onClick={onRefreshRecommendations}
+                  disabled={recommendationsLoading}
+                  className="icon-btn icon-btn-sm"
+                  aria-label="Refresh recommendations"
+                  title="Refresh recommendations"
+                >
+                  <RefreshIcon width={14} height={14} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {recommendationsLoading && !(recommendations?.shelves?.length > 0) && (
+            <div className="state-block" role="status" aria-live="polite">
+              <span className="spinner" aria-hidden="true" />
+              <p className="state-text">Loading recommendations…</p>
+            </div>
+          )}
+
+          {!recommendationsLoading && recommendationsError && !(recommendations?.shelves?.length > 0) && (
+            <div className="alert alert-info flex flex-wrap items-center justify-between gap-2" role="status">
+              <span>{recommendationsError}</span>
+              {onRefreshRecommendations && (
+                <button type="button" onClick={onRefreshRecommendations} className="btn btn-secondary btn-sm">
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
+
+          {(recommendations?.shelves || []).map((shelf) => {
+            const shelfItems = Array.isArray(shelf.items) ? shelf.items : [];
+            if (shelfItems.length === 0) return null;
+            return (
+              <div key={shelf.id || shelf.title} className="rec-shelf">
+                <div className="rec-shelf-head">
+                  <h3 className="text-sm font-bold text-paper">{shelf.title}</h3>
+                  {shelf.subtitle && (
+                    <p className="text-xs text-muted">{shelf.subtitle}</p>
+                  )}
+                </div>
+                <div className="media-grid">
+                  {shelfItems.map((entry, idx) => {
+                    const recTrack = entry?.track;
+                    if (!recTrack) return null;
+                    const normalized = {
+                      ...recTrack,
+                      _kind: recTrack._kind || (recTrack.master_track_id != null ? 'local' : 'live'),
+                      artists: Array.isArray(recTrack.artists) ? recTrack.artists.join(', ') : recTrack.artists,
+                    };
+                    const artSrc = normalized._kind === 'live' ? normalized.artwork_url : normalized.cover_art_url;
+                    const reasons = Array.isArray(entry.reasons) ? entry.reasons : [];
+                    return (
+                      <article
+                        key={`${shelf.id}:${normalized.master_track_id || normalized.external_id || normalized.title}:${idx}`}
+                        className="media-card"
+                      >
+                        <div className="media-card-art">
+                          <TrackArtwork
+                            src={artSrc}
+                            title={normalized.title}
+                            artists={normalized.artists}
+                            size={160}
+                          />
+                          <button
+                            type="button"
+                            className="card-play-fab"
+                            onClick={() => onPlayTrack(normalized)}
+                            aria-label={`Play ${normalized.title}`}
+                            title="Play"
+                          >
+                            <PlayIcon width={16} height={16} />
+                          </button>
+                        </div>
+                        <div className="flex items-start justify-between gap-1 min-w-0">
+                          <div className="min-w-0">
+                            <h4 className="media-card-title">{normalized.title}</h4>
+                            <p className="media-card-sub">{normalized.artists || 'Unknown artist'}</p>
+                          </div>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <LikeButton
+                              track={normalized}
+                              authToken={token}
+                              onRequireAuth={onOpenAuth}
+                              onError={onLikeError}
+                              size={14}
+                            />
+                            <ContextMenu
+                              label={`More actions for ${normalized.title}`}
+                              items={[
+                                {
+                                  id: 'play-next',
+                                  label: 'Play next',
+                                  icon: <QueueIcon width={14} height={14} />,
+                                  onSelect: () => onPlayNext(normalized),
+                                },
+                                {
+                                  id: 'add-queue',
+                                  label: 'Add to queue',
+                                  icon: <ListPlusIcon width={14} height={14} />,
+                                  onSelect: () => onAddToQueue(normalized),
+                                },
+                                ...(onOpenCredits ? [{
+                                  id: 'credits',
+                                  label: 'Song credits',
+                                  icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></svg>,
+                                  onSelect: () => onOpenCredits(normalized),
+                                }] : []),
+                              ]}
+                            />
+                          </div>
+                        </div>
+                        {reasons.length > 0 && (
+                          <div className="rec-reason-row">
+                            {reasons.slice(0, 2).map((reason, rIdx) => (
+                              <span key={`${reason.kind || 'reason'}:${rIdx}`} className="badge badge-muted">
+                                {reason.label}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </section>
+      )}
+
       {showLive && starterTracks.length > 0 && (
         <section className="section-block" aria-labelledby="home-starters-title">
           <div className="section-head">
@@ -323,6 +494,12 @@ export default function HomeView({
                             icon: <ListPlusIcon width={14} height={14} />,
                             onSelect: () => onAddToQueue(firstLive),
                           },
+                          ...(onOpenCredits ? [{
+                            id: 'credits',
+                            label: 'Song credits',
+                            icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></svg>,
+                            onSelect: () => onOpenCredits(firstLive),
+                          }] : []),
                         ]}
                       />
                     </div>
@@ -584,6 +761,12 @@ export default function HomeView({
                           icon: <ListPlusIcon width={14} height={14} />,
                           onSelect: () => onAddToQueue(track),
                         },
+                        ...(onOpenCredits ? [{
+                          id: 'credits',
+                          label: 'Song credits',
+                          icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></svg>,
+                          onSelect: () => onOpenCredits(track),
+                        }] : []),
                       ]}
                     />
                   </div>
