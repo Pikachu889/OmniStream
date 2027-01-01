@@ -1,7 +1,8 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { providerLabel } from './ui/ProviderMark';
 import SignalLoader from './ui/SignalLoader';
 import { AlertIcon, MusicIcon } from './ui/Icons';
+import { createAdapterFence } from '../lib/playbackStateMachine';
 
 let spotifyApiPromise;
 let youtubeApiPromise;
@@ -62,8 +63,6 @@ function loadYouTubeIframeApi() {
 
 function startSpotifyPlayback(controller) {
   if (!controller) return;
-  // Spotify IFrame API exposes play(), pause(), resume(), togglePlay(), loadUri().
-  // Resume first for an existing controller; play() is sufficient for a fresh URI.
   if (typeof controller.resume === 'function') {
     controller.resume();
   } else if (typeof controller.play === 'function') {
@@ -99,23 +98,46 @@ function LocalAudio({
   isPlaying,
   volume = 1,
   muted = false,
+  volumeSyncToken = 0,
   initialSeekSeconds = null,
   onSeekApplied,
   replayToken = 0,
-  playbackIdentity,
-  sourceGeneration = 0,
+  resyncToken = 0,
+  fence,
   stopSignal = 0,
   onEnded,
   onPlaybackStateChange,
   onAutoplayBlocked,
   onProgress,
+  onStatusChange,
+  onMuteState,
 }) {
   const audioRef = useRef(null);
   const seekAppliedRef = useRef(false);
   const endedRef = useRef(false);
+  const readyRef = useRef(false);
   const lastReplayRef = useRef(replayToken);
-  const handlersRef = useRef({ onEnded, onPlaybackStateChange, onAutoplayBlocked, onProgress, onSeekApplied, playbackIdentity, sourceGeneration });
-  handlersRef.current = { onEnded, onPlaybackStateChange, onAutoplayBlocked, onProgress, onSeekApplied, playbackIdentity, sourceGeneration };
+  const lastResyncRef = useRef(resyncToken);
+  const handlersRef = useRef({
+    onEnded,
+    onPlaybackStateChange,
+    onAutoplayBlocked,
+    onProgress,
+    onSeekApplied,
+    onStatusChange,
+    onMuteState,
+    fence,
+  });
+  handlersRef.current = {
+    onEnded,
+    onPlaybackStateChange,
+    onAutoplayBlocked,
+    onProgress,
+    onSeekApplied,
+    onStatusChange,
+    onMuteState,
+    fence,
+  };
 
   useEffect(() => {
     if (!stopSignal) return;
@@ -127,7 +149,8 @@ function LocalAudio({
   useEffect(() => {
     seekAppliedRef.current = false;
     endedRef.current = false;
-  }, [src, sourceGeneration]);
+    readyRef.current = false;
+  }, [src, fence.sourceGeneration]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -135,22 +158,25 @@ function LocalAudio({
     const clamped = Math.min(Math.max(Number.isFinite(volume) ? volume : 1, 0), 1);
     audio.volume = clamped;
     audio.muted = Boolean(muted || clamped === 0);
-  }, [src, volume, muted]);
+  }, [src, volume, muted, volumeSyncToken]);
 
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
     if (isPlaying) {
+      const f = handlersRef.current.fence;
       audio.play().catch((err) => {
+        if (handlersRef.current.fence !== f) return;
         if (err?.name === 'NotAllowedError') {
-          handlersRef.current.onAutoplayBlocked?.(handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+          handlersRef.current.onAutoplayBlocked?.(f.playbackIdentity, f.sourceGeneration, f);
+          handlersRef.current.onStatusChange?.('autoplay_blocked', f, { reason: 'Browser blocked autoplay.' });
         }
-        handlersRef.current.onPlaybackStateChange?.(false, handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+        handlersRef.current.onPlaybackStateChange?.(false, f.playbackIdentity, f.sourceGeneration, f);
       });
     } else {
       audio.pause();
     }
-  }, [src, isPlaying, playbackIdentity, sourceGeneration]);
+  }, [src, isPlaying, fence.playbackIdentity, fence.sourceGeneration]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -160,9 +186,11 @@ function LocalAudio({
     try {
       audio.currentTime = 0;
       if (isPlaying) {
+        const f = handlersRef.current.fence;
         audio.play().catch((err) => {
+          if (handlersRef.current.fence !== f) return;
           if (err?.name === 'NotAllowedError') {
-            handlersRef.current.onAutoplayBlocked?.(handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+            handlersRef.current.onAutoplayBlocked?.(f.playbackIdentity, f.sourceGeneration, f);
           }
         });
       }
@@ -171,9 +199,23 @@ function LocalAudio({
     }
   }, [replayToken, isPlaying]);
 
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || resyncToken === lastResyncRef.current) return;
+    lastResyncRef.current = resyncToken;
+    if (isPlaying && !endedRef.current) {
+      try {
+        audio.play().catch(() => {});
+      } catch {}
+    }
+  }, [resyncToken, isPlaying]);
+
   function handleLoadedMetadata() {
     const audio = audioRef.current;
     if (!audio) return;
+    const f = handlersRef.current.fence;
+    readyRef.current = true;
+    handlersRef.current.onStatusChange?.('ready', f);
     if (!seekAppliedRef.current && Number.isFinite(initialSeekSeconds) && initialSeekSeconds > 0) {
       const dur = Number(audio.duration);
       if (!Number.isFinite(dur) || dur <= 0 || initialSeekSeconds < dur - 1) {
@@ -184,20 +226,52 @@ function LocalAudio({
         }
       }
       seekAppliedRef.current = true;
-      handlersRef.current.onSeekApplied?.(handlersRef.current.sourceGeneration);
+      handlersRef.current.onSeekApplied?.(f.sourceGeneration);
     }
+    handlersRef.current.onMuteState?.({
+      platform: 'Local_Upload',
+      muted: Boolean(audio.muted || audio.volume === 0),
+      fence: f,
+    });
   }
 
   function handleTimeUpdate() {
     const audio = audioRef.current;
     if (!audio) return;
+    const f = handlersRef.current.fence;
+    const isReady = audio.readyState >= 2;
+    const adapterPlaying = isReady && !audio.paused && !audio.ended;
     handlersRef.current.onProgress?.({
       positionSeconds: Number(audio.currentTime) || 0,
       durationSeconds: Number.isFinite(audio.duration) ? Number(audio.duration) : 0,
-      playbackIdentity: handlersRef.current.playbackIdentity,
-      sourceGeneration: handlersRef.current.sourceGeneration,
+      playbackIdentity: f.playbackIdentity,
+      sourceGeneration: f.sourceGeneration,
+      ownerEpoch: f.ownerEpoch,
+      fence: f,
       adapter: 'html5_audio',
-      adapterPlaying: !audio.paused && !audio.ended && audio.readyState >= 2,
+      platform: 'Local_Upload',
+      observedMuted: audio.muted || audio.volume === 0,
+      adapterReady: isReady,
+      adapterPlaying,
+      isPreview: false,
+    });
+  }
+
+  function handleSeeked() {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const f = handlersRef.current.fence;
+    handlersRef.current.onProgress?.({
+      positionSeconds: Number(audio.currentTime) || 0,
+      durationSeconds: Number.isFinite(audio.duration) ? Number(audio.duration) : 0,
+      playbackIdentity: f.playbackIdentity,
+      sourceGeneration: f.sourceGeneration,
+      ownerEpoch: f.ownerEpoch,
+      fence: f,
+      adapter: 'html5_audio',
+      adapterReady: audio.readyState >= 2,
+      adapterPlaying: false,
+      seekAck: true,
       isPreview: false,
     });
   }
@@ -206,20 +280,25 @@ function LocalAudio({
     if (endedRef.current) return;
     endedRef.current = true;
     const audio = audioRef.current;
+    const f = handlersRef.current.fence;
     if (audio) {
       const dur = Number.isFinite(audio.duration) ? Number(audio.duration) : 0;
       const pos = Number(audio.currentTime) || dur || 0;
       handlersRef.current.onProgress?.({
         positionSeconds: pos,
         durationSeconds: dur,
-        playbackIdentity: handlersRef.current.playbackIdentity,
-        sourceGeneration: handlersRef.current.sourceGeneration,
+        playbackIdentity: f.playbackIdentity,
+        sourceGeneration: f.sourceGeneration,
+        ownerEpoch: f.ownerEpoch,
+        fence: f,
         adapter: 'html5_audio',
+        adapterReady: true,
         adapterPlaying: false,
+        ended: true,
         isPreview: false,
       });
     }
-    handlersRef.current.onEnded?.(handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+    handlersRef.current.onEnded?.(f.playbackIdentity, f.sourceGeneration, f);
   }
 
   return (
@@ -230,13 +309,36 @@ function LocalAudio({
         preload="metadata"
         src={src}
         onLoadedMetadata={handleLoadedMetadata}
+        onCanPlay={() => {
+          readyRef.current = true;
+          handlersRef.current.onStatusChange?.('ready', handlersRef.current.fence);
+        }}
+        onWaiting={() => handlersRef.current.onStatusChange?.('buffering', handlersRef.current.fence)}
+        onStalled={() => handlersRef.current.onStatusChange?.('stalled', handlersRef.current.fence)}
+        onVolumeChange={(e) => {
+          const el = e.currentTarget;
+          handlersRef.current.onMuteState?.({
+            platform: 'Local_Upload',
+            muted: Boolean(el.muted || el.volume === 0),
+            fence: handlersRef.current.fence,
+          });
+        }}
+        onSeeked={handleSeeked}
         onTimeUpdate={handleTimeUpdate}
         onEnded={handleEnded}
-        onPlay={() => {
+        onPlaying={() => {
           endedRef.current = false;
-          handlersRef.current.onPlaybackStateChange?.(true, handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+          const f = handlersRef.current.fence;
+          handlersRef.current.onStatusChange?.('playing', f);
+          handlersRef.current.onPlaybackStateChange?.(true, f.playbackIdentity, f.sourceGeneration, f);
         }}
-        onPause={() => handlersRef.current.onPlaybackStateChange?.(false, handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration)}
+        onPause={() => {
+          const f = handlersRef.current.fence;
+          if (!endedRef.current) {
+            handlersRef.current.onStatusChange?.('paused', f);
+          }
+          handlersRef.current.onPlaybackStateChange?.(false, f.playbackIdentity, f.sourceGeneration, f);
+        }}
       >
         Your browser can&apos;t play this audio file.
       </audio>
@@ -253,16 +355,19 @@ function YouTubePlayer({
   isPlaying,
   volume = 1,
   muted = false,
+  volumeSyncToken = 0,
   initialSeekSeconds = null,
   onSeekApplied,
   replayToken = 0,
-  playbackIdentity,
-  sourceGeneration = 0,
+  resyncToken = 0,
+  fence,
   stopSignal = 0,
   onEnded,
   onPlaybackStateChange,
   onEmbedFailure,
   onProgress,
+  onStatusChange,
+  onMuteState,
 }) {
   const title = track?.title || 'Selected track';
   const targetRef = useRef(null);
@@ -274,13 +379,23 @@ function YouTubePlayer({
   const initialSeekRef = useRef(initialSeekSeconds);
   const seekAppliedRef = useRef(false);
   const lastReplayRef = useRef(replayToken);
+  const lastResyncRef = useRef(resyncToken);
   const endedRef = useRef(false);
   const hasStartedRef = useRef(false);
   const reportedFailureRef = useRef(false);
   const playTimersRef = useRef([]);
   const progressTimerRef = useRef(0);
   const ignorePauseUntilRef = useRef(0);
-  const handlersRef = useRef({ onEnded, onPlaybackStateChange, onEmbedFailure, onProgress, onSeekApplied, playbackIdentity, sourceGeneration });
+  const handlersRef = useRef({
+    onEnded,
+    onPlaybackStateChange,
+    onEmbedFailure,
+    onProgress,
+    onSeekApplied,
+    onStatusChange,
+    onMuteState,
+    fence,
+  });
   const [apiFailed, setApiFailed] = useState(false);
   const videoId = stream.external_track_id || track?.external_id;
   const fallbackSrc = `${stream.embed_url}${stream.embed_url.includes('?') ? '&' : '?'}enablejsapi=1&autoplay=${isPlaying ? 1 : 0}&origin=${encodeURIComponent(window.location.origin)}`;
@@ -289,7 +404,16 @@ function YouTubePlayer({
   volumeRef.current = volume;
   mutedRef.current = muted;
   initialSeekRef.current = initialSeekSeconds;
-  handlersRef.current = { onEnded, onPlaybackStateChange, onEmbedFailure, onProgress, onSeekApplied, playbackIdentity, sourceGeneration };
+  handlersRef.current = {
+    onEnded,
+    onPlaybackStateChange,
+    onEmbedFailure,
+    onProgress,
+    onSeekApplied,
+    onStatusChange,
+    onMuteState,
+    fence,
+  };
 
   function stopProgressPolling() {
     if (progressTimerRef.current) {
@@ -306,16 +430,32 @@ function YouTubePlayer({
         return;
       }
       try {
+        const f = handlersRef.current.fence;
         const pos = Number(playerRef.current.getCurrentTime?.()) || 0;
         const dur = Number(playerRef.current.getDuration?.()) || 0;
         const state = playerRef.current.getPlayerState?.();
         const adapterPlaying = window.YT?.PlayerState?.PLAYING != null && state === window.YT.PlayerState.PLAYING;
+        const observedMuted = typeof playerRef.current.isMuted === 'function'
+          ? Boolean(playerRef.current.isMuted() || playerRef.current.getVolume?.() === 0)
+          : null;
+        if (observedMuted != null) {
+          handlersRef.current.onMuteState?.({
+            platform: 'YouTube',
+            muted: observedMuted,
+            fence: f,
+          });
+        }
         handlersRef.current.onProgress?.({
           positionSeconds: pos,
           durationSeconds: dur,
-          playbackIdentity: handlersRef.current.playbackIdentity,
-          sourceGeneration: handlersRef.current.sourceGeneration,
+          playbackIdentity: f.playbackIdentity,
+          sourceGeneration: f.sourceGeneration,
+          ownerEpoch: f.ownerEpoch,
+          fence: f,
           adapter: 'youtube_iframe',
+          platform: 'YouTube',
+          observedMuted,
+          adapterReady: readyRef.current,
           adapterPlaying,
           isPreview: false,
         });
@@ -353,6 +493,8 @@ function YouTubePlayer({
   useEffect(() => {
     let cancelled = false;
     seekAppliedRef.current = false;
+    readyRef.current = false;
+    handlersRef.current.onStatusChange?.('loading', handlersRef.current.fence);
     loadYouTubeIframeApi()
       .then((YT) => {
         if (cancelled || !targetRef.current) return;
@@ -370,6 +512,7 @@ function YouTubePlayer({
             onReady: (event) => {
               if (cancelled) return;
               readyRef.current = true;
+              const f = handlersRef.current.fence;
               const target = event.target;
               try {
                 const eff = Math.min(Math.max(Number(volumeRef.current) || 0, 0), 1);
@@ -379,6 +522,7 @@ function YouTubePlayer({
               } catch {
                 // Ignore volume error
               }
+              handlersRef.current.onStatusChange?.('ready', f);
               if (!seekAppliedRef.current && Number.isFinite(initialSeekRef.current) && initialSeekRef.current > 0) {
                 try {
                   target.seekTo?.(initialSeekRef.current, true);
@@ -386,10 +530,9 @@ function YouTubePlayer({
                   // Ignore seek error
                 }
                 seekAppliedRef.current = true;
-                handlersRef.current.onSeekApplied?.(handlersRef.current.sourceGeneration);
+                handlersRef.current.onSeekApplied?.(f.sourceGeneration);
               }
               if (isPlayingRef.current) schedulePlay(target);
-              // Progress polling restarts on actual YT.PlayerState.PLAYING
             },
             onError: (event) => {
               if (cancelled || reportedFailureRef.current) return;
@@ -397,9 +540,13 @@ function YouTubePlayer({
               if (!YOUTUBE_ERROR_CODES.has(code)) return;
               stopProgressPolling();
               reportedFailureRef.current = true;
+              const f = handlersRef.current.fence;
+              handlersRef.current.onStatusChange?.('error', f, { reason: `YouTube error (${code}).` });
               handlersRef.current.onEmbedFailure?.('embed_error', {
-                playbackIdentity: handlersRef.current.playbackIdentity,
-                sourceGeneration: handlersRef.current.sourceGeneration,
+                playbackIdentity: f.playbackIdentity,
+                sourceGeneration: f.sourceGeneration,
+                ownerEpoch: f.ownerEpoch,
+                fence: f,
                 platform: 'YouTube',
                 externalTrackId: videoId,
                 code,
@@ -408,19 +555,23 @@ function YouTubePlayer({
             onStateChange: (event) => {
               if (cancelled) return;
               const states = window.YT?.PlayerState || {};
-              const identity = handlersRef.current.playbackIdentity;
-              const gen = handlersRef.current.sourceGeneration;
-              if (event.data === states.PLAYING) {
+              const f = handlersRef.current.fence;
+              if (event.data === states.BUFFERING) {
+                handlersRef.current.onStatusChange?.('buffering', f);
+              } else if (event.data === states.PLAYING) {
                 endedRef.current = false;
                 hasStartedRef.current = true;
+                readyRef.current = true;
                 startProgressPolling(() => cancelled);
-                handlersRef.current.onPlaybackStateChange?.(true, identity, gen);
+                handlersRef.current.onStatusChange?.('playing', f);
+                handlersRef.current.onPlaybackStateChange?.(true, f.playbackIdentity, f.sourceGeneration, f);
               } else if (event.data === states.CUED && isPlayingRef.current) {
                 event.target.playVideo?.();
               } else if (event.data === states.PAUSED && hasStartedRef.current && !endedRef.current) {
                 stopProgressPolling();
                 if (Date.now() < ignorePauseUntilRef.current && isPlayingRef.current) return;
-                handlersRef.current.onPlaybackStateChange?.(false, identity, gen);
+                handlersRef.current.onStatusChange?.('paused', f);
+                handlersRef.current.onPlaybackStateChange?.(false, f.playbackIdentity, f.sourceGeneration, f);
               } else if (event.data === states.ENDED && !endedRef.current) {
                 endedRef.current = true;
                 stopProgressPolling();
@@ -430,23 +581,33 @@ function YouTubePlayer({
                   handlersRef.current.onProgress?.({
                     positionSeconds: dur > 0 ? Math.max(pos, dur) : pos,
                     durationSeconds: dur,
-                    playbackIdentity: identity,
-                    sourceGeneration: gen,
+                    playbackIdentity: f.playbackIdentity,
+                    sourceGeneration: f.sourceGeneration,
+                    ownerEpoch: f.ownerEpoch,
+                    fence: f,
                     adapter: 'youtube_iframe',
+                    adapterReady: true,
                     adapterPlaying: false,
+                    ended: true,
                     isPreview: false,
                   });
                 } catch {
                   // Ignore terminal sample error
                 }
-                handlersRef.current.onEnded?.(identity, gen);
+                handlersRef.current.onStatusChange?.('ended', f);
+                handlersRef.current.onEnded?.(f.playbackIdentity, f.sourceGeneration, f);
               }
             },
           },
         });
       })
       .catch(() => {
-        if (!cancelled) setApiFailed(true);
+        if (!cancelled) {
+          setApiFailed(true);
+          handlersRef.current.onStatusChange?.('error', handlersRef.current.fence, {
+            reason: 'YouTube controls could not be loaded.',
+          });
+        }
       });
 
     return () => {
@@ -473,7 +634,7 @@ function YouTubePlayer({
     } catch {
       // Ignore volume error
     }
-  }, [volume, muted]);
+  }, [volume, muted, volumeSyncToken]);
 
   useEffect(() => {
     const player = playerRef.current;
@@ -487,6 +648,15 @@ function YouTubePlayer({
       // Ignore replay error
     }
   }, [replayToken]);
+
+  useEffect(() => {
+    const player = playerRef.current;
+    if (!player || resyncToken === lastResyncRef.current) return;
+    lastResyncRef.current = resyncToken;
+    if (isPlayingRef.current && !endedRef.current) {
+      schedulePlay(player);
+    }
+  }, [resyncToken]);
 
   useEffect(() => {
     if (!stopSignal) return;
@@ -535,14 +705,14 @@ function SpotifyPlayer({
   stream,
   isPlaying,
   replayToken = 0,
-  playbackIdentity,
-  sourceGeneration = 0,
+  resyncToken = 0,
+  fence,
   stopSignal = 0,
   onEnded,
   onPlaybackStateChange,
-  onAutoplayBlocked,
   onEmbedFailure,
   onProgress,
+  onStatusChange,
   onRetryPlayback,
 }) {
   const title = track?.title || 'Selected track';
@@ -550,7 +720,15 @@ function SpotifyPlayer({
   const controllerRef = useRef(null);
   const isPlayingRef = useRef(isPlaying);
   const lastReplayRef = useRef(replayToken);
-  const handlersRef = useRef({ onEnded, onPlaybackStateChange, onEmbedFailure, onProgress, playbackIdentity, sourceGeneration });
+  const lastResyncRef = useRef(resyncToken);
+  const handlersRef = useRef({
+    onEnded,
+    onPlaybackStateChange,
+    onEmbedFailure,
+    onProgress,
+    onStatusChange,
+    fence,
+  });
   const trackKnownDurationRef = useRef(0);
   const lastPositionRef = useRef(0);
   const lastPlayingUpdateAtRef = useRef(0);
@@ -574,7 +752,14 @@ function SpotifyPlayer({
   isPlayingRef.current = isPlaying;
   spotifyIdRef.current = spotifyId;
   trackKnownDurationRef.current = Number(track?.duration_seconds) || (Number(track?.duration_ms) ? Number(track.duration_ms) / 1000 : 0);
-  handlersRef.current = { onEnded, onPlaybackStateChange, onEmbedFailure, onProgress, playbackIdentity, sourceGeneration };
+  handlersRef.current = {
+    onEnded,
+    onPlaybackStateChange,
+    onEmbedFailure,
+    onProgress,
+    onStatusChange,
+    fence,
+  };
 
   function clearKickTimers() {
     kickTimersRef.current.forEach((id) => window.clearTimeout(id));
@@ -604,7 +789,7 @@ function SpotifyPlayer({
     window.clearTimeout(playTimerRef.current);
     clearKickTimers();
     playTimerRef.current = window.setTimeout(() => {
-      if (handlersRef.current.sourceGeneration !== capturedGen) return;
+      if (handlersRef.current.fence.sourceGeneration !== capturedGen) return;
       awaitingUriRef.current = false;
       endedRef.current = false;
       lastPositionRef.current = 0;
@@ -615,10 +800,10 @@ function SpotifyPlayer({
       lastKickAtRef.current = 0;
       kickPlay();
       const t1 = window.setTimeout(() => {
-        if (handlersRef.current.sourceGeneration === capturedGen) kickPlay();
+        if (handlersRef.current.fence.sourceGeneration === capturedGen) kickPlay();
       }, 500);
       const t2 = window.setTimeout(() => {
-        if (handlersRef.current.sourceGeneration === capturedGen) kickPlay();
+        if (handlersRef.current.fence.sourceGeneration === capturedGen) kickPlay();
       }, 1100);
       kickTimersRef.current.push(t1, t2);
     }, 250);
@@ -634,12 +819,17 @@ function SpotifyPlayer({
     reportedFailureRef.current = false;
     isReadyRef.current = false;
     clearReadyTimer();
+    handlersRef.current.onStatusChange?.('loading', handlersRef.current.fence);
     readyTimerRef.current = window.setTimeout(() => {
       if (cancelled || isReadyRef.current || hasStartedRef.current || reportedFailureRef.current) return;
       reportedFailureRef.current = true;
+      const f = handlersRef.current.fence;
+      handlersRef.current.onStatusChange?.('error', f, { reason: 'Spotify player did not finish loading in time.' });
       handlersRef.current.onEmbedFailure?.('load_timeout', {
-        playbackIdentity: handlersRef.current.playbackIdentity,
-        sourceGeneration: handlersRef.current.sourceGeneration,
+        playbackIdentity: f.playbackIdentity,
+        sourceGeneration: f.sourceGeneration,
+        ownerEpoch: f.ownerEpoch,
+        fence: f,
         platform: 'Spotify',
         externalTrackId: spotifyIdRef.current,
         message: 'Spotify player did not finish loading in time.',
@@ -670,7 +860,7 @@ function SpotifyPlayer({
               awaitingUriRef.current = true;
               kickCountRef.current = 0;
               controller.loadUri(desired);
-              scheduleUriSettle(handlersRef.current.sourceGeneration);
+              scheduleUriSettle(handlersRef.current.fence.sourceGeneration);
               return true;
             };
             controller.addListener('playback_started', () => {
@@ -680,7 +870,9 @@ function SpotifyPlayer({
               hasStartedRef.current = true;
               endedRef.current = false;
               window.clearTimeout(playTimerRef.current);
-              handlersRef.current.onPlaybackStateChange?.(true, handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+              const f = handlersRef.current.fence;
+              handlersRef.current.onStatusChange?.('playing', f);
+              handlersRef.current.onPlaybackStateChange?.(true, f.playbackIdentity, f.sourceGeneration, f);
             });
             controller.addListener('playback_update', (event) => {
               if (cancelled) return;
@@ -701,6 +893,8 @@ function SpotifyPlayer({
                     ? !data.playing
                     : null;
 
+              const f = handlersRef.current.fence;
+
               if (awaitingUriRef.current) {
                 const matchedExpectedUri = Boolean(playingUri && String(playingUri).includes(currentId));
                 const settledWithoutUri = !playingUri && duration > 0 && position < 3000 && paused === false;
@@ -713,16 +907,13 @@ function SpotifyPlayer({
                 lastPlayingUpdateAtRef.current = 0;
                 kickCountRef.current = 0;
                 lastKickAtRef.current = 0;
-                const capturedGen = handlersRef.current.sourceGeneration;
+                const capturedGen = f.sourceGeneration;
                 const t = window.setTimeout(() => {
-                  if (!cancelled && handlersRef.current.sourceGeneration === capturedGen) kickPlay();
+                  if (!cancelled && handlersRef.current.fence.sourceGeneration === capturedGen) kickPlay();
                 }, 80);
                 kickTimersRef.current.push(t);
               }
               if (endedRef.current) return;
-
-              const identity = handlersRef.current.playbackIdentity;
-              const gen = handlersRef.current.sourceGeneration;
 
               const durationSeconds = duration > 0 ? duration / 1000 : 0;
               const knownFull = trackKnownDurationRef.current;
@@ -747,9 +938,12 @@ function SpotifyPlayer({
                 handlersRef.current.onProgress?.({
                   positionSeconds: position / 1000,
                   durationSeconds,
-                  playbackIdentity: identity,
-                  sourceGeneration: gen,
+                  playbackIdentity: f.playbackIdentity,
+                  sourceGeneration: f.sourceGeneration,
+                  ownerEpoch: f.ownerEpoch,
+                  fence: f,
                   adapter: 'spotify_iframe',
+                  adapterReady: isReadyRef.current,
                   adapterPlaying: true,
                   isPreview,
                 });
@@ -760,14 +954,19 @@ function SpotifyPlayer({
                 handlersRef.current.onProgress?.({
                   positionSeconds: (wrappedToStart ? duration : position) / 1000,
                   durationSeconds,
-                  playbackIdentity: identity,
-                  sourceGeneration: gen,
+                  playbackIdentity: f.playbackIdentity,
+                  sourceGeneration: f.sourceGeneration,
+                  ownerEpoch: f.ownerEpoch,
+                  fence: f,
                   adapter: 'spotify_iframe',
+                  adapterReady: true,
                   adapterPlaying: false,
+                  ended: true,
                   isPreview,
                 });
                 lastPositionRef.current = position;
-                handlersRef.current.onEnded?.(identity, gen);
+                handlersRef.current.onStatusChange?.('ended', f);
+                handlersRef.current.onEnded?.(f.playbackIdentity, f.sourceGeneration, f);
                 return;
               }
 
@@ -775,12 +974,14 @@ function SpotifyPlayer({
                 hasStartedRef.current = true;
                 spotifyAutoStartRef.current = false;
                 window.clearTimeout(playTimerRef.current);
-                handlersRef.current.onPlaybackStateChange?.(true, identity, gen);
+                handlersRef.current.onStatusChange?.('playing', f);
+                handlersRef.current.onPlaybackStateChange?.(true, f.playbackIdentity, f.sourceGeneration, f);
               } else if (paused === true) {
                 if (isPlayingRef.current && spotifyAutoStartRef.current) {
                   if (Date.now() >= ignorePauseUntilRef.current) kickPlay();
                 } else if (hasStartedRef.current && Date.now() >= ignorePauseUntilRef.current) {
-                  handlersRef.current.onPlaybackStateChange?.(false, identity, gen);
+                  handlersRef.current.onStatusChange?.('paused', f);
+                  handlersRef.current.onPlaybackStateChange?.(false, f.playbackIdentity, f.sourceGeneration, f);
                 }
               } else if (isPlayingRef.current) {
                 kickPlay();
@@ -793,6 +994,7 @@ function SpotifyPlayer({
               clearReadyTimer();
               kickCountRef.current = 0;
               lastKickAtRef.current = 0;
+              handlersRef.current.onStatusChange?.('ready', handlersRef.current.fence);
               syncToDesiredTrack();
               if (isPlayingRef.current && !awaitingUriRef.current) kickPlay();
             });
@@ -805,9 +1007,13 @@ function SpotifyPlayer({
         setApiFailed(true);
         if (!reportedFailureRef.current) {
           reportedFailureRef.current = true;
+          const f = handlersRef.current.fence;
+          handlersRef.current.onStatusChange?.('error', f, { reason: 'Spotify player controls could not be loaded.' });
           handlersRef.current.onEmbedFailure?.('embed_error', {
-            playbackIdentity: handlersRef.current.playbackIdentity,
-            sourceGeneration: handlersRef.current.sourceGeneration,
+            playbackIdentity: f.playbackIdentity,
+            sourceGeneration: f.sourceGeneration,
+            ownerEpoch: f.ownerEpoch,
+            fence: f,
             platform: 'Spotify',
             externalTrackId: spotifyIdRef.current,
             message: 'Spotify player controls could not be loaded.',
@@ -860,7 +1066,7 @@ function SpotifyPlayer({
     window.clearTimeout(playTimerRef.current);
     clearKickTimers();
     if (typeof controller.loadUri === 'function') controller.loadUri(uri);
-    scheduleUriSettle(handlersRef.current.sourceGeneration);
+    scheduleUriSettle(handlersRef.current.fence.sourceGeneration);
 
     return () => {
       window.clearTimeout(playTimerRef.current);
@@ -880,6 +1086,16 @@ function SpotifyPlayer({
     }
     if (isPlayingRef.current) kickPlay();
   }, [replayToken]);
+
+  useEffect(() => {
+    const controller = controllerRef.current;
+    if (!controller || resyncToken === lastResyncRef.current) return;
+    lastResyncRef.current = resyncToken;
+    if (isPlayingRef.current && !endedRef.current) {
+      kickCountRef.current = 0;
+      kickPlay();
+    }
+  }, [resyncToken]);
 
   useEffect(() => {
     const controller = controllerRef.current;
@@ -923,16 +1139,19 @@ function SoundCloudPlayer({
   isPlaying,
   volume = 1,
   muted = false,
+  volumeSyncToken = 0,
   initialSeekSeconds = null,
   onSeekApplied,
   replayToken = 0,
-  playbackIdentity,
-  sourceGeneration = 0,
+  resyncToken = 0,
+  fence,
   stopSignal = 0,
   onEnded,
   onPlaybackStateChange,
   onEmbedFailure,
   onProgress,
+  onStatusChange,
+  onMuteState,
 }) {
   const iframeRef = useRef(null);
   const widgetRef = useRef(null);
@@ -942,25 +1161,50 @@ function SoundCloudPlayer({
   const initialSeekRef = useRef(initialSeekSeconds);
   const seekAppliedRef = useRef(false);
   const lastReplayRef = useRef(replayToken);
+  const lastResyncRef = useRef(resyncToken);
   const durationMsRef = useRef(0);
+  const observedMutedRef = useRef(null);
+  const lastVolumeCheckAtRef = useRef(0);
   const scPlayingRef = useRef(false);
   const endedRef = useRef(false);
   const reportedFailureRef = useRef(false);
-  const handlersRef = useRef({ onEnded, onPlaybackStateChange, onEmbedFailure, onProgress, onSeekApplied, playbackIdentity, sourceGeneration });
+  const handlersRef = useRef({
+    onEnded,
+    onPlaybackStateChange,
+    onEmbedFailure,
+    onProgress,
+    onSeekApplied,
+    onStatusChange,
+    onMuteState,
+    fence,
+  });
   const [apiFailed, setApiFailed] = useState(false);
 
   isPlayingRef.current = isPlaying;
   volumeRef.current = muted ? 0 : volume;
   initialSeekRef.current = initialSeekSeconds;
-  handlersRef.current = { onEnded, onPlaybackStateChange, onEmbedFailure, onProgress, onSeekApplied, playbackIdentity, sourceGeneration };
+  handlersRef.current = {
+    onEnded,
+    onPlaybackStateChange,
+    onEmbedFailure,
+    onProgress,
+    onSeekApplied,
+    onStatusChange,
+    onMuteState,
+    fence,
+  };
 
   function reportSoundCloudFailure(message) {
     if (reportedFailureRef.current) return;
     reportedFailureRef.current = true;
     scPlayingRef.current = false;
+    const f = handlersRef.current.fence;
+    handlersRef.current.onStatusChange?.('error', f, { reason: message });
     handlersRef.current.onEmbedFailure?.('embed_error', {
-      playbackIdentity: handlersRef.current.playbackIdentity,
-      sourceGeneration: handlersRef.current.sourceGeneration,
+      playbackIdentity: f.playbackIdentity,
+      sourceGeneration: f.sourceGeneration,
+      ownerEpoch: f.ownerEpoch,
+      fence: f,
       platform: 'SoundCloud',
       externalTrackId: stream.external_track_id || track?.external_id,
       message,
@@ -972,7 +1216,9 @@ function SoundCloudPlayer({
     reportedFailureRef.current = false;
     seekAppliedRef.current = false;
     endedRef.current = false;
+    readyRef.current = false;
     durationMsRef.current = 0;
+    handlersRef.current.onStatusChange?.('loading', handlersRef.current.fence);
     loadSoundCloudWidgetApi()
       .then((SC) => {
         if (cancelled || !iframeRef.current) return;
@@ -981,8 +1227,10 @@ function SoundCloudPlayer({
         widget.bind(SC.Widget.Events.READY, () => {
           if (cancelled) return;
           readyRef.current = true;
+          const f = handlersRef.current.fence;
           try {
-            widget.setVolume?.(Math.round(Math.min(Math.max(Number(volumeRef.current) || 0, 0), 1) * 100));
+            const eff = Math.round(Math.min(Math.max(Number(volumeRef.current) || 0, 0), 1) * 100);
+            widget.setVolume?.(eff);
           } catch {
             // Ignore volume error
           }
@@ -993,6 +1241,7 @@ function SoundCloudPlayer({
           } catch {
             // Ignore duration error
           }
+          handlersRef.current.onStatusChange?.('ready', f);
           if (!seekAppliedRef.current && Number.isFinite(initialSeekRef.current) && initialSeekRef.current > 0) {
             try {
               widget.seekTo?.(initialSeekRef.current * 1000);
@@ -1000,7 +1249,7 @@ function SoundCloudPlayer({
               // Ignore seek error
             }
             seekAppliedRef.current = true;
-            handlersRef.current.onSeekApplied?.(handlersRef.current.sourceGeneration);
+            handlersRef.current.onSeekApplied?.(f.sourceGeneration);
           }
           if (isPlayingRef.current) widget.play();
         });
@@ -1008,46 +1257,74 @@ function SoundCloudPlayer({
           if (!cancelled) {
             endedRef.current = false;
             scPlayingRef.current = true;
-            handlersRef.current.onPlaybackStateChange?.(true, handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+            readyRef.current = true;
+            const f = handlersRef.current.fence;
+            handlersRef.current.onStatusChange?.('playing', f);
+            handlersRef.current.onPlaybackStateChange?.(true, f.playbackIdentity, f.sourceGeneration, f);
           }
         });
         widget.bind(SC.Widget.Events.PAUSE, () => {
           if (!cancelled) {
             scPlayingRef.current = false;
-            handlersRef.current.onPlaybackStateChange?.(false, handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+            const f = handlersRef.current.fence;
+            handlersRef.current.onStatusChange?.('paused', f);
+            handlersRef.current.onPlaybackStateChange?.(false, f.playbackIdentity, f.sourceGeneration, f);
           }
         });
         if (SC.Widget.Events.PLAY_PROGRESS) {
           widget.bind(SC.Widget.Events.PLAY_PROGRESS, (event) => {
             if (cancelled) return;
+            const f = handlersRef.current.fence;
             const posMs = Number(event?.currentPosition) || 0;
             const durMs = durationMsRef.current || 0;
             handlersRef.current.onProgress?.({
               positionSeconds: posMs / 1000,
               durationSeconds: durMs > 0 ? durMs / 1000 : 0,
-              playbackIdentity: handlersRef.current.playbackIdentity,
-              sourceGeneration: handlersRef.current.sourceGeneration,
+              playbackIdentity: f.playbackIdentity,
+              sourceGeneration: f.sourceGeneration,
+              ownerEpoch: f.ownerEpoch,
+              fence: f,
               adapter: 'soundcloud_widget',
+              platform: 'SoundCloud',
+              observedMuted: observedMutedRef.current,
+              adapterReady: readyRef.current,
               adapterPlaying: scPlayingRef.current,
               isPreview: false,
             });
+            const now = Date.now();
+            if (now - lastVolumeCheckAtRef.current >= 1000) {
+              lastVolumeCheckAtRef.current = now;
+              widget.getVolume?.((effective) => {
+                if (cancelled || handlersRef.current.fence !== f || typeof effective !== 'number') return;
+                const observedMuted = effective === 0;
+                if (observedMutedRef.current === observedMuted) return;
+                observedMutedRef.current = observedMuted;
+                handlersRef.current.onMuteState?.({ platform: 'SoundCloud', muted: observedMuted, fence: f });
+              });
+            }
           });
         }
         widget.bind(SC.Widget.Events.FINISH, () => {
           if (cancelled || endedRef.current) return;
           endedRef.current = true;
           scPlayingRef.current = false;
+          const f = handlersRef.current.fence;
           const durSec = durationMsRef.current > 0 ? durationMsRef.current / 1000 : 0;
           handlersRef.current.onProgress?.({
             positionSeconds: durSec,
             durationSeconds: durSec,
-            playbackIdentity: handlersRef.current.playbackIdentity,
-            sourceGeneration: handlersRef.current.sourceGeneration,
+            playbackIdentity: f.playbackIdentity,
+            sourceGeneration: f.sourceGeneration,
+            ownerEpoch: f.ownerEpoch,
+            fence: f,
             adapter: 'soundcloud_widget',
+            adapterReady: true,
             adapterPlaying: false,
+            ended: true,
             isPreview: false,
           });
-          handlersRef.current.onEnded?.(handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+          handlersRef.current.onStatusChange?.('ended', f);
+          handlersRef.current.onEnded?.(f.playbackIdentity, f.sourceGeneration, f);
         });
         if (SC.Widget.Events.ERROR) {
           widget.bind(SC.Widget.Events.ERROR, () => {
@@ -1064,6 +1341,7 @@ function SoundCloudPlayer({
     return () => {
       cancelled = true;
       scPlayingRef.current = false;
+      observedMutedRef.current = null;
       const widget = widgetRef.current;
       if (widget && window.SC?.Widget?.Events) {
         Object.values(window.SC.Widget.Events).forEach((event) => widget.unbind(event));
@@ -1082,7 +1360,7 @@ function SoundCloudPlayer({
     } catch {
       // Ignore volume error
     }
-  }, [volume, muted]);
+  }, [volume, muted, volumeSyncToken]);
 
   useEffect(() => {
     const widget = widgetRef.current;
@@ -1096,6 +1374,17 @@ function SoundCloudPlayer({
       // Ignore replay error
     }
   }, [replayToken]);
+
+  useEffect(() => {
+    const widget = widgetRef.current;
+    if (!widget || resyncToken === lastResyncRef.current) return;
+    lastResyncRef.current = resyncToken;
+    if (isPlayingRef.current && !endedRef.current) {
+      try {
+        widget.play();
+      } catch {}
+    }
+  }, [resyncToken]);
 
   useEffect(() => {
     if (!stopSignal) return;
@@ -1127,92 +1416,30 @@ function SoundCloudPlayer({
   );
 }
 
-function ProviderEmbed({
-  track,
-  stream,
-  isPlaying,
-  volume,
-  muted,
-  initialSeekSeconds,
-  onSeekApplied,
-  replayToken,
-  playbackIdentity,
-  sourceGeneration,
-  stopSignal = 0,
-  onEnded,
-  onPlaybackStateChange,
-  onAutoplayBlocked,
-  onEmbedFailure,
-  onProgress,
-  onRetryPlayback,
-}) {
-  const valid = Boolean(stream?.embed_url) && stream?.embed_valid !== false;
-  if (!valid) return null;
-
-  if (stream.platform === 'YouTube') {
-    return (
-      <YouTubePlayer
-        track={track}
-        stream={stream}
-        isPlaying={isPlaying}
-        volume={volume}
-        muted={muted}
-        initialSeekSeconds={initialSeekSeconds}
-        onSeekApplied={onSeekApplied}
-        replayToken={replayToken}
-        playbackIdentity={playbackIdentity}
-        sourceGeneration={sourceGeneration}
-        stopSignal={stopSignal}
-        onEnded={onEnded}
-        onPlaybackStateChange={onPlaybackStateChange}
-        onEmbedFailure={onEmbedFailure}
-        onProgress={onProgress}
-      />
-    );
+function deriveAdapterStableKey(track, stream, retryGeneration = 0) {
+  const platform = stream?.platform || '';
+  const retry = Number(retryGeneration) || 0;
+  if (platform === 'Spotify') {
+    const spotifyId = stream?.external_track_id || stream?.embed_url?.match(/\/track\/([^/?]+)/)?.[1]
+      || track?.external_id || track?.master_track_id || 'unknown';
+    return `spotify:${spotifyId}:${retry}`;
   }
-
-  if (stream.platform === 'Spotify') {
-    return (
-      <SpotifyPlayer
-        track={track}
-        stream={stream}
-        isPlaying={isPlaying}
-        replayToken={replayToken}
-        playbackIdentity={playbackIdentity}
-        sourceGeneration={sourceGeneration}
-        stopSignal={stopSignal}
-        onEnded={onEnded}
-        onPlaybackStateChange={onPlaybackStateChange}
-        onEmbedFailure={onEmbedFailure}
-        onProgress={onProgress}
-        onRetryPlayback={onRetryPlayback}
-      />
-    );
+  if (platform === 'YouTube') {
+    const videoId = stream?.external_track_id || track?.external_id || track?.master_track_id || 'unknown';
+    return `yt:${videoId}:${retry}`;
   }
-
-  if (stream.platform === 'SoundCloud') {
-    return (
-      <SoundCloudPlayer
-        track={track}
-        stream={stream}
-        isPlaying={isPlaying}
-        volume={volume}
-        muted={muted}
-        initialSeekSeconds={initialSeekSeconds}
-        onSeekApplied={onSeekApplied}
-        replayToken={replayToken}
-        playbackIdentity={playbackIdentity}
-        sourceGeneration={sourceGeneration}
-        stopSignal={stopSignal}
-        onEnded={onEnded}
-        onPlaybackStateChange={onPlaybackStateChange}
-        onEmbedFailure={onEmbedFailure}
-        onProgress={onProgress}
-      />
-    );
+  if (platform === 'SoundCloud') {
+    const scId = stream?.external_track_id || track?.external_id || stream?.canonical_url || track?.master_track_id || 'unknown';
+    return `sc:${scId}:${retry}`;
   }
-
-  return null;
+  if (platform === 'Local_Upload') {
+    const uploadMatch = typeof stream?.stream_uri === 'string'
+      ? stream.stream_uri.match(/^\/api\/uploads\/(\d+)\/stream$/)
+      : null;
+    const localId = uploadMatch ? uploadMatch[1] : (track?.master_track_id || track?.external_id || 'unknown');
+    return `local:${localId}:${retry}`;
+  }
+  return `${platform || 'none'}:${track?.master_track_id || track?.external_id || 'none'}:${retry}`;
 }
 
 function UnavailableEmbed({ track, openUrl, platform }) {
@@ -1237,6 +1464,8 @@ function UnavailableEmbed({ track, openUrl, platform }) {
 }
 
 const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
+  anchorRef = null,
+  isStageVisible = true,
   track,
   stream,
   loading,
@@ -1250,6 +1479,11 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
   onRetryPlayback,
   onEmbedFailure,
   isPlaying,
+  autoplayBlocked = false,
+  onResumeAutoplay,
+  observedState = 'idle',
+  observedReason = '',
+  unexpectedMute = null,
   volume = 1,
   muted = false,
   initialSeekSeconds = null,
@@ -1257,17 +1491,82 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
   replayToken = 0,
   playbackIdentity,
   sourceGeneration = 0,
+  ownerEpoch = 0,
+  retryGeneration = 0,
   onTrackEnded,
   onPlaybackStateChange,
   onAutoplayBlocked,
   onProgress,
+  onStatusChange,
+  onMuteState,
+  onStallTick,
+  onUnmute,
 }, ref) {
   const [stopSignal, setStopSignal] = useState(0);
+  const [resyncToken, setResyncToken] = useState(0);
+  const [volumeSyncToken, setVolumeSyncToken] = useState(0);
+  const [anchorRect, setAnchorRect] = useState(null);
   const hostContainerRef = useRef(null);
+  const retainedMediaRef = useRef(null);
+
+  const fence = useMemo(
+    () => createAdapterFence({ playbackIdentity, sourceGeneration, ownerEpoch }),
+    [playbackIdentity, sourceGeneration, ownerEpoch]
+  );
+
+  // Stall watchdog: only triggers when play intent is active and no error/end/autoplay block
+  useEffect(() => {
+    if (!isPlaying || !track || !stream || error || fallbackExhausted || autoplayBlocked || unexpectedMute) {
+      return undefined;
+    }
+    const id = window.setInterval(() => {
+      if (observedState === 'stalled') {
+        onStatusChange?.('recovering', fence);
+        setResyncToken((n) => n + 1);
+      } else {
+        onStallTick?.(Date.now());
+      }
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [isPlaying, track, stream, error, fallbackExhausted, autoplayBlocked, unexpectedMute, observedState, fence, onStallTick, onStatusChange]);
+
+  // Keep track of anchor bounding rect for seamless root-mounted overlay positioning
+  useLayoutEffect(() => {
+    if (!isStageVisible || !anchorRef?.current) {
+      setAnchorRect(null);
+      return undefined;
+    }
+    const el = anchorRef.current;
+    let rafId = 0;
+    const measure = () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0) {
+          setAnchorRect({
+            top: Math.round(rect.top),
+            left: Math.round(rect.left),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          });
+        }
+      });
+    };
+    measure();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    ro?.observe(el);
+    window.addEventListener('resize', measure, { passive: true });
+    window.addEventListener('scroll', measure, { passive: true, capture: true });
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      window.removeEventListener('resize', measure);
+      window.removeEventListener('scroll', measure, { capture: true });
+    };
+  }, [isStageVisible, anchorRef, track, stream?.platform, loading, fallbackLoading, error]);
 
   useImperativeHandle(ref, () => ({
     stopPlaybackNow() {
-      // Synchronously pause any DOM audio element immediately before React re-renders
       try {
         hostContainerRef.current?.querySelectorAll('audio, video').forEach((el) => {
           try { el.pause?.(); } catch {}
@@ -1275,165 +1574,315 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
       } catch {}
       setStopSignal((s) => s + 1);
     },
+    recoverPlayback() {
+      setResyncToken((n) => n + 1);
+    },
+    syncVolume() {
+      setVolumeSyncToken((n) => n + 1);
+    },
   }), []);
-  if (!track) {
-    return (
-      <div className="state-block">
-        <span className="state-icon">
-          <MusicIcon />
-        </span>
-        <p className="state-text">
-          Select a track from Home, Library, Search, or a Playlist to load its source player.
-        </p>
-      </div>
-    );
-  }
 
-  if (fallbackLoading) {
-    return (
-      <div className="persistent-loading">
-        <SignalLoader label="Finding alternate source…" />
-      </div>
-    );
+  const currentKey = deriveAdapterStableKey(track, stream, retryGeneration);
+  const mediaScope = `${sourceGeneration}:${retryGeneration}`;
+  const retained = retainedMediaRef.current;
+  const streamReady = stream?.platform === 'Local_Upload'
+    ? Boolean(localAudioSrc)
+    : Boolean(stream?.embed_url && stream?.embed_valid !== false);
+  if (!track) retainedMediaRef.current = null;
+  if (
+    track && streamReady
+    && (retained?.scope !== mediaScope || retained?.key !== currentKey)
+  ) {
+    retainedMediaRef.current = { scope: mediaScope, key: currentKey, stream, localAudioSrc };
   }
-
-  if (loading && !stream) {
-    return (
-      <div className="persistent-loading">
-        <SignalLoader label="Resolving a source for this track…" />
-      </div>
-    );
-  }
-
-  if (fallbackExhausted) {
-    const triedList = fallbackExhausted.triedPlatforms?.length
-      ? `Tried: ${fallbackExhausted.triedPlatforms.map((p) => providerLabel(p) || p).join(', ')}.`
-      : '';
-    return (
-      <div className="persistent-host">
-        <div role="alert" className="alert alert-error">
-          <p className="font-semibold">No playable alternate source found</p>
-          <p className="mt-1">{fallbackExhausted.message}</p>
-          {triedList && <p className="mt-1 text-xs opacity-90">{triedList}</p>}
-        </div>
-        <div className="flex flex-wrap gap-2">
-          {onRetryPlayback && (
-            <button type="button" onClick={onRetryPlayback} className="btn btn-secondary btn-sm">
-              Retry
-            </button>
-          )}
-          {preferredPlatform && onUseAutoSource && (
-            <button type="button" onClick={onUseAutoSource} className="btn btn-secondary btn-sm">
-              Use Auto source
-            </button>
-          )}
-          {fallbackExhausted.openUrl && (
-            <a
-              href={fallbackExhausted.openUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="btn btn-secondary btn-sm"
-            >
-              Open on {providerLabel(fallbackExhausted.openPlatform) || 'provider'}
-            </a>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  if (error) {
-    return (
-      <div className="persistent-host">
-        <div role="alert" className="alert alert-error">
-          {error}
-        </div>
-        <div className="flex flex-wrap gap-2">
-          {onRetryPlayback && (
-            <button type="button" onClick={onRetryPlayback} className="btn btn-secondary btn-sm">
-              Retry
-            </button>
-          )}
-          {preferredPlatform && (
-            <button type="button" onClick={onUseAutoSource} className="btn btn-secondary btn-sm">
-              Use Auto source
-            </button>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  if (!stream) {
-    return (
-      <p className="text-xs text-muted">No source has been resolved for this track yet.</p>
-    );
-  }
-
-  const platform = stream.platform || '';
+  const retainedMedia = retainedMediaRef.current?.scope === mediaScope
+    && (!stream?.platform || retainedMediaRef.current.key === currentKey)
+    ? retainedMediaRef.current
+    : null;
+  const mediaStream = retainedMedia?.stream || stream;
+  const mediaAudioSrc = retainedMedia?.localAudioSrc || localAudioSrc;
+  const platform = mediaStream?.platform || '';
   const isLocal = platform === 'Local_Upload';
-  const hasEmbed = Boolean(stream.embed_url) && stream.embed_valid !== false;
+  const hasEmbed = Boolean(mediaStream?.embed_url) && mediaStream?.embed_valid !== false;
   const openUrl =
-    stream.canonical_url ||
-    (stream.stream_uri?.startsWith('http') ? stream.stream_uri : null);
+    stream?.canonical_url ||
+    (stream?.stream_uri?.startsWith('http') ? stream.stream_uri : null);
+  const stableAdapterKey = retainedMedia?.key || currentKey;
 
-  // Spotify keeps one controller across tracks so the next song can loadUri()
-  // and start. Other sources get a fresh player when the media identity changes.
-  const mediaKey = `${track.master_track_id || track.external_id || track.title}:${platform}:${stream.embed_url || stream.stream_uri || ''}`;
-  const embedKey = platform === 'Spotify' ? 'spotify' : mediaKey;
+  // Position cleanly over NowPlayingPanel anchor when visible; otherwise park offscreen with nonzero geometry!
+  const parkedOffscreen = !isStageVisible || !anchorRect;
+  const wrapperStyle = parkedOffscreen
+    ? {
+        position: 'fixed',
+        left: '-9999px',
+        top: 0,
+        width: '340px',
+        height: '192px',
+        visibility: 'hidden',
+        pointerEvents: 'none',
+        overflow: 'hidden',
+        zIndex: 0,
+      }
+    : {
+        position: 'fixed',
+        top: `${anchorRect.top}px`,
+        left: `${anchorRect.left}px`,
+        width: `${anchorRect.width}px`,
+        visibility: 'visible',
+        pointerEvents: 'auto',
+        zIndex: 66,
+      };
+
+  const showOverlay = Boolean(
+    !track ||
+    fallbackLoading ||
+    (loading && !stream) ||
+    fallbackExhausted ||
+    error ||
+    !stream ||
+    (isLocal && !localAudioSrc) ||
+    (!isLocal && !hasEmbed) ||
+    autoplayBlocked ||
+    observedState === 'stalled' ||
+    observedState === 'recovering' ||
+    observedState === 'error' ||
+    unexpectedMute === true
+  );
 
   return (
-    <div ref={hostContainerRef} className="persistent-host">
-      {isLocal ? (
-        localAudioSrc ? (
+    <div
+      ref={hostContainerRef}
+      className={`persistent-root-host ${parkedOffscreen ? 'is-parked' : 'is-anchored'}`.trim()}
+      style={wrapperStyle}
+      aria-hidden={parkedOffscreen || undefined}
+      data-adapter-key={stableAdapterKey}
+    >
+      {/* Persistent media layer: NEVER unmounted during transient loading, error, fallback-loading, or recovery */}
+      <div className="persistent-media-layer">
+        {track && mediaStream && isLocal && mediaAudioSrc && (
           <LocalAudio
-            key={mediaKey}
-            src={localAudioSrc}
+            key={stableAdapterKey}
+            src={mediaAudioSrc}
             isPlaying={isPlaying}
             volume={volume}
             muted={muted}
+            volumeSyncToken={volumeSyncToken}
             initialSeekSeconds={initialSeekSeconds}
             onSeekApplied={onSeekApplied}
             replayToken={replayToken}
-            playbackIdentity={playbackIdentity}
-            sourceGeneration={sourceGeneration}
+            resyncToken={resyncToken}
+            fence={fence}
             stopSignal={stopSignal}
             onEnded={onTrackEnded}
             onPlaybackStateChange={onPlaybackStateChange}
             onAutoplayBlocked={onAutoplayBlocked}
             onProgress={onProgress}
+            onStatusChange={onStatusChange}
+            onMuteState={onMuteState}
           />
-        ) : (
-          <div className="alert alert-warn" role="status">
-            {localNotice || 'Preparing this upload…'}
-          </div>
-        )
-      ) : hasEmbed ? (
-        <ProviderEmbed
-          key={embedKey}
-          track={track}
-          stream={stream}
-          isPlaying={isPlaying}
-          volume={volume}
-          muted={muted}
-          initialSeekSeconds={initialSeekSeconds}
-          onSeekApplied={onSeekApplied}
-          replayToken={replayToken}
-          playbackIdentity={playbackIdentity}
-          sourceGeneration={sourceGeneration}
-          stopSignal={stopSignal}
-          onEnded={onTrackEnded}
-          onPlaybackStateChange={onPlaybackStateChange}
-          onAutoplayBlocked={onAutoplayBlocked}
-          onEmbedFailure={onEmbedFailure}
-          onProgress={onProgress}
-          onRetryPlayback={onRetryPlayback}
-        />
-      ) : (
-        <UnavailableEmbed track={track} openUrl={openUrl} platform={platform} />
+        )}
+
+        {track && mediaStream && !isLocal && hasEmbed && platform === 'YouTube' && (
+          <YouTubePlayer
+            key={stableAdapterKey}
+            track={track}
+            stream={mediaStream}
+            isPlaying={isPlaying}
+            volume={volume}
+            muted={muted}
+            volumeSyncToken={volumeSyncToken}
+            initialSeekSeconds={initialSeekSeconds}
+            onSeekApplied={onSeekApplied}
+            replayToken={replayToken}
+            resyncToken={resyncToken}
+            fence={fence}
+            stopSignal={stopSignal}
+            onEnded={onTrackEnded}
+            onPlaybackStateChange={onPlaybackStateChange}
+            onEmbedFailure={onEmbedFailure}
+            onProgress={onProgress}
+            onStatusChange={onStatusChange}
+            onMuteState={onMuteState}
+          />
+        )}
+
+        {track && mediaStream && !isLocal && hasEmbed && platform === 'Spotify' && (
+          <SpotifyPlayer
+            key={stableAdapterKey}
+            track={track}
+            stream={mediaStream}
+            isPlaying={isPlaying}
+            replayToken={replayToken}
+            resyncToken={resyncToken}
+            fence={fence}
+            stopSignal={stopSignal}
+            onEnded={onTrackEnded}
+            onPlaybackStateChange={onPlaybackStateChange}
+            onEmbedFailure={onEmbedFailure}
+            onProgress={onProgress}
+            onStatusChange={onStatusChange}
+            onRetryPlayback={onRetryPlayback}
+          />
+        )}
+
+        {track && mediaStream && !isLocal && hasEmbed && platform === 'SoundCloud' && (
+          <SoundCloudPlayer
+            key={stableAdapterKey}
+            track={track}
+            stream={mediaStream}
+            isPlaying={isPlaying}
+            volume={volume}
+            muted={muted}
+            volumeSyncToken={volumeSyncToken}
+            initialSeekSeconds={initialSeekSeconds}
+            onSeekApplied={onSeekApplied}
+            replayToken={replayToken}
+            resyncToken={resyncToken}
+            fence={fence}
+            stopSignal={stopSignal}
+            onEnded={onTrackEnded}
+            onPlaybackStateChange={onPlaybackStateChange}
+            onEmbedFailure={onEmbedFailure}
+            onProgress={onProgress}
+            onStatusChange={onStatusChange}
+            onMuteState={onMuteState}
+          />
+        )}
+      </div>
+
+      {/* Sibling controls/status overlay: renders loading, errors, fallback, stall, and autoplay states without touching adapter DOM */}
+      {showOverlay && !parkedOffscreen && (
+        <div className="persistent-overlay-layer">
+          {!track && (
+            <div className="state-block">
+              <span className="state-icon">
+                <MusicIcon />
+              </span>
+              <p className="state-text">
+                Select a track from Home, Library, Search, or a Playlist to load its source player.
+              </p>
+            </div>
+          )}
+
+          {track && fallbackLoading && (
+            <div className="persistent-loading">
+              <SignalLoader label="Finding alternate source…" />
+            </div>
+          )}
+
+          {track && !fallbackLoading && loading && !stream && (
+            <div className="persistent-loading">
+              <SignalLoader label="Resolving a source for this track…" />
+            </div>
+          )}
+
+          {track && !fallbackLoading && fallbackExhausted && (
+            <div className="persistent-host">
+              <div role="alert" className="alert alert-error">
+                <p className="font-semibold">No playable alternate source found</p>
+                <p className="mt-1">{fallbackExhausted.message}</p>
+                {fallbackExhausted.triedPlatforms?.length > 0 && (
+                  <p className="mt-1 text-xs opacity-90">
+                    Tried: {fallbackExhausted.triedPlatforms.map((p) => providerLabel(p) || p).join(', ')}.
+                  </p>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {onRetryPlayback && (
+                  <button type="button" onClick={onRetryPlayback} className="btn btn-secondary btn-sm">
+                    Retry
+                  </button>
+                )}
+                {preferredPlatform && onUseAutoSource && (
+                  <button type="button" onClick={onUseAutoSource} className="btn btn-secondary btn-sm">
+                    Use Auto source
+                  </button>
+                )}
+                {fallbackExhausted.openUrl && (
+                  <a
+                    href={fallbackExhausted.openUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-secondary btn-sm"
+                  >
+                    Open on {providerLabel(fallbackExhausted.openPlatform) || 'provider'}
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
+
+          {track && !fallbackLoading && !fallbackExhausted && error && (
+            <div className="persistent-host">
+              <div role="alert" className="alert alert-error">
+                {error}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {onRetryPlayback && (
+                  <button type="button" onClick={onRetryPlayback} className="btn btn-secondary btn-sm">
+                    Retry
+                  </button>
+                )}
+                {preferredPlatform && onUseAutoSource && (
+                  <button type="button" onClick={onUseAutoSource} className="btn btn-secondary btn-sm">
+                    Use Auto source
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {track && !fallbackLoading && !loading && !error && !fallbackExhausted && !stream && (
+            <p className="text-xs text-muted">No source has been resolved for this track yet.</p>
+          )}
+
+          {track && stream && isLocal && !localAudioSrc && (
+            <div className="alert alert-warn" role="status">
+              {localNotice || 'Preparing this upload…'}
+            </div>
+          )}
+
+          {track && stream && !isLocal && !hasEmbed && (
+            <UnavailableEmbed track={track} openUrl={openUrl} platform={platform} />
+          )}
+
+          {track && stream && !error && !fallbackExhausted && autoplayBlocked && (
+            <div className="alert alert-warn flex flex-wrap items-center justify-between gap-2" role="status">
+              <span>Playback needs your click to start in this browser.</span>
+              {onResumeAutoplay && (
+                <button type="button" className="btn btn-primary btn-sm" onClick={onResumeAutoplay}>
+                  Resume playback
+                </button>
+              )}
+            </div>
+          )}
+
+          {track && stream && !error && !fallbackExhausted && ['stalled', 'recovering', 'error'].includes(observedState) && (
+            <div className="alert alert-warn flex flex-wrap items-center justify-between gap-2" role="status">
+              <span>{observedReason || (observedState === 'recovering' ? 'Recovering playback…' : 'Playback stalled without forward progress.')}</span>
+              {onRetryPlayback && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={onRetryPlayback}>
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
+
+          {track && stream && unexpectedMute === true && (
+            <div className="alert alert-info flex flex-wrap items-center justify-between gap-2" role="status">
+              <span>Audio is muted unexpectedly in the player.</span>
+              {onUnmute && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={onUnmute}>
+                  Unmute
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
 });
 
+export { deriveAdapterStableKey };
 export default PersistentPlayerHost;

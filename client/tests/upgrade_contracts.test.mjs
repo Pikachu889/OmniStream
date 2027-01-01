@@ -98,13 +98,14 @@ test('sidebar rail controls expose expansion state and the mobile drawer has res
 
 test('automatic track-end routing rejects stale events and requires the current audio owner', async () => {
   const app = await read('client/src/App.jsx');
-  const start = app.indexOf('onTrackEnded={(eventIdentity, eventSourceGen) => {');
-  const end = app.indexOf('\n          onPlaybackStateChange=', start);
+  const start = app.indexOf('onTrackEnded={(eventIdentity, eventSourceGen, eventFence) => {');
+  const end = app.indexOf('\n        onPlaybackStateChange=', start);
   assert.ok(start >= 0 && end > start, 'track-ended handler must exist');
   const handler = app.slice(start, end);
   assert.match(handler, /eventSourceGen !== playSessionRef\.current\.sessionId/);
   assert.match(handler, /eventIdentity !== playbackIdentityRef\.current/);
   assert.match(handler, /!ownershipRef\.current\?\.isAudioOwner\?\.\(\)/);
+  assert.match(handler, /eventFence\.ownerEpoch !== ownershipRef\.current\.getCursor\(\)\.ownerEpoch/);
   assert.match(handler, /handledEndKeysRef\.current\.has\(fenceKey\)/);
   assert.match(handler, /handledEndKeysRef\.current\.add\(fenceKey\)/);
   assert.match(handler, /handleStepQueue\(1, true, true\)/);

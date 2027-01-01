@@ -4,6 +4,7 @@ import TrackArtwork from './ui/TrackArtwork';
 import ContextMenu from './ui/ContextMenu';
 import LikeButton from './ui/LikeButton';
 import TrackStatsBadge from './ui/TrackStatsBadge';
+import SuggestionShelf from './SuggestionShelf';
 import {
   AlertIcon,
   CloseIcon,
@@ -56,6 +57,10 @@ export default function PlaylistView({
   onRequireAuth,
   onLikeError,
   statsByKey = {},
+  queueTracks = [],
+  queueRevision = 0,
+  onRegisterVisibleTracks,
+  onAddTrackToPlaylist,
 }) {
   const reduceMotion = useReducedMotion();
 
@@ -367,6 +372,29 @@ export default function PlaylistView({
               </ol>
             </div>
           )}
+
+          <SuggestionShelf
+            surface={playlist.playlist_type === 'Blend' ? 'blend' : 'playlist'}
+            playlistId={playlist.playlist_id}
+            seed={tracks[tracks.length - 1] || tracks[0] || null}
+            excludeTracks={[...tracks, ...queueTracks]}
+            limit={10}
+            variant="grid"
+            title={playlist.playlist_type === 'Blend' ? 'Blend additions' : 'Recommended for this playlist'}
+            subtitle="Excludes tracks already in this playlist and your queue"
+            token={authToken}
+            queueRevision={queueRevision}
+            statsByKey={statsByKey}
+            onRegisterVisibleTracks={onRegisterVisibleTracks}
+            onPlayTrack={onPlayTrack}
+            onPlayNext={onPlayNext}
+            onAddToQueue={onAddToQueue}
+            onAddToPlaylist={canEdit && onAddTrackToPlaylist ? (t) => onAddTrackToPlaylist(t, playlist.playlist_id) : undefined}
+            addToPlaylistLabel={canEdit ? `Add to ${playlist.title}` : 'Add to playlist'}
+            onOpenCredits={onOpenCredits}
+            onRequireAuth={onRequireAuth}
+            onLikeError={onLikeError}
+          />
         </div>
       </div>
     </section>

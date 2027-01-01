@@ -719,6 +719,33 @@ export function fetchRecommendations(limit = 12, token = '', signal) {
   });
 }
 
+export function fetchContextualSuggestions(payload = {}, token = '', signal) {
+  const safeLimit = Math.min(Math.max(Math.round(Number(payload.limit) || 12), 1), 24);
+  const body = {
+    surface: typeof payload.surface === 'string' && payload.surface ? payload.surface : 'home',
+    limit: safeLimit,
+    rotation: Math.max(0, Math.round(Number(payload.rotation) || 0)),
+  };
+  if (payload.seed && typeof payload.seed === 'object') {
+    body.seed = payload.seed;
+  }
+  if (typeof payload.query === 'string' && payload.query.trim()) {
+    body.query = payload.query.trim().slice(0, 120);
+  }
+  if (payload.playlist_id != null && Number.isInteger(Number(payload.playlist_id)) && Number(payload.playlist_id) > 0) {
+    body.playlist_id = Number(payload.playlist_id);
+  }
+  if (Array.isArray(payload.exclude) && payload.exclude.length > 0) {
+    body.exclude = payload.exclude.slice(0, 100);
+  }
+  return request('/api/recommendations/suggestions', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+  });
+}
+
 export function fetchCharts({ region = 'US', timeframe = 'current' } = {}, token = '', signal) {
   const params = new URLSearchParams({
     region: String(region || 'US'),

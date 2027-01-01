@@ -1,7 +1,16 @@
 const db = require('../config/db');
 const { ADAPTERS, normalizeArtworkUrl } = require('../providers');
 const { LRUCache } = require('../../dsa');
-const { normalizeText } = require('./trackMatcher');
+const { normalizeText, cleanArtistName, tokenOverlapRatio } = require('./trackMatcher');
+const {
+  validateSuggestionsRequest,
+  buildContextKey,
+  normalizeTrackDescriptor,
+  isAliasedToAny,
+  rotateCloseCandidates,
+  selectDiverseSuggestions,
+  primaryArtistKeyOf,
+} = require('./suggestionHelpers');
 
 const DEFAULT_LIMIT = 12;
 const MIN_LIMIT = 1;
@@ -12,20 +21,48 @@ const MAX_PER_ARTIST_PER_SHELF = 2;
 const RESPONSE_CACHE_TTL_MS = 60 * 1000;
 const PROVIDER_CACHE_TTL_MS = 5 * 60 * 1000;
 const PROVIDER_DISCOVERY_TIMEOUT_MS = 4500;
+const RECENT_EXPOSURE_TTL_MS = 15 * 60 * 1000;
+const RECENT_EXPOSURE_CAPACITY_PER_VIEWER = 80;
 
-// WeakMap keyed on db.getPool() so mock pool swaps in tests never collide
+// WeakMaps keyed on db.getPool() so mock pool swaps in tests never collide
 const responseCacheByPool = new WeakMap();
+const viewerProfileCacheByPool = new WeakMap();
+const contextScoreCacheByPool = new WeakMap();
+const recentExposureByPool = new WeakMap();
 const providerDiscoveryCache = new LRUCache(100);
 
-function getPoolResponseCache() {
+function getPoolScopedCache(weakMap, capacity = 64) {
   const pool = db.getPool?.();
   if (!pool || typeof pool !== 'object') return null;
-  let cache = responseCacheByPool.get(pool);
+  let cache = weakMap.get(pool);
   if (!cache) {
-    cache = new LRUCache(64);
-    responseCacheByPool.set(pool, cache);
+    cache = new LRUCache(capacity);
+    weakMap.set(pool, cache);
   }
   return cache;
+}
+
+function getPoolResponseCache() {
+  return getPoolScopedCache(responseCacheByPool, 64);
+}
+
+function getViewerProfileCache() {
+  return getPoolScopedCache(viewerProfileCacheByPool, 64);
+}
+
+function getContextScoreCache() {
+  return getPoolScopedCache(contextScoreCacheByPool, 96);
+}
+
+function getViewerExposureCache(viewerKey) {
+  const outer = getPoolScopedCache(recentExposureByPool, 128);
+  if (!outer) return null;
+  let inner = outer.get(viewerKey);
+  if (!inner) {
+    inner = new LRUCache(RECENT_EXPOSURE_CAPACITY_PER_VIEWER);
+    outer.put(viewerKey, inner);
+  }
+  return inner;
 }
 
 function clampLimit(raw) {
@@ -97,6 +134,21 @@ function identityKeysForTrack(track) {
   return keys;
 }
 
+function parsePlatformSourcePairs(rawPairs) {
+  const linked = [];
+  if (typeof rawPairs !== 'string' || !rawPairs.trim()) return linked;
+  for (const pair of rawPairs.split('||')) {
+    const sep = pair.indexOf('::');
+    if (sep === -1) continue;
+    const provider = pair.slice(0, sep).trim();
+    const externalId = pair.slice(sep + 2).trim();
+    if (provider && externalId && provider !== 'Local_Upload') {
+      linked.push({ provider, external_id: externalId });
+    }
+  }
+  return linked;
+}
+
 function formatCandidateTrack(row) {
   const artistsStr = String(row.artists || '').trim();
   const artistsList = artistsStr ? artistsStr.split(', ').map((s) => s.trim()).filter(Boolean) : [];
@@ -105,10 +157,15 @@ function formatCandidateTrack(row) {
   const platforms = typeof row.available_platforms === 'string' && row.available_platforms.trim()
     ? row.available_platforms.split(',').map((p) => p.trim()).filter(Boolean)
     : [];
+  const linkedSources = parsePlatformSourcePairs(row.platform_source_pairs);
+  const primarySource = linkedSources[0] || null;
 
   return {
     _kind: 'local',
     master_track_id: Number(row.master_track_id),
+    provider: primarySource?.provider || platforms[0] || null,
+    external_id: primarySource?.external_id || null,
+    linked_sources: linkedSources,
     title: String(row.title || 'Untitled Track'),
     artists: artistsStr,
     artist_list: artistsList,
@@ -121,6 +178,8 @@ function formatCandidateTrack(row) {
     isrc: row.isrc_code ? String(row.isrc_code) : null,
     artwork_url: artworkUrl,
     cover_art_url: artworkUrl,
+    canonical_url: null,
+    embed_url: null,
     total_plays: Number(row.total_plays) || 0,
     available_sources: Number(row.available_sources) || platforms.length,
     available_platforms: platforms,
@@ -157,6 +216,69 @@ function formatLiveTrack(raw) {
     available_platforms: [raw.provider],
     playable: raw.playable !== false,
   };
+}
+
+function toSuggestionWireTrack(formatted) {
+  if (formatted._kind === 'live') {
+    return {
+      _kind: 'live',
+      master_track_id: null,
+      provider: formatted.provider,
+      external_id: formatted.external_id,
+      title: formatted.title,
+      artists: formatted.artist_list.join(', '),
+      album_title: formatted.album_title,
+      genre_name: formatted.genre_name,
+      duration_seconds: formatted.duration_seconds,
+      duration_ms: formatted.duration_ms,
+      isrc: formatted.isrc,
+      artwork_url: formatted.artwork_url,
+      cover_art_url: formatted.cover_art_url,
+      canonical_url: formatted.canonical_url,
+      embed_url: formatted.embed_url,
+      available_sources: 1,
+      playable: formatted.playable,
+    };
+  }
+  return {
+    _kind: 'local',
+    master_track_id: formatted.master_track_id,
+    provider: formatted.provider || formatted.available_platforms?.[0] || null,
+    external_id: formatted.external_id || null,
+    title: formatted.title,
+    artists: formatted.artists,
+    album_title: formatted.album_title,
+    genre_name: formatted.genre_name,
+    duration_seconds: formatted.duration_seconds,
+    duration_ms: formatted.duration_ms,
+    isrc: formatted.isrc,
+    artwork_url: formatted.artwork_url,
+    cover_art_url: formatted.cover_art_url,
+    canonical_url: formatted.canonical_url || null,
+    embed_url: formatted.embed_url || null,
+    available_sources: formatted.available_sources,
+    playable: formatted.playable,
+  };
+}
+
+function getCachedDiscoveryLiveTracks() {
+  const now = Date.now();
+  const seen = new Set();
+  const liveTracks = [];
+  if (!providerDiscoveryCache?.map) return liveTracks;
+
+  for (const node of providerDiscoveryCache.map.values()) {
+    const entry = node?.value;
+    if (!entry || now >= entry.expiresAt || !Array.isArray(entry.value)) continue;
+    for (const raw of entry.value) {
+      if (!raw || !raw.provider || !raw.external_id || !raw.title) continue;
+      const key = `${raw.provider}:${raw.external_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      liveTracks.push(formatLiveTrack(raw));
+    }
+  }
+  return liveTracks;
 }
 
 function toWireTrack(formatted) {
@@ -427,7 +549,8 @@ async function fetchCandidatePool({ userId, topArtistIds = [], topGenreIds = [],
            GROUP_CONCAT(DISTINCT a.name ORDER BY CASE WHEN ta.role = 'Primary' THEN 0 ELSE 1 END, a.name SEPARATOR ', ') AS artists,
            GROUP_CONCAT(DISTINCT a.artist_id ORDER BY a.artist_id SEPARATOR ',') AS artist_ids,
            GROUP_CONCAT(DISTINCT ps.platform ORDER BY ps.platform SEPARATOR ',') AS available_platforms,
-           COUNT(DISTINCT ps.source_id) AS available_sources
+           COUNT(DISTINCT ps.source_id) AS available_sources,
+           GROUP_CONCAT(DISTINCT CONCAT(ps.platform, '::', ps.external_track_id) SEPARATOR '||') AS platform_source_pairs
     FROM Master_Tracks mt
     INNER JOIN Genres g ON g.genre_id = mt.genre_id
     LEFT JOIN Albums al ON al.album_id = mt.album_id
@@ -608,55 +731,44 @@ function defaultSourceStatus(hasLocalCandidates = true) {
   };
 }
 
-async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {}) {
-  const safeLimit = clampLimit(limit);
-  const poolCache = getPoolResponseCache();
-  const cacheKey = `${userId ?? 'anon'}:${safeLimit}`;
-  if (poolCache) {
-    const cached = poolCache.get(cacheKey);
+async function buildViewerProfile(userId) {
+  const profileCache = getViewerProfileCache();
+  const profileKey = userId != null ? `u:${userId}` : 'anon';
+  if (profileCache) {
+    const cached = profileCache.get(profileKey);
     if (cached && Date.now() < cached.expiresAt) {
       return cached.value;
     }
   }
 
-  const cacheAndReturn = (result) => {
-    if (poolCache) {
-      poolCache.put(cacheKey, { value: result, expiresAt: Date.now() + RESPONSE_CACHE_TTL_MS });
+  const storeProfile = (profile) => {
+    if (profileCache) {
+      profileCache.put(profileKey, { value: profile, expiresAt: Date.now() + RESPONSE_CACHE_TTL_MS });
     }
-    return result;
+    return profile;
   };
 
   if (!userId) {
-    const popularRows = await fetchCandidatePool({ userId: null, limit: Math.max(safeLimit * 4, 48) });
-    const coldEntries = popularRows.map((row) => ({
-      track: formatCandidateTrack(row),
-      score: Number(row.total_plays) || 0,
-      reasons: [{ kind: 'catalog_popular', label: 'Popular in OmniStream catalog' }],
-    }));
-
-    const popularItems = selectDiverseItems(coldEntries, safeLimit);
-    const autoQueueItems = spaceAdjacentArtists(popularItems).slice(0, safeLimit);
-
-    return cacheAndReturn({
+    const popularRows = await fetchCandidatePool({ userId: null, limit: 150 });
+    return storeProfile({
       mode: 'cold_start',
-      source_status: defaultSourceStatus(popularItems.length > 0),
-      shelves: popularItems.length > 0
-        ? [
-            {
-              id: 'popular_catalog',
-              title: 'Popular on OmniStream',
-              subtitle: 'Top playable tracks from the catalog',
-              status: 'ok',
-              items: popularItems.map((e) => ({ track: toWireTrack(e.track), reasons: e.reasons })),
-            },
-          ]
-        : [],
-      autoQueue: autoQueueItems.map((e) => ({ track: toWireTrack(e.track), reasons: e.reasons })),
+      candidateRows: popularRows,
+      knownKeys: new Set(),
+      artistAffinity: new Map(),
+      genreAffinity: new Map(),
+      providerAffinity: new Map(),
+      trackScoreBias: new Map(),
+      topArtistIds: [],
+      topPublicArtists: [],
+      knownArtistNames: new Set(),
+      topGenreIds: [],
+      topGenreNames: [],
+      preferredProviderEntry: null,
+      signalTrackIds: [],
     });
   }
 
   const signals = await fetchUserSignals(userId);
-
   const positiveSignalCount =
     signals.historyRows.length
     + signals.canonicalListenRows.length
@@ -667,35 +779,25 @@ async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {})
     + signals.artistInterestRows.length;
 
   if (positiveSignalCount === 0) {
-    const popularRows = await fetchCandidatePool({ userId, limit: Math.max(safeLimit * 4, 48) });
-    const coldEntries = popularRows.map((row) => ({
-      track: formatCandidateTrack(row),
-      score: Number(row.total_plays) || 0,
-      reasons: [{ kind: 'catalog_popular', label: 'Popular in OmniStream catalog' }],
-    }));
-
-    const popularItems = selectDiverseItems(coldEntries, safeLimit);
-    const autoQueueItems = spaceAdjacentArtists(popularItems).slice(0, safeLimit);
-
-    return cacheAndReturn({
+    const popularRows = await fetchCandidatePool({ userId, limit: 150 });
+    return storeProfile({
       mode: 'cold_start',
-      source_status: defaultSourceStatus(popularItems.length > 0),
-      shelves: popularItems.length > 0
-        ? [
-            {
-              id: 'popular_catalog',
-              title: 'Popular on OmniStream',
-              subtitle: 'Start playing or liking tracks to personalize your shelves',
-              status: 'ok',
-              items: popularItems.map((e) => ({ track: toWireTrack(e.track), reasons: e.reasons })),
-            },
-          ]
-        : [],
-      autoQueue: autoQueueItems.map((e) => ({ track: toWireTrack(e.track), reasons: e.reasons })),
+      candidateRows: popularRows,
+      knownKeys: new Set(),
+      artistAffinity: new Map(),
+      genreAffinity: new Map(),
+      providerAffinity: new Map(),
+      trackScoreBias: new Map(),
+      topArtistIds: [],
+      topPublicArtists: [],
+      knownArtistNames: new Set(),
+      topGenreIds: [],
+      topGenreNames: [],
+      preferredProviderEntry: null,
+      signalTrackIds: [],
     });
   }
 
-  // Strict exclusion set for discovery (`knownKeys`): ALL played, saved, liked, playlist/Blend tracks
   const knownKeys = new Set();
   const addKnown = ({ masterTrackId, provider, externalId, isrc }) => {
     if (masterTrackId != null && Number.isInteger(Number(masterTrackId))) {
@@ -816,7 +918,6 @@ async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {})
     providerAffinity.set(provider, clamp(prev + delta, -4, 12));
   };
 
-  // 1. Followed artists (always public catalog artists)
   for (const row of signals.artistInterestRows) {
     addArtistScore(Number(row.artist_id), String(row.name || '').trim(), 3.0, {
       followed: true,
@@ -824,7 +925,6 @@ async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {})
     });
   }
 
-  // 2. Listening history (90d recency decay)
   for (const row of signals.historyRows) {
     const decay = recencyDecay(row.played_at);
     const qualified = Number(row.duration_listened_seconds) >= 30 || Boolean(row.occurrence_id);
@@ -850,7 +950,6 @@ async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {})
     }
   }
 
-  // 2b. Canonical listens (User_Listens)
   for (const row of signals.canonicalListenRows) {
     const decay = recencyDecay(row.played_at);
     const weight = 0.8 * decay;
@@ -872,7 +971,6 @@ async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {})
     }
   }
 
-  // 3. Playback feedback (90d recency decay)
   for (const row of signals.feedbackRows) {
     const decay = recencyDecay(row.created_at);
     const mtId = row.master_track_id != null ? Number(row.master_track_id) : null;
@@ -912,7 +1010,6 @@ async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {})
     }
   }
 
-  // 4. Liked tracks
   for (const row of signals.likedRows) {
     const mtId = Number(row.master_track_id);
     const bias = ensureTrackBias(mtId);
@@ -930,7 +1027,6 @@ async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {})
     }
   }
 
-  // 5. Saved tracks
   for (const row of signals.savedRows) {
     const mtId = Number(row.master_track_id);
     const bias = ensureTrackBias(mtId);
@@ -948,7 +1044,6 @@ async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {})
     }
   }
 
-  // 6. Playlists & Blends
   for (const row of signals.playlistRows) {
     const mtId = Number(row.master_track_id);
     const isBlend = row.playlist_type === 'Blend';
@@ -990,19 +1085,99 @@ async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {})
     .filter(([, score]) => score >= 1.5)
     .sort((a, b) => b[1] - a[1])[0] || null;
 
-  const [candidateRows, externalDiscovery] = await Promise.all([
-    fetchCandidatePool({
-      userId,
-      topArtistIds,
-      topGenreIds,
-      signalTrackIds: [...new Set(signalTrackIds)].slice(0, 100),
-      limit: 150,
-    }),
-    fetchExternalDiscovery({
-      topGenres: topGenreNames,
-      topPublicArtists,
-    }),
-  ]);
+  const uniqueSignalTrackIds = [...new Set(signalTrackIds)].slice(0, 100);
+  const candidateRows = await fetchCandidatePool({
+    userId,
+    topArtistIds,
+    topGenreIds,
+    signalTrackIds: uniqueSignalTrackIds,
+    limit: 150,
+  });
+
+  return storeProfile({
+    mode: 'personalized',
+    candidateRows,
+    knownKeys,
+    artistAffinity,
+    genreAffinity,
+    providerAffinity,
+    trackScoreBias,
+    topArtistIds,
+    topPublicArtists,
+    knownArtistNames,
+    topGenreIds,
+    topGenreNames,
+    preferredProviderEntry,
+    signalTrackIds: uniqueSignalTrackIds,
+  });
+}
+
+async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {}) {
+  const safeLimit = clampLimit(limit);
+  const poolCache = getPoolResponseCache();
+  const cacheKey = `${userId ?? 'anon'}:${safeLimit}`;
+  if (poolCache) {
+    const cached = poolCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.value;
+    }
+  }
+
+  const cacheAndReturn = (result) => {
+    if (poolCache) {
+      poolCache.put(cacheKey, { value: result, expiresAt: Date.now() + RESPONSE_CACHE_TTL_MS });
+    }
+    return result;
+  };
+
+  const profile = await buildViewerProfile(userId);
+
+  if (profile.mode === 'cold_start') {
+    const coldEntries = profile.candidateRows.map((row) => ({
+      track: formatCandidateTrack(row),
+      score: Number(row.total_plays) || 0,
+      reasons: [{ kind: 'catalog_popular', label: 'Popular in OmniStream catalog' }],
+    }));
+
+    const popularItems = selectDiverseItems(coldEntries, safeLimit);
+    const autoQueueItems = spaceAdjacentArtists(popularItems).slice(0, safeLimit);
+
+    return cacheAndReturn({
+      mode: 'cold_start',
+      source_status: defaultSourceStatus(popularItems.length > 0),
+      shelves: popularItems.length > 0
+        ? [
+            {
+              id: 'popular_catalog',
+              title: 'Popular on OmniStream',
+              subtitle: userId
+                ? 'Start playing or liking tracks to personalize your shelves'
+                : 'Top playable tracks from the catalog',
+              status: 'ok',
+              items: popularItems.map((e) => ({ track: toWireTrack(e.track), reasons: e.reasons })),
+            },
+          ]
+        : [],
+      autoQueue: autoQueueItems.map((e) => ({ track: toWireTrack(e.track), reasons: e.reasons })),
+    });
+  }
+
+  const {
+    candidateRows,
+    knownKeys,
+    artistAffinity,
+    genreAffinity,
+    trackScoreBias,
+    topPublicArtists,
+    knownArtistNames,
+    topGenreNames,
+    preferredProviderEntry,
+  } = profile;
+
+  const externalDiscovery = await fetchExternalDiscovery({
+    topGenres: topGenreNames,
+    topPublicArtists,
+  });
 
   const isKnownTrack = (track) => identityKeysForTrack(track).some((k) => knownKeys.has(k));
 
@@ -1198,8 +1373,763 @@ async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {})
   });
 }
 
+function parseArtistPairs(raw) {
+  const list = [];
+  if (typeof raw !== 'string' || !raw.trim()) return list;
+  for (const pair of raw.split('||')) {
+    const sep = pair.indexOf('::');
+    if (sep === -1) continue;
+    const id = Number(pair.slice(0, sep));
+    const name = pair.slice(sep + 2).trim();
+    if (name) {
+      list.push({ artist_id: Number.isInteger(id) && id > 0 ? id : null, name });
+    }
+  }
+  return list;
+}
+
+async function resolvePlaylistContext(playlistId, userId) {
+  if (playlistId == null) return null;
+
+  const rows = await db.query(
+    `SELECT playlist_id, owner_id, title, playlist_type, is_public
+     FROM Playlists
+     WHERE playlist_id = ?
+     LIMIT 1`,
+    [playlistId]
+  );
+  const playlist = rows?.[0];
+  if (!playlist) {
+    const err = new Error('Playlist not found');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  let canAccess = false;
+  if (userId && Number(playlist.owner_id) === Number(userId)) {
+    canAccess = true;
+  } else if (userId) {
+    const collab = await db.query(
+      `SELECT permission_level
+       FROM Playlist_Collaborators
+       WHERE playlist_id = ? AND user_id = ?
+       LIMIT 1`,
+      [playlistId, userId]
+    );
+    if (collab?.length > 0) canAccess = true;
+  }
+  if (!canAccess && Boolean(playlist.is_public)) {
+    canAccess = true;
+  }
+  if (!canAccess) {
+    const err = new Error('Forbidden: you do not have access to this playlist');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const trackRows = await db.query(
+    `SELECT pt.master_track_id, mt.title, mt.duration_seconds, mt.isrc_code,
+            mt.genre_id, g.genre_name,
+            (SELECT MAX(lu.owner_id) FROM Local_Uploads lu WHERE lu.master_track_id = mt.master_track_id) AS local_upload_owner_id,
+            GROUP_CONCAT(DISTINCT CONCAT(a.artist_id, '::', a.name) SEPARATOR '||') AS artist_pairs,
+            GROUP_CONCAT(DISTINCT CONCAT(ps.platform, '::', ps.external_track_id) SEPARATOR '||') AS platform_source_pairs
+     FROM Playlist_Tracks pt
+     LEFT JOIN Master_Tracks mt ON mt.master_track_id = pt.master_track_id
+     LEFT JOIN Genres g ON g.genre_id = mt.genre_id
+     LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
+     LEFT JOIN Artists a ON a.artist_id = ta.artist_id
+     LEFT JOIN Platform_Sources ps
+       ON ps.master_track_id = mt.master_track_id
+       AND ps.is_available = TRUE
+       AND ps.platform IN ('Spotify', 'YouTube', 'SoundCloud')
+     WHERE pt.playlist_id = ?
+     GROUP BY pt.master_track_id, mt.title, mt.duration_seconds, mt.isrc_code, mt.genre_id, g.genre_name
+     LIMIT 200`,
+    [playlistId]
+  ).catch(() => []);
+
+  const seedArtistWeights = new Map();
+  const seedGenreWeights = new Map();
+  const seedTrackIds = [];
+  const exclusionDescs = [];
+
+  for (const row of trackRows || []) {
+    const mtId = Number(row.master_track_id);
+    if (!Number.isInteger(mtId) || mtId <= 0) continue;
+
+    const isOtherPrivateUpload =
+      row.local_upload_owner_id != null
+      && (!userId || Number(row.local_upload_owner_id) !== Number(userId));
+
+    if (isOtherPrivateUpload) {
+      exclusionDescs.push(normalizeTrackDescriptor({ master_track_id: mtId }));
+      continue;
+    }
+
+    seedTrackIds.push(mtId);
+    const artists = parseArtistPairs(row.artist_pairs);
+    const linkedSources = parsePlatformSourcePairs(row.platform_source_pairs);
+
+    exclusionDescs.push(normalizeTrackDescriptor({
+      master_track_id: mtId,
+      title: row.title,
+      artists: artists.map((a) => a.name),
+      duration_seconds: Number(row.duration_seconds) || 0,
+      isrc: row.isrc_code,
+      linked_sources: linkedSources,
+    }));
+
+    for (const a of artists) {
+      const key = cleanArtistName(a.name) || normalizeText(a.name);
+      if (key) {
+        seedArtistWeights.set(key, {
+          name: a.name,
+          weight: (seedArtistWeights.get(key)?.weight || 0) + 1,
+        });
+      }
+    }
+    if (row.genre_name && String(row.genre_name).toLowerCase() !== 'unclassified') {
+      const gKey = normalizeText(row.genre_name);
+      if (gKey) {
+        seedGenreWeights.set(gKey, {
+          name: String(row.genre_name),
+          weight: (seedGenreWeights.get(gKey)?.weight || 0) + 1,
+        });
+      }
+    }
+  }
+
+  return {
+    playlistId,
+    title: String(playlist.title || '').trim(),
+    playlistType: String(playlist.playlist_type || 'Manual'),
+    seedTrackIds,
+    seedArtistWeights,
+    seedGenreWeights,
+    exclusionDescs,
+  };
+}
+
+async function resolveSeedContext(seed, userId) {
+  if (!seed) return null;
+
+  const resolved = {
+    master_track_id: seed.master_track_id,
+    provider: seed.provider,
+    external_id: seed.external_id,
+    artist_name: seed.artist_name,
+    title: seed.title,
+    artists: [...(seed.artists || [])],
+    genre_name: seed.genre_name,
+    isrc: seed.isrc,
+    duration_ms: seed.duration_ms || 0,
+    linked_sources: [],
+    hasTrackIdentity: Boolean(
+      seed.master_track_id != null
+      || (seed.provider && seed.external_id)
+      || seed.isrc
+      || (seed.title && (seed.artists?.length > 0 || seed.artist_name))
+    ),
+  };
+
+  if (seed.artist_name && !resolved.artists.some((a) => normalizeText(a) === normalizeText(seed.artist_name))) {
+    resolved.artists.unshift(seed.artist_name);
+  }
+
+  if (seed.master_track_id != null) {
+    let rows = null;
+    try {
+      rows = await db.query(
+        `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.isrc_code,
+                mt.status, mt.is_demo, mt.genre_id, g.genre_name,
+                (SELECT MAX(lu.owner_id) FROM Local_Uploads lu WHERE lu.master_track_id = mt.master_track_id) AS local_upload_owner_id,
+                GROUP_CONCAT(DISTINCT CONCAT(a.artist_id, '::', a.name) SEPARATOR '||') AS artist_pairs,
+                GROUP_CONCAT(DISTINCT CONCAT(ps.platform, '::', ps.external_track_id) SEPARATOR '||') AS platform_source_pairs
+         FROM Master_Tracks mt
+         LEFT JOIN Genres g ON g.genre_id = mt.genre_id
+         LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
+         LEFT JOIN Artists a ON a.artist_id = ta.artist_id
+         LEFT JOIN Platform_Sources ps
+           ON ps.master_track_id = mt.master_track_id
+           AND ps.is_available = TRUE
+           AND ps.platform IN ('Spotify', 'YouTube', 'SoundCloud')
+         WHERE mt.master_track_id = ?
+         GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, mt.isrc_code,
+                  mt.status, mt.is_demo, mt.genre_id, g.genre_name
+         LIMIT 1`,
+        [seed.master_track_id]
+      );
+    } catch {
+      // Fail closed: if private-upload ownership cannot be verified, do not enrich seed from DB
+      return resolved;
+    }
+
+    const row = rows?.[0];
+    if (row) {
+      if (row.local_upload_owner_id != null && (!userId || Number(row.local_upload_owner_id) !== Number(userId))) {
+        const err = new Error('Seed track not found');
+        err.statusCode = 404;
+        throw err;
+      }
+      if (row.status === 'Active' && !Boolean(row.is_demo)) {
+        if (!resolved.title && row.title) resolved.title = String(row.title);
+        if (!resolved.duration_ms && Number(row.duration_seconds) > 0) {
+          resolved.duration_ms = Number(row.duration_seconds) * 1000;
+        }
+        if (!resolved.isrc && row.isrc_code) resolved.isrc = normalizeIsrc(row.isrc_code) || null;
+        if (!resolved.genre_name && row.genre_name && String(row.genre_name).toLowerCase() !== 'unclassified') {
+          resolved.genre_name = String(row.genre_name);
+        }
+        const dbArtists = parseArtistPairs(row.artist_pairs).map((a) => a.name);
+        if (dbArtists.length > 0 && resolved.artists.length === 0) {
+          resolved.artists = dbArtists;
+        }
+        if (!resolved.artist_name && dbArtists.length > 0) {
+          resolved.artist_name = dbArtists[0];
+        }
+        resolved.linked_sources = parsePlatformSourcePairs(row.platform_source_pairs);
+      }
+    }
+  }
+
+  return resolved;
+}
+
+async function enrichExcludeDescriptors(excludeList) {
+  const baseDescs = excludeList.map((entry) => normalizeTrackDescriptor(entry));
+  const mtIds = [...new Set(
+    excludeList
+      .map((entry) => entry.master_track_id)
+      .filter((id) => Number.isInteger(id) && id > 0)
+  )].slice(0, 100);
+
+  if (mtIds.length === 0) return baseDescs;
+
+  const placeholders = mtIds.map(() => '?').join(', ');
+  const rows = await db.query(
+    `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.isrc_code,
+            GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
+            GROUP_CONCAT(DISTINCT CONCAT(ps.platform, '::', ps.external_track_id) SEPARATOR '||') AS platform_source_pairs
+     FROM Master_Tracks mt
+     LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
+     LEFT JOIN Artists a ON a.artist_id = ta.artist_id
+     LEFT JOIN Platform_Sources ps
+       ON ps.master_track_id = mt.master_track_id
+       AND ps.is_available = TRUE
+       AND ps.platform IN ('Spotify', 'YouTube', 'SoundCloud')
+     WHERE mt.master_track_id IN (${placeholders})
+       AND mt.status = 'Active'
+       AND mt.is_demo = FALSE
+       AND NOT EXISTS (
+         SELECT 1 FROM Local_Uploads lu
+         WHERE lu.master_track_id = mt.master_track_id
+       )
+     GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, mt.isrc_code`,
+    mtIds
+  ).catch(() => []);
+
+  const byId = new Map();
+  for (const row of rows || []) {
+    byId.set(Number(row.master_track_id), row);
+  }
+
+  return excludeList.map((entry, idx) => {
+    const dbRow = entry.master_track_id ? byId.get(entry.master_track_id) : null;
+    if (!dbRow) return baseDescs[idx];
+    return normalizeTrackDescriptor({
+      master_track_id: entry.master_track_id,
+      provider: entry.provider,
+      external_id: entry.external_id,
+      isrc: entry.isrc || dbRow.isrc_code,
+      title: entry.title || dbRow.title,
+      artists: entry.artists?.length > 0 ? entry.artists : dbRow.artists,
+      duration_ms: entry.duration_ms || (Number(dbRow.duration_seconds) || 0) * 1000,
+      linked_sources: parsePlatformSourcePairs(dbRow.platform_source_pairs),
+    });
+  });
+}
+
+async function fetchCoOccurrenceScores(seedTrackIds, userId) {
+  const uniqueSeeds = [...new Set(seedTrackIds.filter((id) => Number.isInteger(id) && id > 0))].slice(0, 20);
+  if (uniqueSeeds.length === 0) return new Map();
+
+  const seedPlaceholders = uniqueSeeds.map(() => '?').join(', ');
+  const safeUid = userId != null ? Number(userId) : 0;
+
+  const [playlistCoRows, likedCoRows] = await Promise.all([
+    db.query(
+      `SELECT pt2.master_track_id, COUNT(DISTINCT pt2.playlist_id) AS co_count
+       FROM Playlist_Tracks pt1
+       INNER JOIN Playlists p ON p.playlist_id = pt1.playlist_id
+       LEFT JOIN Playlist_Collaborators pc
+         ON pc.playlist_id = p.playlist_id AND pc.user_id = ?
+       INNER JOIN Playlist_Tracks pt2
+         ON pt2.playlist_id = pt1.playlist_id
+         AND pt2.master_track_id NOT IN (${seedPlaceholders})
+       INNER JOIN Master_Tracks mt ON mt.master_track_id = pt2.master_track_id
+       WHERE pt1.master_track_id IN (${seedPlaceholders})
+         AND (p.is_public = TRUE OR p.owner_id = ? OR pc.user_id IS NOT NULL)
+         AND mt.status = 'Active'
+         AND mt.is_demo = FALSE
+         AND NOT EXISTS (
+           SELECT 1 FROM Local_Uploads lu
+           WHERE lu.master_track_id = mt.master_track_id
+         )
+       GROUP BY pt2.master_track_id
+       ORDER BY co_count DESC
+       LIMIT 40`,
+      [safeUid, ...uniqueSeeds, ...uniqueSeeds, safeUid]
+    ).catch(() => []),
+    db.query(
+      `SELECT ult2.master_track_id, COUNT(DISTINCT ult2.user_id) AS co_count
+       FROM User_Liked_Tracks ult1
+       INNER JOIN User_Liked_Tracks ult2
+         ON ult2.user_id = ult1.user_id
+         AND ult2.master_track_id NOT IN (${seedPlaceholders})
+       INNER JOIN Master_Tracks mt ON mt.master_track_id = ult2.master_track_id
+       WHERE ult1.master_track_id IN (${seedPlaceholders})
+         AND ult1.user_id = ?
+         AND mt.status = 'Active'
+         AND mt.is_demo = FALSE
+         AND NOT EXISTS (
+           SELECT 1 FROM Local_Uploads lu
+           WHERE lu.master_track_id = mt.master_track_id
+         )
+       GROUP BY ult2.master_track_id
+       ORDER BY co_count DESC
+       LIMIT 40`,
+      [...uniqueSeeds, ...uniqueSeeds, safeUid]
+    ).catch(() => []),
+  ]);
+
+  const scores = new Map();
+  for (const row of playlistCoRows || []) {
+    const id = Number(row.master_track_id);
+    const cnt = Number(row.co_count) || 0;
+    if (Number.isInteger(id) && id > 0 && cnt > 0) {
+      scores.set(id, (scores.get(id) || 0) + cnt * 1.4);
+    }
+  }
+  for (const row of likedCoRows || []) {
+    const id = Number(row.master_track_id);
+    const cnt = Number(row.co_count) || 0;
+    if (Number.isInteger(id) && id > 0 && cnt > 0) {
+      scores.set(id, (scores.get(id) || 0) + cnt * 1.1);
+    }
+  }
+  return scores;
+}
+
+function recordViewerExposure(viewerKey, contextKey, chosenEntries) {
+  const exposureCache = getViewerExposureCache(viewerKey);
+  if (!exposureCache) return;
+  const now = Date.now();
+  for (const entry of chosenEntries) {
+    const t = entry.track;
+    const key = t._kind === 'local'
+      ? `mt:${t.master_track_id}`
+      : `${t.provider}:${t.external_id}`;
+    const existing = exposureCache.get(key);
+    if (existing && now - existing.lastSeenAt < RECENT_EXPOSURE_TTL_MS) {
+      if (existing.lastContextKey !== contextKey) {
+        exposureCache.put(key, {
+          count: Math.min(existing.count + 1, 5),
+          lastSeenAt: now,
+          lastContextKey: contextKey,
+        });
+      }
+    } else {
+      exposureCache.put(key, {
+        count: 1,
+        lastSeenAt: now,
+        lastContextKey: contextKey,
+      });
+    }
+  }
+}
+
+function getExposurePenalty(exposureCache, track, contextKey, now) {
+  if (!exposureCache) return 0;
+  const key = track._kind === 'local'
+    ? `mt:${track.master_track_id}`
+    : `${track.provider}:${track.external_id}`;
+  const entry = exposureCache.get(key);
+  if (!entry) return 0;
+  const ageMs = now - entry.lastSeenAt;
+  if (ageMs >= RECENT_EXPOSURE_TTL_MS) {
+    exposureCache.delete(key);
+    return 0;
+  }
+  if (entry.lastContextKey === contextKey) return 0;
+  const decay = Math.max(0.2, 1 - ageMs / RECENT_EXPOSURE_TTL_MS);
+  return Math.min(entry.count, 3) * 1.35 * decay;
+}
+
+async function getContextualSuggestions({ userId = null, body = {} } = {}) {
+  const validated = validateSuggestionsRequest(body);
+  const { surface, seed, query, playlistId, exclude, limit, rotation } = validated;
+
+  // Always enforce playlist access & seed privacy BEFORE reading any context cache
+  const [playlistContext, seedContext] = await Promise.all([
+    resolvePlaylistContext(playlistId, userId),
+    resolveSeedContext(seed, userId),
+  ]);
+
+  const contextKey = buildContextKey({ surface, seed, query, playlistId });
+  const viewerKey = userId != null ? `u:${userId}` : 'anon';
+  const contextCacheKey = `${viewerKey}|${contextKey}`;
+  const contextCache = getContextScoreCache();
+
+  let baseScored = null;
+  let hasLocalCandidates = true;
+
+  if (contextCache) {
+    const cached = contextCache.get(contextCacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      baseScored = cached.scored;
+      hasLocalCandidates = cached.hasLocalCandidates;
+    }
+  }
+
+  if (!baseScored) {
+    const profile = await buildViewerProfile(userId);
+    const {
+      candidateRows,
+      knownKeys,
+      artistAffinity,
+      genreAffinity,
+      trackScoreBias,
+      preferredProviderEntry,
+      signalTrackIds,
+    } = profile;
+
+    // Collect seed track IDs for bounded co-occurrence query (NEVER using `exclude`!)
+    const coOccurrenceSeedIds = [];
+    if (seedContext?.master_track_id) coOccurrenceSeedIds.push(seedContext.master_track_id);
+    if (playlistContext?.seedTrackIds?.length) coOccurrenceSeedIds.push(...playlistContext.seedTrackIds);
+    if (coOccurrenceSeedIds.length === 0 && signalTrackIds.length > 0) {
+      coOccurrenceSeedIds.push(...signalTrackIds.slice(0, 10));
+    }
+
+    const coOccurrenceScores = await fetchCoOccurrenceScores(coOccurrenceSeedIds, userId);
+
+    // Fetch any co-occurring tracks not already present in base candidateRows (bounded, non-fatal)
+    const candidateById = new Map();
+    for (const row of candidateRows) {
+      candidateById.set(Number(row.master_track_id), row);
+    }
+    const missingCoIds = [...coOccurrenceScores.keys()]
+      .filter((id) => !candidateById.has(id))
+      .slice(0, 30);
+    if (missingCoIds.length > 0) {
+      const extraRows = await fetchCandidatePool({
+        userId: userId || 0,
+        signalTrackIds: missingCoIds,
+        limit: 30,
+      }).catch(() => []);
+      for (const row of extraRows) {
+        const id = Number(row.master_track_id);
+        if (!candidateById.has(id)) candidateById.set(id, row);
+      }
+    }
+
+    const allLocalRows = [...candidateById.values()];
+    hasLocalCandidates = allLocalRows.length > 0;
+
+    // Build candidate list from local catalog + ALREADY-CACHED live discovery metadata (ZERO fresh provider fanout!)
+    const formattedCandidates = [
+      ...allLocalRows.map((row) => ({
+        track: formatCandidateTrack(row),
+        artistIds: typeof row.artist_ids === 'string' && row.artist_ids.trim()
+          ? row.artist_ids.split(',').map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
+          : [],
+      })),
+      ...getCachedDiscoveryLiveTracks().map((track) => ({
+        track,
+        artistIds: [],
+      })),
+    ];
+
+    // Context seed feature maps
+    const contextArtistWeights = new Map();
+    const contextGenreWeights = new Map();
+
+    if (seedContext) {
+      for (const artist of seedContext.artists || []) {
+        const key = cleanArtistName(artist) || normalizeText(artist);
+        if (key) {
+          contextArtistWeights.set(key, {
+            name: artist,
+            weight: (contextArtistWeights.get(key)?.weight || 0) + 3.0,
+          });
+        }
+      }
+      if (seedContext.genre_name && String(seedContext.genre_name).toLowerCase() !== 'unclassified') {
+        const gKey = normalizeText(seedContext.genre_name);
+        if (gKey) {
+          contextGenreWeights.set(gKey, {
+            name: seedContext.genre_name,
+            weight: (contextGenreWeights.get(gKey)?.weight || 0) + 3.0,
+          });
+        }
+      }
+    }
+
+    if (playlistContext) {
+      for (const [k, v] of playlistContext.seedArtistWeights.entries()) {
+        const existing = contextArtistWeights.get(k);
+        contextArtistWeights.set(k, {
+          name: existing?.name || v.name,
+          weight: (existing?.weight || 0) + Math.min(v.weight, 4) * 1.4,
+        });
+      }
+      for (const [k, v] of playlistContext.seedGenreWeights.entries()) {
+        const existing = contextGenreWeights.get(k);
+        contextGenreWeights.set(k, {
+          name: existing?.name || v.name,
+          weight: (existing?.weight || 0) + Math.min(v.weight, 4) * 1.2,
+        });
+      }
+    }
+
+    const normQuery = query ? normalizeText(query) : '';
+    const exposureCache = getViewerExposureCache(viewerKey);
+    const now = Date.now();
+    const isKnownTrack = (track) => identityKeysForTrack(track).some((k) => knownKeys.has(k));
+
+    const scored = [];
+    for (const { track, artistIds } of formattedCandidates) {
+      let score = 0;
+      const reasons = [];
+
+      const candCleanArtists = (track.artist_list || [])
+        .map((a) => cleanArtistName(a) || normalizeText(a))
+        .filter(Boolean);
+      const candNormGenre = track.genre_name && String(track.genre_name).toLowerCase() !== 'unclassified'
+        ? normalizeText(track.genre_name)
+        : '';
+
+      // 1. Surface & seed contextual affinity
+      let matchedContextArtist = null;
+      for (const aKey of candCleanArtists) {
+        const hit = contextArtistWeights.get(aKey);
+        if (hit && (!matchedContextArtist || hit.weight > matchedContextArtist.weight)) {
+          matchedContextArtist = hit;
+        }
+      }
+      if (matchedContextArtist) {
+        const mult = surface === 'artist' ? 3.2 : (surface === 'track' || surface === 'queue' ? 2.4 : 1.8);
+        score += Math.min(matchedContextArtist.weight, 6) * mult;
+        if (surface === 'artist') {
+          reasons.push({ kind: 'seed_artist', label: `More from ${matchedContextArtist.name}` });
+        } else if (surface === 'playlist' || surface === 'blend') {
+          reasons.push({
+            kind: surface === 'blend' ? 'blend_context' : 'playlist_context',
+            label: `Matches ${matchedContextArtist.name} in this ${surface}`,
+          });
+        } else {
+          reasons.push({ kind: 'seed_artist', label: `Because of ${matchedContextArtist.name}` });
+        }
+      }
+
+      const matchedContextGenre = candNormGenre ? contextGenreWeights.get(candNormGenre) : null;
+      if (matchedContextGenre) {
+        const mult = surface === 'queue' || surface === 'track' ? 2.0 : (surface === 'playlist' || surface === 'blend' ? 1.8 : 1.4);
+        score += Math.min(matchedContextGenre.weight, 5) * mult;
+        reasons.push({
+          kind: surface === 'queue' ? 'queue_continuity' : 'seed_genre',
+          label: surface === 'queue'
+            ? `Flows with your ${matchedContextGenre.name} queue`
+            : `Matches ${matchedContextGenre.name} vibe`,
+        });
+      }
+
+      // 2. Search surface lexical affinity
+      if (normQuery) {
+        const titleSim = tokenOverlapRatio(normQuery, track.title);
+        const artistSim = tokenOverlapRatio(normQuery, track.artists);
+        const genreSim = candNormGenre ? tokenOverlapRatio(normQuery, candNormGenre) : 0;
+        const albumSim = track.album_title ? tokenOverlapRatio(normQuery, track.album_title) : 0;
+        const exactSub =
+          normalizeText(track.title).includes(normQuery)
+          || normalizeText(track.artists).includes(normQuery)
+          || (candNormGenre && candNormGenre.includes(normQuery));
+        const lexical = Math.max(titleSim * 1.1, artistSim * 1.0, genreSim * 0.9, albumSim * 0.7) + (exactSub ? 0.5 : 0);
+        if (lexical > 0.15) {
+          score += lexical * (surface === 'search' ? 10.0 : 5.0);
+          reasons.push({ kind: 'search_context', label: `Matches "${query}"` });
+        }
+      }
+
+      // 3. Co-occurrence signal (bounded Playlist_Tracks & User_Liked_Tracks)
+      const coScore = track.master_track_id != null ? (coOccurrenceScores.get(track.master_track_id) || 0) : 0;
+      if (coScore > 0) {
+        score += Math.min(Math.log2(coScore + 1) * 3.8, 11.0);
+        reasons.push({ kind: 'co_occurrence', label: 'Frequently paired in playlists and likes' });
+      }
+
+      // 4. Queue duration continuity bonus
+      if (surface === 'queue' && seedContext?.duration_ms > 0 && track.duration_ms > 0) {
+        const diffSec = Math.abs(seedContext.duration_ms - track.duration_ms) / 1000;
+        if (diffSec <= 45) {
+          score += 1.0;
+          if (!reasons.some((r) => r.kind === 'queue_continuity')) {
+            reasons.push({ kind: 'queue_continuity', label: 'Smooth pacing for your queue' });
+          }
+        }
+      }
+
+      // 5. Viewer taste profile affinity (artist, genre, provider)
+      let bestArtistAff = null;
+      for (const aId of artistIds) {
+        const aff = artistAffinity.get(aId);
+        if (aff && aff.score > 0 && (!bestArtistAff || aff.score > bestArtistAff.score)) {
+          bestArtistAff = aff;
+        }
+      }
+      if (bestArtistAff) {
+        score += bestArtistAff.score * (surface === 'home' || surface === 'library' ? 1.25 : 0.75);
+        reasons.push({
+          kind: bestArtistAff.followed ? 'followed_artist' : 'artist_affinity',
+          label: bestArtistAff.followed
+            ? `Because you follow ${bestArtistAff.name}`
+            : `Because you listen to ${bestArtistAff.name}`,
+        });
+      }
+
+      const gAff = track.genre_id != null ? genreAffinity.get(track.genre_id) : null;
+      if (gAff && gAff.score > 0 && gAff.name) {
+        score += gAff.score * (surface === 'home' || surface === 'library' ? 0.9 : 0.55);
+        reasons.push({ kind: 'genre_affinity', label: `Matches your ${gAff.name} listening` });
+      }
+
+      // 6. Novelty boost for unheard/unsaved tracks
+      const known = isKnownTrack(track);
+      if (!known) {
+        const noveltyBonus = surface === 'library' ? 3.5 : (surface === 'home' ? 2.8 : 2.0);
+        score += noveltyBonus;
+        if (surface === 'library') {
+          reasons.push({ kind: 'library_complement', label: 'Fresh pick to complement your library' });
+        } else if (reasons.length < 2) {
+          reasons.push({ kind: 'novel_discovery', label: 'Fresh pick you have not played yet' });
+        }
+      } else if (surface === 'library') {
+        // Library surface focuses on complementing existing library with new tracks
+        score -= 3.0;
+      }
+
+      // 7. Playback feedback skip penalty & completion boost
+      const bias = track.master_track_id != null ? trackScoreBias.get(track.master_track_id) : null;
+      let heavilySkipped = false;
+      if (bias) {
+        score += bias.positive * 0.45;
+        score -= bias.penalty * 2.2;
+        if (bias.penalty >= 2.0 && bias.penalty > bias.positive) {
+          heavilySkipped = true;
+        }
+      }
+
+      // 8. Preferred provider & blend multi-platform lift
+      if (preferredProviderEntry && track.available_platforms.includes(preferredProviderEntry[0])) {
+        score += 0.6;
+      }
+      if (surface === 'blend' && track.available_sources > 1) {
+        score += 0.8;
+      }
+
+      // 9. Catalog popularity tie-breaker
+      score += Math.log10(Math.max(1, (track.total_plays || 0) + 1)) * 0.35;
+
+      // 10. Bounded per-viewer recent-exposure penalty (from prior contexts)
+      score -= getExposurePenalty(exposureCache, track, contextKey, now);
+
+      if (reasons.length === 0) {
+        reasons.push({ kind: 'catalog_popular', label: 'Popular in OmniStream catalog' });
+      }
+
+      const uniqueReasons = [];
+      const seenKinds = new Set();
+      for (const r of reasons) {
+        if (!seenKinds.has(r.kind)) {
+          seenKinds.add(r.kind);
+          uniqueReasons.push(r);
+        }
+        if (uniqueReasons.length >= 2) break;
+      }
+
+      scored.push({
+        track,
+        score,
+        reasons: uniqueReasons,
+        heavilySkipped,
+        _aliasDesc: normalizeTrackDescriptor(track),
+      });
+    }
+
+    scored.sort(
+      (a, b) =>
+        b.score - a.score
+        || (b.track.total_plays || 0) - (a.track.total_plays || 0)
+        || (a.track.master_track_id || Number.MAX_SAFE_INTEGER) - (b.track.master_track_id || Number.MAX_SAFE_INTEGER)
+        || String(a.track.external_id || '').localeCompare(String(b.track.external_id || ''))
+    );
+
+    baseScored = scored;
+    if (contextCache) {
+      contextCache.put(contextCacheKey, {
+        scored: baseScored,
+        hasLocalCandidates,
+        expiresAt: Date.now() + RESPONSE_CACHE_TTL_MS,
+      });
+    }
+  }
+
+  // Build hard alias exclusion descriptors (filter-only: exclude + playlist tracks + seed track identity)
+  const excludeDescs = await enrichExcludeDescriptors(exclude);
+  const hardExclusions = [...excludeDescs];
+  if (playlistContext?.exclusionDescs?.length) {
+    hardExclusions.push(...playlistContext.exclusionDescs);
+  }
+  if (seedContext?.hasTrackIdentity) {
+    hardExclusions.push(normalizeTrackDescriptor(seedContext));
+  }
+
+  const filtered = baseScored.filter((entry) => !isAliasedToAny(entry._aliasDesc, hardExclusions));
+  const nonSkipped = filtered.filter((entry) => !entry.heavilySkipped);
+  const eligible = nonSkipped.length > 0 ? nonSkipped : filtered;
+
+  const rotated = rotateCloseCandidates(eligible, contextKey, rotation);
+
+  const seedArtistKey = seedContext?.artist_name
+    ? primaryArtistKeyOf({ primary_artist_name: seedContext.artist_name })
+    : (seedContext?.artists?.[0] ? primaryArtistKeyOf({ primary_artist_name: seedContext.artists[0] }) : null);
+
+  const chosen = selectDiverseSuggestions(rotated, {
+    limit,
+    maxPerArtist: MAX_PER_ARTIST_PER_SHELF,
+    seedArtistKey,
+    surface,
+    rotation,
+  });
+
+  if (rotation === 0 && chosen.length > 0) {
+    recordViewerExposure(viewerKey, contextKey, chosen);
+  }
+
+  return {
+    items: chosen.map((entry) => ({
+      track: toSuggestionWireTrack(entry.track),
+      reasons: entry.reasons.map((r) => ({ kind: r.kind, label: r.label })),
+    })),
+    source_status: defaultSourceStatus(hasLocalCandidates),
+    context_key: contextKey,
+    generated_at: new Date().toISOString(),
+  };
+}
+
 module.exports = {
   clampLimit,
   recencyDecay,
   getRecommendations,
+  getContextualSuggestions,
 };

@@ -15,6 +15,7 @@ import {
 } from './ui/Icons';
 import { formatCount, formatDuration, formatLongDuration, playlistTypeLabel } from '../lib/format';
 import GuestArtistPicker from './GuestArtistPicker';
+import SuggestionShelf from './SuggestionShelf';
 
 const HOME_TABS = [
   { key: 'all', label: 'All' },
@@ -62,6 +63,11 @@ export default function HomeView({
   onBlendWithUser,
   onRetryAll,
   onLikeError,
+  statsByKey = {},
+  queueTracks = [],
+  queueRevision = 0,
+  onRegisterVisibleTracks,
+  onRequestAddToPlaylist,
 }) {
   const [tab, setTab] = useState('all');
   const featuredPlaylists = playlists.slice(0, 8);
@@ -832,6 +838,28 @@ export default function HomeView({
             })}
           </div>
         </section>
+      )}
+
+      {tab === 'all' && (
+        <SuggestionShelf
+          surface="home"
+          excludeTracks={[...tracks.slice(0, 20), ...queueTracks]}
+          limit={12}
+          variant="grid"
+          title="Fresh picks for your room"
+          subtitle="Contextual suggestions excluding what is already visible or queued"
+          token={token}
+          queueRevision={queueRevision}
+          statsByKey={statsByKey}
+          onRegisterVisibleTracks={onRegisterVisibleTracks}
+          onPlayTrack={onPlayTrack}
+          onPlayNext={onPlayNext}
+          onAddToQueue={onAddToQueue}
+          onAddToPlaylist={onRequestAddToPlaylist}
+          onOpenCredits={onOpenCredits}
+          onRequireAuth={onOpenAuth}
+          onLikeError={onLikeError}
+        />
       )}
     </div>
   );

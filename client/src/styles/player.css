@@ -16,6 +16,52 @@
   overflow: hidden;
 }
 
+/* Anchor slot inside NowPlayingPanel for the single root-mounted PersistentPlayerHost */
+.np-stage-anchor {
+  position: relative;
+  width: 100%;
+  min-height: 96px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.22);
+  border: 1px solid var(--color-line);
+}
+
+.right-panel.is-expanded .np-stage-anchor {
+  max-width: 56rem;
+  width: 100%;
+  margin-inline: auto;
+}
+
+/* Single root-mounted persistent player host: media layer stays mounted; overlay sits as sibling */
+.persistent-root-host {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.persistent-root-host.is-parked {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 340px;
+  height: 192px;
+  visibility: hidden;
+  pointer-events: none;
+  overflow: hidden;
+}
+.persistent-media-layer {
+  position: relative;
+  width: 100%;
+}
+.persistent-overlay-layer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: 10px;
+  border: 1px solid var(--color-line);
+  background: var(--color-raised);
+}
+
 /* Keep single persistent player host mounted with valid non-zero geometry even when hidden */
 .np-stage-slot.is-hidden {
   position: fixed;
@@ -798,5 +844,15 @@
   }
   .autoqueue-toggle {
     min-height: 2.35rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .persistent-root-host,
+  .suggestion-card,
+  .suggestion-compact-row,
+  .stat-chip.is-refreshing {
+    transition: none !important;
+    animation: none !important;
   }
 }

@@ -110,9 +110,17 @@ function createFeedbackRateLimiter({ windowMs = 60_000, max = 60 } = {}) {
 
     const key = req.ip || req.socket?.remoteAddress || 'unknown';
     const now = Date.now();
-    if (now - lastCleanupAt >= windowMs) {
+    if (now - lastCleanupAt >= windowMs || hits.size >= 5000) {
       for (const [client, entry] of hits) {
         if (now >= entry.resetAt) hits.delete(client);
+      }
+      if (hits.size >= 5000) {
+        let removed = 0;
+        for (const client of hits.keys()) {
+          hits.delete(client);
+          removed += 1;
+          if (removed >= 1000) break;
+        }
       }
       lastCleanupAt = now;
     }
@@ -142,6 +150,7 @@ function createFeedbackRateLimiter({ windowMs = 60_000, max = 60 } = {}) {
 }
 
 const feedbackRateLimiter = createFeedbackRateLimiter({ windowMs: 60_000, max: 60 });
+const countsRateLimiter = createFeedbackRateLimiter({ windowMs: 60_000, max: 90 });
 const PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload']);
 const LIVE_PROVIDERS = new Set(['Spotify', 'YouTube', 'SoundCloud']);
 const FEEDBACK_OUTCOMES = new Set(['skipped', 'completed']);
@@ -503,22 +512,32 @@ router.post('/', requireAuth, async (req, res, next) => {
   }
 });
 
-router.post('/counts', optionalAuth, async (req, res, next) => {
-  try {
-    const rawIncludeReported = req.body?.include_reported;
-    if (rawIncludeReported !== undefined && typeof rawIncludeReported !== 'boolean') {
-      return res.status(400).json({ error: 'include_reported must be a boolean' });
+router.post(
+  '/counts',
+  (req, res, next) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Vary', 'Authorization');
+    next();
+  },
+  countsRateLimiter,
+  optionalAuth,
+  async (req, res, next) => {
+    try {
+      const rawIncludeReported = req.body?.include_reported;
+      if (rawIncludeReported !== undefined && typeof rawIncludeReported !== 'boolean') {
+        return res.status(400).json({ error: 'include_reported must be a boolean' });
+      }
+      const result = await getTrackPlayCounts({
+        tracks: req.body?.tracks,
+        userId: req.user?.user_id || null,
+        includeReported: rawIncludeReported !== undefined ? rawIncludeReported : true,
+      });
+      return res.json(result);
+    } catch (err) {
+      next(err);
     }
-    const result = await getTrackPlayCounts({
-      tracks: req.body?.tracks,
-      userId: req.user?.user_id || null,
-      includeReported: rawIncludeReported !== undefined ? rawIncludeReported : true,
-    });
-    return res.json(result);
-  } catch (err) {
-    next(err);
   }
-});
+);
 
 router.get('/recent', requireAuth, async (req, res, next) => {
   try {

@@ -1,3 +1,5 @@
+import { areTracksAliases, getSuggestionTrackKey } from './suggestions.js';
+
 let nextEntryCounter = 1;
 
 export function getTrackKey(track) {
@@ -527,4 +529,104 @@ export function stepQueueWithOptions(state, delta, options = {}) {
   const stepped = stepQueue(state, delta);
   if (!stepped) return null;
   return { ...stepped, repeated: false };
+}
+
+export function applyReplaceUpcoming(state, newTracks = []) {
+  const snap = normalizeQueueSnapshot(state);
+  const incomingEntries = (Array.isArray(newTracks) ? newTracks : [])
+    .map((item) => item?.track || item)
+    .filter(Boolean)
+    .map(createQueueEntry);
+
+  if (snap.queue.length === 0 || snap.queueIndex < 0) {
+    return {
+      queue: incomingEntries,
+      baseQueue: incomingEntries.length > 0 ? [...incomingEntries] : null,
+      currentUid: null,
+      queueIndex: -1,
+    };
+  }
+
+  // Strictly protect currentUid and the played prefix through queueIndex
+  const prefix = snap.queue.slice(0, snap.queueIndex + 1);
+  const nextQueue = [...prefix, ...incomingEntries];
+  const prefixUids = new Set(prefix.map((entry) => entry.uid));
+  const preservedBase = snap.baseQueue
+    ? snap.baseQueue.filter((entry) => prefixUids.has(entry.uid))
+    : [...prefix];
+  const nextBase = [...preservedBase, ...incomingEntries];
+
+  return {
+    queue: nextQueue,
+    baseQueue: nextBase.length > 0 ? nextBase : null,
+    currentUid: snap.currentUid,
+    queueIndex: snap.queueIndex,
+  };
+}
+
+export function applySwapUpcomingEntry(state, targetUid, replacementTrack) {
+  const snap = normalizeQueueSnapshot(state);
+  const track = replacementTrack?.track || replacementTrack;
+  if (!targetUid || !track) return { ...snap, swapped: false };
+  // Refuse to modify currentUid or played entries before queueIndex
+  if (snap.currentUid && targetUid === snap.currentUid) {
+    return { ...snap, swapped: false };
+  }
+  const idx = snap.queue.findIndex((entry) => entry.uid === targetUid);
+  if (idx < 0) return { ...snap, swapped: false };
+  if (snap.queueIndex >= 0 && idx <= snap.queueIndex) {
+    return { ...snap, swapped: false };
+  }
+
+  const replacementEntry = createQueueEntry(track);
+  const nextQueue = snap.queue.map((entry, i) => (i === idx ? replacementEntry : entry));
+  const nextBase = snap.baseQueue
+    ? snap.baseQueue.map((entry) => (entry.uid === targetUid ? replacementEntry : entry))
+    : null;
+
+  return {
+    queue: nextQueue,
+    baseQueue: nextBase && nextBase.length > 0 ? nextBase : null,
+    currentUid: snap.currentUid,
+    queueIndex: snap.queueIndex,
+    swapped: true,
+    replacedUid: targetUid,
+    newUid: replacementEntry.uid,
+  };
+}
+
+export function filterUniqueSuggestions(suggestions = [], existingTracks = [], dismissedKeys = null) {
+  const dismissed = dismissedKeys instanceof Set
+    ? dismissedKeys
+    : new Set(Array.isArray(dismissedKeys) ? dismissedKeys : []);
+  const dismissedLower = new Set();
+  for (const k of dismissed) {
+    if (typeof k === 'string' && k) dismissedLower.add(k.toLowerCase());
+  }
+  const acceptedTracks = (Array.isArray(existingTracks) ? existingTracks : [])
+    .map((item) => item?.track || item)
+    .filter(Boolean);
+  const result = [];
+
+  for (const item of Array.isArray(suggestions) ? suggestions : []) {
+    const track = item?.track || item;
+    if (!track || typeof track !== 'object') continue;
+    const legacyKey = getTrackKey(track);
+    const sugKey = getSuggestionTrackKey(track);
+    const peKey = track.provider && track.external_id
+      ? `live:${String(track.provider).trim()}:${String(track.external_id).trim()}`.toLowerCase()
+      : '';
+    if (
+      (legacyKey && (dismissed.has(legacyKey) || dismissedLower.has(legacyKey.toLowerCase()))) ||
+      (sugKey && (dismissed.has(sugKey) || dismissedLower.has(sugKey.toLowerCase()))) ||
+      (peKey && dismissedLower.has(peKey))
+    ) {
+      continue;
+    }
+    const isDuplicate = acceptedTracks.some((existing) => areTracksAliases(existing, track));
+    if (isDuplicate) continue;
+    acceptedTracks.push(track);
+    result.push(item);
+  }
+  return result;
 }

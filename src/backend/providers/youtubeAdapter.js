@@ -650,21 +650,55 @@ async function getPlaylistMetadata(accessToken, playlistId, options = {}) {
   };
 }
 
+function attachPlayCountMeta(map, meta) {
+  Object.defineProperty(map, 'meta', {
+    value: meta,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  return map;
+}
+
 async function fetchVideoViewCounts(videoIds = [], options = {}) {
+  const results = new Map();
+  const missingIds = new Set();
+  const failedIds = new Set();
+  const rateLimitedIds = new Set();
+
   const apiKey = getApiKey();
   if (!apiKey && !options.accessToken) {
-    return new Map();
+    return attachPlayCountMeta(results, {
+      ok: false,
+      unconfigured: true,
+      rateLimited: false,
+      retryAfterSeconds: null,
+      missingIds,
+      failedIds,
+      rateLimitedIds,
+    });
   }
   const uniqueIds = [...new Set(
     (Array.isArray(videoIds) ? videoIds : [])
       .map((id) => extractYouTubeVideoId(String(id || ''), null))
       .filter(Boolean)
   )];
-  const results = new Map();
-  if (!uniqueIds.length) return results;
+  if (!uniqueIds.length) {
+    return attachPlayCountMeta(results, {
+      ok: true,
+      rateLimited: false,
+      retryAfterSeconds: null,
+      missingIds,
+      failedIds,
+      rateLimitedIds,
+    });
+  }
 
   const headers = options.accessToken ? { Authorization: `Bearer ${options.accessToken}` } : {};
   const asOf = new Date().toISOString();
+  let ok = true;
+  let rateLimited = false;
+  let retryAfterSeconds = null;
 
   for (let offset = 0; offset < uniqueIds.length; offset += 50) {
     const batch = uniqueIds.slice(offset, offset + 50);
@@ -674,31 +708,69 @@ async function fetchVideoViewCounts(videoIds = [], options = {}) {
     });
     if (apiKey) params.set('key', apiKey);
 
-    const data = await requestProviderJson(
-      `https://www.googleapis.com/youtube/v3/videos?${params.toString()}`,
-      {
-        headers,
-        signal: options.signal,
-        timeoutMs: VIDEO_DETAILS_TIMEOUT_MS,
-        operation: 'youtube.videos.list',
-      },
-      PROVIDER
-    );
+    try {
+      const data = await requestProviderJson(
+        `https://www.googleapis.com/youtube/v3/videos?${params.toString()}`,
+        {
+          headers,
+          signal: options.signal,
+          timeoutMs: VIDEO_DETAILS_TIMEOUT_MS,
+          retry: false,
+          operation: 'youtube.videos.list',
+        },
+        PROVIDER
+      );
 
-    for (const item of data.items || []) {
-      const rawViewCount = item?.statistics?.viewCount;
-      if (rawViewCount != null && /^\d+$/.test(String(rawViewCount).trim())) {
-        results.set(String(item.id), {
-          provider: PROVIDER,
-          external_id: String(item.id),
-          kind: 'views',
-          value: String(rawViewCount).trim(),
-          as_of: asOf,
-        });
+      const foundInBatch = new Set();
+      for (const item of data.items || []) {
+        const rawViewCount = item?.statistics?.viewCount;
+        if (item?.id && rawViewCount != null && /^\d+$/.test(String(rawViewCount).trim())) {
+          const vid = String(item.id);
+          foundInBatch.add(vid);
+          results.set(vid, {
+            provider: PROVIDER,
+            external_id: vid,
+            kind: 'views',
+            value: String(rawViewCount).trim(),
+            as_of: asOf,
+          });
+        }
+      }
+      for (const id of batch) {
+        if (!foundInBatch.has(id)) {
+          missingIds.add(id);
+        }
+      }
+    } catch (err) {
+      ok = false;
+      const isRateLimited =
+        err?.code === 'RATE_LIMITED'
+        || err?.code === 'QUOTA_EXCEEDED'
+        || err?.statusCode === 429;
+      if (isRateLimited) {
+        rateLimited = true;
+        if (err?.retryAfterSeconds != null && Number.isFinite(Number(err.retryAfterSeconds)) && Number(err.retryAfterSeconds) > 0) {
+          retryAfterSeconds = Math.max(retryAfterSeconds || 0, Math.ceil(Number(err.retryAfterSeconds)));
+        }
+        for (let rem = offset; rem < uniqueIds.length; rem += 1) {
+          rateLimitedIds.add(uniqueIds[rem]);
+        }
+        break;
+      }
+      for (const id of batch) {
+        failedIds.add(id);
       }
     }
   }
-  return results;
+
+  return attachPlayCountMeta(results, {
+    ok,
+    rateLimited,
+    retryAfterSeconds,
+    missingIds,
+    failedIds,
+    rateLimitedIds,
+  });
 }
 
 async function fetchMusicChart(regionCode, options = {}) {

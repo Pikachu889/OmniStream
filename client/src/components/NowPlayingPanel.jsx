@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
-import PersistentPlayerHost from './PersistentPlayerHost';
 import LyricsPanel from './LyricsPanel';
+import SuggestionShelf from './SuggestionShelf';
 import ProviderMark, { providerLabel } from './ui/ProviderMark';
 import TrackArtwork from './ui/TrackArtwork';
 import LikeButton from './ui/LikeButton';
@@ -11,7 +11,6 @@ import {
   CollapseIcon,
   ExpandIcon,
   ExternalIcon,
-  ListPlusIcon,
   RepeatIcon,
   ShuffleIcon,
   TrashIcon,
@@ -20,6 +19,7 @@ import {
 import { displayArtists, formatDuration } from '../lib/format';
 import { getTrackKey } from '../lib/queue';
 import { deriveSourceDropdownOptions } from '../lib/sourceDiscovery';
+import { getPlaybackStatusLabel } from '../lib/playbackStateMachine';
 
 const SOURCE_PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload'];
 const ROW_TRANSITION = {
@@ -58,7 +58,7 @@ function CreditsMiniIcon() {
 }
 
 export default function NowPlayingPanel({
-  playerRef,
+  stageAnchorRef = null,
   mode,
   expanded,
   onChangeMode,
@@ -67,44 +67,40 @@ export default function NowPlayingPanel({
   track,
   stream,
   loading,
-  fallbackLoading = false,
   error,
-  fallbackExhausted = null,
-  localAudioSrc,
-  localNotice,
   preferredPlatform,
   sources = [],
   sourceDiscovery = null,
   onChangePlatform,
   onUseAutoSource,
-  onRetryPlayback,
-  onEmbedFailure,
   onOpenCredits,
   onMilestonesUnlocked,
   queue,
   queueIndex,
+  queueRevision = 0,
+  onPlayTrack,
+  onPlayNext,
+  onAddToQueue,
+  onReplaceUpcoming,
+  onSwapUpcoming,
   onPlayQueueIndex,
   onRemoveQueueEntry,
   onReorderQueue,
   onClearQueue,
-  autoQueue = [],
-  autoQueueSourceStatus = null,
   autoContinue = false,
   onToggleAutoContinue,
-  onPromoteAutoQueue,
-  onDismissAutoQueue,
+  onQueueSuggestionsChange,
   queueAnnouncement = '',
   isPlaying,
   autoplayBlocked = false,
   onResumeAutoplay,
-  onAutoplayBlocked,
+  observedState = 'idle',
+  observedReason = '',
+  unexpectedMute = null,
   volume = 1,
   muted = false,
   onVolumeChange,
   onToggleMute,
-  initialSeekSeconds = null,
-  onSeekApplied,
-  replayToken = 0,
   repeatMode = 'off',
   onCycleRepeat,
   shuffle = false,
@@ -112,14 +108,12 @@ export default function NowPlayingPanel({
   positionSeconds = 0,
   durationSeconds = 0,
   activeTrackStats = null,
+  activeTrackStatsMeta = null,
+  statsByKey = {},
+  onRegisterVisibleTracks,
   authToken = '',
   onRequireAuth,
   onLikeError,
-  playbackIdentity,
-  sourceGeneration = 0,
-  onTrackEnded,
-  onPlaybackStateChange,
-  onProgress,
 }) {
   const [notesOpen, setNotesOpen] = useState(false);
   const [dragState, setDragState] = useState(null); // { fromIdx, overIdx, pointerId, offsetY, startY }
@@ -317,6 +311,27 @@ export default function NowPlayingPanel({
 
   const upcomingCount =
     queueIndex >= 0 ? Math.max(queue.length - queueIndex - 1, 0) : queue.length;
+  const upcomingQueueEntries = useMemo(
+    () => (queueIndex >= 0 ? queue.slice(queueIndex + 1) : queue),
+    [queue, queueIndex]
+  );
+  const queueExcludeTracks = useMemo(
+    () => [...(track ? [track] : []), ...queue.map((e) => e.track).filter(Boolean)],
+    [track, queue]
+  );
+  const queueTailTrack = queue.length > 0 ? queue[queue.length - 1]?.track : null;
+  const statusLabel = getPlaybackStatusLabel({ observedState, requestedPlaying: isPlaying, lastReason: observedReason });
+  const stageAnchorHeight = !track
+    ? 96
+    : platform === 'YouTube'
+      ? (expanded ? 420 : 196)
+      : platform === 'Spotify'
+        ? (expanded ? 352 : 160)
+        : platform === 'SoundCloud'
+          ? (expanded ? 220 : 172)
+          : platform === 'Local_Upload'
+            ? 84
+            : 124;
 
   return (
     <aside
@@ -391,40 +406,15 @@ export default function NowPlayingPanel({
       </div>
 
       <motion.div className="right-panel-scroll" layoutScroll>
-        {/* Single persistent player container: hidden via CSS when viewing Lyrics, Queue, or closed so iframe/audio never unmounts */}
-        <div
-          className={`np-stage-slot ${showNowPlaying ? '' : 'is-hidden'}`.trim()}
-          aria-hidden={!showNowPlaying}
-          inert={!showNowPlaying}
-        >
-          <PersistentPlayerHost
-            ref={playerRef}
-            track={track}
-            stream={stream}
-            loading={loading}
-            fallbackLoading={fallbackLoading}
-            error={error}
-            fallbackExhausted={fallbackExhausted}
-            localAudioSrc={localAudioSrc}
-            localNotice={localNotice}
-            preferredPlatform={preferredPlatform}
-            onUseAutoSource={onUseAutoSource}
-            onRetryPlayback={onRetryPlayback}
-            onEmbedFailure={onEmbedFailure}
-            isPlaying={isPlaying}
-            volume={effectiveVolume}
-            muted={muted}
-            initialSeekSeconds={initialSeekSeconds}
-            onSeekApplied={onSeekApplied}
-            replayToken={replayToken}
-            playbackIdentity={playbackIdentity}
-            sourceGeneration={sourceGeneration}
-            onTrackEnded={onTrackEnded}
-            onPlaybackStateChange={onPlaybackStateChange}
-            onAutoplayBlocked={onAutoplayBlocked}
-            onProgress={onProgress}
+        {/* Anchor slot for the single root-mounted PersistentPlayerHost so the iframe/audio DOM node never moves or unmounts */}
+        {showNowPlaying && (
+          <div
+            ref={stageAnchorRef}
+            className="np-stage-anchor"
+            style={{ minHeight: `${stageAnchorHeight}px` }}
+            aria-label="Active media player stage"
           />
-        </div>
+        )}
 
         {showNowPlaying && autoplayBlocked && track && (
           <div className="alert alert-warn flex flex-wrap items-center justify-between gap-2" role="status">
@@ -432,6 +422,17 @@ export default function NowPlayingPanel({
             {onResumeAutoplay && (
               <button type="button" className="btn btn-primary btn-sm" onClick={onResumeAutoplay}>
                 Resume playback
+              </button>
+            )}
+          </div>
+        )}
+
+        {showNowPlaying && unexpectedMute === true && track && (
+          <div className="alert alert-info flex flex-wrap items-center justify-between gap-2" role="status">
+            <span>Player audio appears muted unexpectedly.</span>
+            {onToggleMute && (
+              <button type="button" className="btn btn-secondary btn-sm" onClick={onToggleMute}>
+                Unmute
               </button>
             )}
           </div>
@@ -450,6 +451,11 @@ export default function NowPlayingPanel({
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-1.5">
                   {platform && <ProviderMark platform={platform} />}
+                  {statusLabel && (
+                    <span className={`badge ${observedState === 'playing' ? 'badge-ok' : observedState === 'stalled' || observedState === 'error' || observedState === 'autoplay_blocked' ? 'badge-demo' : 'badge-muted'}`}>
+                      {statusLabel}
+                    </span>
+                  )}
                   {preferredPlatform && (
                     <span className="badge badge-signal">Manual source</span>
                   )}
@@ -487,7 +493,7 @@ export default function NowPlayingPanel({
                 )}
                 {activeTrackStats && (
                   <div className="mt-2">
-                    <TrackStatsBadge stats={activeTrackStats} />
+                    <TrackStatsBadge stats={activeTrackStats} meta={activeTrackStatsMeta} />
                   </div>
                 )}
               </div>
@@ -626,6 +632,28 @@ export default function NowPlayingPanel({
               )}
             </div>
           </div>
+        )}
+
+        {showNowPlaying && track && (
+          <SuggestionShelf
+            surface="track"
+            seed={track}
+            excludeTracks={queueExcludeTracks}
+            limit={6}
+            variant="compact"
+            title="Similar tracks"
+            subtitle="Seeded by what is playing now"
+            token={authToken}
+            queueRevision={queueRevision}
+            statsByKey={statsByKey}
+            onRegisterVisibleTracks={onRegisterVisibleTracks}
+            onPlayTrack={onPlayTrack}
+            onPlayNext={onPlayNext}
+            onAddToQueue={onAddToQueue}
+            onOpenCredits={onOpenCredits}
+            onRequireAuth={onRequireAuth}
+            onLikeError={onLikeError}
+          />
         )}
 
         {showNowPlaying && (
@@ -831,11 +859,8 @@ export default function NowPlayingPanel({
             <section className="autoqueue-section" aria-label="Auto-queue suggestions">
               <div className="autoqueue-head">
                 <div>
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted">
-                    Auto-queue suggestions
-                  </h3>
-                  <p className="text-xs text-muted mt-0.5">
-                    Separate from your manual queue. Auto-continue only plays when Repeat is off and your queue ends.
+                  <p className="text-xs text-muted">
+                    Suggested tracks stay separate from your manual queue until you promote, append, swap, or replace upcoming. Auto-continue only runs when Repeat is off and your queue ends.
                   </p>
                 </div>
                 {onToggleAutoContinue && (
@@ -851,75 +876,29 @@ export default function NowPlayingPanel({
                 )}
               </div>
 
-              {autoQueue.length === 0 ? (
-                <p className="text-xs text-muted py-2">
-                  {autoQueueSourceStatus
-                    ? `No additional suggestions right now (${autoQueueSourceStatus}).`
-                    : 'No additional suggestions right now.'}
-                </p>
-              ) : (
-                <ul className="autoqueue-list" aria-label="Suggested next tracks">
-                  {autoQueue.map((item) => {
-                    const t = item.track;
-                    if (!t) return null;
-                    const tKey = getTrackKey(t);
-                    const tArtists = displayArtists(t.artists);
-                    const firstReason = item.reasons?.[0]?.label || '';
-                    return (
-                      <li key={tKey} className="autoqueue-row">
-                        <TrackArtwork
-                          src={t._kind === 'live' ? t.artwork_url : t.cover_art_url}
-                          title={t.title}
-                          artists={tArtists}
-                          size={32}
-                        />
-                        <div className="min-w-0 flex-1">
-                          <p className="queue-row-title">{t.title}</p>
-                          <p className="queue-row-sub">
-                            {tArtists}
-                            {firstReason ? ` · ${firstReason}` : ''}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-0.5">
-                          {onPromoteAutoQueue && (
-                            <button
-                              type="button"
-                              className="icon-btn icon-btn-sm"
-                              aria-label={`Add ${t.title} to queue`}
-                              title="Promote to queue"
-                              onClick={() => onPromoteAutoQueue(item)}
-                            >
-                              <ListPlusIcon width={14} height={14} />
-                            </button>
-                          )}
-                          {onOpenCredits && (
-                            <button
-                              type="button"
-                              className="icon-btn icon-btn-sm"
-                              aria-label={`Song credits for ${t.title}`}
-                              title="Song credits"
-                              onClick={() => onOpenCredits(t)}
-                            >
-                              <CreditsMiniIcon />
-                            </button>
-                          )}
-                          {onDismissAutoQueue && (
-                            <button
-                              type="button"
-                              className="icon-btn icon-btn-sm"
-                              aria-label={`Dismiss suggestion ${t.title}`}
-                              title="Dismiss for this session"
-                              onClick={() => onDismissAutoQueue(tKey)}
-                            >
-                              <CloseIcon width={13} height={13} />
-                            </button>
-                          )}
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
+              <SuggestionShelf
+                surface="queue"
+                seed={track || queueTailTrack}
+                excludeTracks={queueExcludeTracks}
+                limit={8}
+                variant="compact"
+                title="Auto-queue suggestions"
+                subtitle="Refresh anytime without touching the current track"
+                token={authToken}
+                queueRevision={queueRevision}
+                statsByKey={statsByKey}
+                onRegisterVisibleTracks={onRegisterVisibleTracks}
+                onSuggestionsChange={onQueueSuggestionsChange}
+                onPlayTrack={onPlayTrack}
+                onPlayNext={onPlayNext}
+                onAddToQueue={onAddToQueue}
+                onReplaceUpcoming={onReplaceUpcoming}
+                onSwapUpcoming={onSwapUpcoming}
+                upcomingQueueEntries={upcomingQueueEntries}
+                onOpenCredits={onOpenCredits}
+                onRequireAuth={onRequireAuth}
+                onLikeError={onLikeError}
+              />
             </section>
           </div>
         )}

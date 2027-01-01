@@ -6,6 +6,7 @@ import TrackArtwork from './ui/TrackArtwork';
 import ContextMenu from './ui/ContextMenu';
 import LikeButton from './ui/LikeButton';
 import SignalLoader from './ui/SignalLoader';
+import TrackStatsBadge from './ui/TrackStatsBadge';
 import {
   AlertIcon,
   ExternalIcon,
@@ -17,6 +18,7 @@ import {
 } from './ui/Icons';
 import { displayArtists, formatCount } from '../lib/format';
 import { getTrackKey } from '../lib/queue';
+import { buildStatsKey } from '../lib/listeningOccurrence';
 
 const DEFAULT_REGIONS = ['US', 'GLOBAL', 'GB', 'CA', 'AU', 'DE', 'FR', 'JP', 'KR', 'BR', 'IN', 'MX'];
 const DEFAULT_TIMEFRAMES = ['current', 'weekly'];
@@ -133,6 +135,8 @@ function adaptChartTrack(track, provider, contextGrant = '') {
 export default function ChartsView({
   authToken = '',
   activeTrackKey = '',
+  statsByKey,
+  onTracksLoaded,
   onPlayTrack,
   onPlayNext,
   onAddToQueue,
@@ -186,6 +190,13 @@ export default function ChartsView({
   const supportedRegions = data?.supported?.regions?.length ? data.supported.regions : DEFAULT_REGIONS;
   const supportedTimeframes = data?.supported?.timeframes?.length ? data.supported.timeframes : DEFAULT_TIMEFRAMES;
   const panels = Array.isArray(data?.panels) ? data.panels : [];
+
+  useEffect(() => {
+    const loadedPanels = Array.isArray(data?.panels) ? data.panels : [];
+    onTracksLoaded?.(loadedPanels.flatMap((panel) =>
+      (panel.items || []).map((item) => adaptChartTrack(item.track, panel.provider)).filter(Boolean)
+    ));
+  }, [data, onTracksLoaded]);
 
   // Exact canonical overlap ONLY (master_track_id or ISRC across >= 2 loaded panels)
   const overlapCanonicalKeys = useMemo(() => {
@@ -442,6 +453,7 @@ export default function ChartsView({
                               )}
                             </div>
                             <p className="track-sub">{artists}</p>
+                            <TrackStatsBadge stats={statsByKey?.[buildStatsKey(track)]} compact />
                             {(viewsText || streamsText) && (
                               <p className="chart-counts tabular">
                                 {viewsText ? `${viewsText} views` : ''}

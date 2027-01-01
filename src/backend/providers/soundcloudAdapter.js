@@ -14,7 +14,55 @@ const SEARCH_TIMEOUT_MS = 8_000;
 const LIST_TIMEOUT_MS = 12_000;
 const VERIFY_TIMEOUT_MS = 6_000;
 const WRITE_TIMEOUT_MS = 15_000;
+const PLAY_COUNT_MAX_CONCURRENCY = 3;
 let appTokenCache = { token: null, expiresAt: 0 };
+let activePlayCountRequests = 0;
+const playCountWaitQueue = [];
+
+function acquirePlayCountSlot(signal) {
+  if (activePlayCountRequests < PLAY_COUNT_MAX_CONCURRENCY) {
+    activePlayCountRequests += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('aborted'));
+      return;
+    }
+    const waiter = {
+      resolve: () => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+    };
+    const onAbort = () => {
+      const idx = playCountWaitQueue.indexOf(waiter);
+      if (idx !== -1) playCountWaitQueue.splice(idx, 1);
+      reject(new Error('aborted'));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    playCountWaitQueue.push(waiter);
+  });
+}
+
+function releasePlayCountSlot() {
+  if (playCountWaitQueue.length > 0) {
+    const next = playCountWaitQueue.shift();
+    next.resolve();
+  } else {
+    activePlayCountRequests = Math.max(0, activePlayCountRequests - 1);
+  }
+}
+
+function attachPlayCountMeta(map, meta) {
+  Object.defineProperty(map, 'meta', {
+    value: meta,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  return map;
+}
 
 function getConfig() {
   return {
@@ -538,32 +586,96 @@ async function verifySource(externalTrackId, streamUri, options = {}) {
 }
 
 async function fetchTrackPlayCounts(externalIds = [], options = {}) {
+  const results = new Map();
+  const missingIds = new Set();
+  const failedIds = new Set();
+  const rateLimitedIds = new Set();
+
   // Strictly official SoundCloud API only; never scrape play counts.
   if (!isConfigured() && !options.accessToken) {
-    return new Map();
+    return attachPlayCountMeta(results, {
+      ok: false,
+      unconfigured: true,
+      rateLimited: false,
+      retryAfterSeconds: null,
+      missingIds,
+      failedIds,
+      rateLimitedIds,
+    });
   }
   const uniqueIds = [...new Set(
     (Array.isArray(externalIds) ? externalIds : [])
       .map((id) => String(id || '').trim())
       .filter((id) => /^\d+$/.test(id))
   )].slice(0, 50);
-  const results = new Map();
-  if (!uniqueIds.length) return results;
+  if (!uniqueIds.length) {
+    return attachPlayCountMeta(results, {
+      ok: true,
+      rateLimited: false,
+      retryAfterSeconds: null,
+      missingIds,
+      failedIds,
+      rateLimitedIds,
+    });
+  }
 
-  const token = options.accessToken || (await getAppAccessToken());
+  let token;
+  try {
+    token = options.accessToken || (await getAppAccessToken());
+  } catch (err) {
+    const isRateLimited =
+      err?.code === 'RATE_LIMITED'
+      || err?.code === 'QUOTA_EXCEEDED'
+      || err?.statusCode === 429;
+    const retryAfterSeconds =
+      isRateLimited && err?.retryAfterSeconds != null && Number.isFinite(Number(err.retryAfterSeconds)) && Number(err.retryAfterSeconds) > 0
+        ? Math.ceil(Number(err.retryAfterSeconds))
+        : null;
+    for (const id of uniqueIds) {
+      if (isRateLimited) rateLimitedIds.add(id);
+      else failedIds.add(id);
+    }
+    return attachPlayCountMeta(results, {
+      ok: false,
+      rateLimited: isRateLimited,
+      retryAfterSeconds,
+      missingIds,
+      failedIds,
+      rateLimitedIds,
+    });
+  }
+
   const asOf = new Date().toISOString();
-  const CONCURRENCY = 5;
+  let ok = true;
+  let rateLimited = false;
+  let retryAfterSeconds = null;
+  let nextIndex = 0;
+  const startedIds = new Set();
 
-  for (let i = 0; i < uniqueIds.length; i += CONCURRENCY) {
-    const batch = uniqueIds.slice(i, i + CONCURRENCY);
-    await Promise.allSettled(
-      batch.map(async (trackId) => {
+  const workerCount = Math.min(PLAY_COUNT_MAX_CONCURRENCY, uniqueIds.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (!rateLimited && !options.signal?.aborted) {
+      const currentIdx = nextIndex;
+      if (currentIdx >= uniqueIds.length) break;
+      nextIndex += 1;
+      const trackId = uniqueIds[currentIdx];
+
+      let slotAcquired = false;
+      try {
+        await acquirePlayCountSlot(options.signal);
+        slotAcquired = true;
+        if (rateLimited) {
+          rateLimitedIds.add(trackId);
+          break;
+        }
+        startedIds.add(trackId);
         const data = await requestProviderJson(
           `https://api.soundcloud.com/tracks/${encodeURIComponent(trackId)}`,
           {
             headers: { Authorization: `OAuth ${token}` },
             signal: options.signal,
             timeoutMs: VERIFY_TIMEOUT_MS,
+            retry: false,
             operation: 'soundcloud.track.get',
           },
           PROVIDER
@@ -577,11 +689,55 @@ async function fetchTrackPlayCounts(externalIds = [], options = {}) {
             value: String(count).trim(),
             as_of: asOf,
           });
+        } else {
+          missingIds.add(trackId);
         }
-      })
-    );
+      } catch (err) {
+        if (err?.code === 'NOT_FOUND' || err?.upstreamStatus === 404) {
+          missingIds.add(trackId);
+        } else if (
+          err?.code === 'RATE_LIMITED'
+          || err?.code === 'QUOTA_EXCEEDED'
+          || err?.statusCode === 429
+        ) {
+          rateLimited = true;
+          ok = false;
+          rateLimitedIds.add(trackId);
+          if (err?.retryAfterSeconds != null && Number.isFinite(Number(err.retryAfterSeconds)) && Number(err.retryAfterSeconds) > 0) {
+            retryAfterSeconds = Math.max(retryAfterSeconds || 0, Math.ceil(Number(err.retryAfterSeconds)));
+          }
+          break;
+        } else {
+          ok = false;
+          failedIds.add(trackId);
+        }
+      } finally {
+        if (slotAcquired) releasePlayCountSlot();
+      }
+    }
+  });
+
+  await Promise.allSettled(workers);
+
+  for (const id of uniqueIds) {
+    if (!results.has(id) && !missingIds.has(id) && !failedIds.has(id) && !rateLimitedIds.has(id)) {
+      if (rateLimited) {
+        rateLimitedIds.add(id);
+      } else if (!startedIds.has(id)) {
+        ok = false;
+        failedIds.add(id);
+      }
+    }
   }
-  return results;
+
+  return attachPlayCountMeta(results, {
+    ok,
+    rateLimited,
+    retryAfterSeconds,
+    missingIds,
+    failedIds,
+    rateLimitedIds,
+  });
 }
 
 async function listUserPlaylists(accessToken) {
@@ -681,4 +837,5 @@ module.exports = {
   fetchPlaylistTracksPage,
   fetchTrackPlayCounts,
   exportPlaylistTracks,
+  PLAY_COUNT_MAX_CONCURRENCY,
 };

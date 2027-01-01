@@ -55,6 +55,9 @@ export default function AudioPlayer({
   positionSeconds = 0,
   durationSeconds = 0,
   restoredPaused = false,
+  observedState = 'idle',
+  observedReason = '',
+  unexpectedMute = null,
   authToken = '',
   onRequireAuth,
   onLikeError,
@@ -126,6 +129,15 @@ export default function AudioPlayer({
     } else if (!stream) {
       statusText = 'No source resolved yet.';
       statusTone = 'is-warn';
+    } else if (observedState === 'autoplay_blocked') {
+      statusText = 'Tap to play · browser blocked autoplay.';
+      statusTone = 'is-warn';
+    } else if (supportsVolume && unexpectedMute === true) {
+      statusText = `Muted unexpectedly · ${providerLabel(platform)}`;
+      statusTone = 'is-warn';
+    } else if (observedState === 'stalled' || observedState === 'recovering' || observedState === 'error') {
+      statusText = observedReason || 'Playback stalled.';
+      statusTone = 'is-warn';
     } else if (isDiscoveringSources) {
       statusText = `Checking sources… (${providerLabel(platform) || 'active'})`;
     } else if (sourceDiscoveryError) {
@@ -137,7 +149,9 @@ export default function AudioPlayer({
         : localNotice || 'Preparing your upload…';
       if (!localAudioSrc) statusTone = 'is-warn';
     } else if (hasEmbed) {
-      if (restoredPaused && !isPlaying) {
+      if (observedState === 'buffering') {
+        statusText = `Buffering · ${providerLabel(platform)}`;
+      } else if (restoredPaused && !isPlaying) {
         statusText = `Restored paused · ${providerLabel(platform)}`;
       } else if (preferredPlatform) {
         statusText = `Manual source · ${providerLabel(platform)}`;
@@ -146,7 +160,9 @@ export default function AudioPlayer({
           ? `Switched from ${providerLabel(stream.fallback_from_platform) || stream.fallback_from_platform} to ${providerLabel(platform) || platform}.`
           : `Fallback source ready in ${providerLabel(platform)}.`;
       } else {
-        statusText = `Ready in the ${providerLabel(platform)} player.`;
+        statusText = observedState === 'playing'
+          ? `Playing in ${providerLabel(platform)}`
+          : `Ready in the ${providerLabel(platform)} player.`;
       }
     } else {
       statusText = 'No in-room player for this source.';

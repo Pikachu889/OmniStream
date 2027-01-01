@@ -5,6 +5,7 @@ import TrackArtwork from './ui/TrackArtwork';
 import ContextMenu from './ui/ContextMenu';
 import LikeButton from './ui/LikeButton';
 import TrackStatsBadge from './ui/TrackStatsBadge';
+import SuggestionShelf from './SuggestionShelf';
 import { AlbumIcon, ArtistIcon, ListPlusIcon, PlayIcon, QueueIcon, SearchIcon } from './ui/Icons';
 import { formatCount, formatDuration, formatMilliseconds } from '../lib/format';
 import { buildStatsKey } from '../lib/listeningOccurrence';
@@ -35,6 +36,9 @@ export default function SearchResultsView({
   onRequireAuth,
   onLikeError,
   statsByKey = {},
+  queueTracks = [],
+  queueRevision = 0,
+  onRegisterVisibleTracks,
 }) {
   const [providerTab, setProviderTab] = useState('all');
   const {
@@ -112,20 +116,41 @@ export default function SearchResultsView({
       </div>
 
       {!query ? (
-        <div className="state-block">
-          <span className="state-icon">
-            <SearchIcon />
-          </span>
-          <h1 className="state-title">Search across OmniStream</h1>
-          <p className="state-text">
-            Find tracks in your library and across Spotify, YouTube, and SoundCloud.
-          </p>
-          <div className="state-actions hidden md:flex">
-            <button type="button" onClick={onFocusSearch} className="btn btn-primary btn-sm">
-              Focus search
-            </button>
+        <>
+          <div className="state-block">
+            <span className="state-icon">
+              <SearchIcon />
+            </span>
+            <h1 className="state-title">Search across OmniStream</h1>
+            <p className="state-text">
+              Find tracks in your library and across Spotify, YouTube, and SoundCloud.
+            </p>
+            <div className="state-actions hidden md:flex">
+              <button type="button" onClick={onFocusSearch} className="btn btn-primary btn-sm">
+                Focus search
+              </button>
+            </div>
           </div>
-        </div>
+          <SuggestionShelf
+            surface="search"
+            excludeTracks={queueTracks}
+            limit={12}
+            variant="grid"
+            title="Discover something new"
+            subtitle="Jump into fresh tracks across providers before you even type"
+            token={token}
+            queueRevision={queueRevision}
+            statsByKey={statsByKey}
+            onRegisterVisibleTracks={onRegisterVisibleTracks}
+            onPlayTrack={onPlayTrack}
+            onPlayNext={onPlayNext}
+            onAddToQueue={onAddToQueue}
+            onAddToPlaylist={onRequestAddToPlaylist}
+            onOpenCredits={onOpenCredits}
+            onRequireAuth={onRequireAuth}
+            onLikeError={onLikeError}
+          />
+        </>
       ) : (
         <>
           <header className="view-header">
@@ -347,10 +372,32 @@ export default function SearchResultsView({
               </div>
 
               {displayRows.length === 0 ? (
-                <div className="state-block">
-                  <h2 className="state-title">No results in this view</h2>
-                  <p className="state-text">Try another source filter or broaden your search query.</p>
-                </div>
+                <>
+                  <div className="state-block">
+                    <h2 className="state-title">No results in this view</h2>
+                    <p className="state-text">Try another source filter or broaden your search query.</p>
+                  </div>
+                  <SuggestionShelf
+                    surface="search"
+                    query={query}
+                    excludeTracks={queueTracks}
+                    limit={12}
+                    variant="grid"
+                    title="Related suggestions"
+                    subtitle="Alternatives inspired by your query"
+                    token={token}
+                    queueRevision={queueRevision}
+                    statsByKey={statsByKey}
+                    onRegisterVisibleTracks={onRegisterVisibleTracks}
+                    onPlayTrack={onPlayTrack}
+                    onPlayNext={onPlayNext}
+                    onAddToQueue={onAddToQueue}
+                    onAddToPlaylist={onRequestAddToPlaylist}
+                    onOpenCredits={onOpenCredits}
+                    onRequireAuth={onRequireAuth}
+                    onLikeError={onLikeError}
+                  />
+                </>
               ) : (
                 <div className="search-result-list">
                   {displayRows.map(({ key, track: item, sources }) => {
@@ -514,6 +561,29 @@ export default function SearchResultsView({
                     {loadingMore ? 'Loading more…' : 'Load more results'}
                   </button>
                 </div>
+              )}
+
+              {displayRows.length > 0 && (
+                <SuggestionShelf
+                  surface="search"
+                  query={query}
+                  excludeTracks={[...local_results, ...provider_results, ...queueTracks]}
+                  limit={8}
+                  variant="grid"
+                  title="More like this search"
+                  subtitle="Distinct suggestions excluding current results and queue"
+                  token={token}
+                  queueRevision={queueRevision}
+                  statsByKey={statsByKey}
+                  onRegisterVisibleTracks={onRegisterVisibleTracks}
+                  onPlayTrack={onPlayTrack}
+                  onPlayNext={onPlayNext}
+                  onAddToQueue={onAddToQueue}
+                  onAddToPlaylist={onRequestAddToPlaylist}
+                  onOpenCredits={onOpenCredits}
+                  onRequireAuth={onRequireAuth}
+                  onLikeError={onLikeError}
+                />
               )}
             </>
           )}

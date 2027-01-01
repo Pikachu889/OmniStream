@@ -6,32 +6,100 @@ const youtubeAdapter = require('../providers/youtubeAdapter');
 const soundcloudAdapter = require('../providers/soundcloudAdapter');
 
 const REPORTED_COUNTS_CACHE_TTL_MS = 5 * 60 * 1000;
+const YOUTUBE_CACHE_TTL_MS = 90 * 1000;
+const SOUNDCLOUD_CACHE_TTL_MS = 150 * 1000;
+const SPOTIFY_CACHE_TTL_MS = Math.max(spotifyPlayCountAdapter.POSITIVE_CACHE_TTL_MS || 900_000, 300_000);
+const NEGATIVE_CACHE_TTL_MS = {
+  YouTube: 120 * 1000,
+  SoundCloud: 150 * 1000,
+  Spotify: 120 * 1000,
+};
+const TRANSIENT_BACKOFF_BASE_MS = 20 * 1000;
+const TRANSIENT_BACKOFF_JITTER_MS = 5 * 1000;
+const RATE_LIMIT_FALLBACK_COOLDOWN_MS = 60 * 1000;
+const UNCONFIGURED_CHECK_INTERVAL_MS = 5 * 60 * 1000;
+const MAX_ACTIVE_YOUTUBE_COUNT_BATCHES = 2;
+const MAX_YOUTUBE_COUNT_BATCH_SIZE = 50;
+
 const reportedCountsCache = new LRUCache(500);
+const youtubeCountDispatchOrder = new LRUCache(5000);
+const inFlightByTarget = new Map();
+const providerCooldownUntil = new Map();
+let activeYoutubeCountBatches = 0;
+let youtubeCountDispatchSequence = 0;
+
 const VALID_PROVIDERS = new Set(['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload']);
 const DECIMAL_STRING_RE = /^\d+$/;
 
 function resetPlayStatsCache() {
   reportedCountsCache.clear();
+  youtubeCountDispatchOrder.clear();
+  youtubeCountDispatchSequence = 0;
+  inFlightByTarget.clear();
+  providerCooldownUntil.clear();
   spotifyPlayCountAdapter.resetSpotifyPlayCountCache();
 }
 
-function getCachedCount(provider, externalId) {
-  const key = `${provider}:${externalId}`;
-  const entry = reportedCountsCache.get(key);
-  if (!entry) return undefined;
-  if (Date.now() >= entry.expiresAt) {
-    reportedCountsCache.delete(key);
-    return undefined;
-  }
-  return entry.value;
+function getPositiveTtlMs(provider) {
+  if (provider === 'YouTube') return YOUTUBE_CACHE_TTL_MS;
+  if (provider === 'SoundCloud') return SOUNDCLOUD_CACHE_TTL_MS;
+  if (provider === 'Spotify') return SPOTIFY_CACHE_TTL_MS;
+  return REPORTED_COUNTS_CACHE_TTL_MS;
 }
 
-function putCachedCount(provider, externalId, value, ttlMs = REPORTED_COUNTS_CACHE_TTL_MS) {
-  const key = `${provider}:${externalId}`;
-  reportedCountsCache.put(key, {
-    value: value || null,
-    expiresAt: Date.now() + ttlMs,
-  });
+function getNegativeTtlMs(provider) {
+  return NEGATIVE_CACHE_TTL_MS[provider] || 120 * 1000;
+}
+
+function getDefaultCountKind(provider) {
+  return provider === 'YouTube' ? 'views' : 'plays';
+}
+
+function addRateLimitJitter(baseMs) {
+  const maxJitter = Math.min(10_000, Math.max(1_000, Math.floor(baseMs * 0.1)));
+  return baseMs + Math.floor(Math.random() * maxJitter);
+}
+
+function computeTransientBackoffMs() {
+  return TRANSIENT_BACKOFF_BASE_MS + Math.floor(Math.random() * TRANSIENT_BACKOFF_JITTER_MS);
+}
+
+function isProviderConfigured(provider) {
+  if (provider === 'YouTube') return Boolean(youtubeAdapter.isSearchConfigured());
+  if (provider === 'SoundCloud') return Boolean(soundcloudAdapter.isConfigured());
+  if (provider === 'Spotify') return Boolean(spotifyPlayCountAdapter.isConfigured());
+  return false;
+}
+
+function buildStatusEntry(provider, externalId, { status, asOf = null, nextCheckAtMs, retryAfterSeconds = null }) {
+  const out = {
+    provider,
+    external_id: externalId,
+    status,
+    as_of: asOf || null,
+    next_check_at: new Date(nextCheckAtMs).toISOString(),
+  };
+  if (status === 'rate_limited') {
+    const fallbackSec = Math.max(1, Math.ceil((nextCheckAtMs - Date.now()) / 1000));
+    out.retry_after_seconds =
+      retryAfterSeconds != null && Number.isFinite(Number(retryAfterSeconds)) && Number(retryAfterSeconds) >= 1
+        ? Math.ceil(Number(retryAfterSeconds))
+        : fallbackSec;
+  }
+  return out;
+}
+
+function normalizeCountEntry(provider, externalId, raw) {
+  if (!raw || raw.value == null) return null;
+  const valStr = String(raw.value).trim();
+  if (!DECIMAL_STRING_RE.test(valStr)) return null;
+  return {
+    provider: raw.provider || provider,
+    external_id: raw.external_id || externalId,
+    kind: raw.kind || getDefaultCountKind(provider),
+    value: valStr,
+    as_of: raw.as_of || new Date(Date.now()).toISOString(),
+  };
 }
 
 function canonicalizeSourceExternalId(provider, rawExternalId, streamUri = null) {
@@ -42,6 +110,435 @@ function canonicalizeSourceExternalId(provider, rawExternalId, streamUri = null)
     return youtubeAdapter.extractYouTubeVideoId(rawExternalId, streamUri) || String(rawExternalId || '').trim();
   }
   return String(rawExternalId || '').trim();
+}
+
+function setProviderCooldown(provider, retryAfterSeconds = null) {
+  const now = Date.now();
+  const baseMs =
+    retryAfterSeconds != null && Number.isFinite(Number(retryAfterSeconds)) && Number(retryAfterSeconds) > 0
+      ? Math.ceil(Number(retryAfterSeconds)) * 1000
+      : RATE_LIMIT_FALLBACK_COOLDOWN_MS;
+  const targetUntil = now + addRateLimitJitter(baseMs);
+  const existing = providerCooldownUntil.get(provider) || 0;
+  const finalUntil = Math.max(existing, targetUntil);
+  providerCooldownUntil.set(provider, finalUntil);
+  return finalUntil;
+}
+
+async function fetchYoutubeViewCountsBounded(ids) {
+  if (activeYoutubeCountBatches >= MAX_ACTIVE_YOUTUBE_COUNT_BATCHES) {
+    // Keep existing values and retry later. Distinct IDs cannot bypass the provider-wide budget.
+    const deferred = new Map();
+    deferred.meta = { failedIds: new Set(ids) };
+    return deferred;
+  }
+
+  // Alias expansion can exceed the request's input limit. Dispatch only one
+  // upstream page and put unattempted/oldest IDs first on the next eligible poll.
+  const ranked = ids.map((id) => ({ id, order: youtubeCountDispatchOrder.get(id) ?? 0 }));
+  ranked.sort((a, b) => a.order - b.order);
+  const dispatched = ranked.slice(0, MAX_YOUTUBE_COUNT_BATCH_SIZE).map(({ id }) => id);
+  const deferred = ranked.slice(MAX_YOUTUBE_COUNT_BATCH_SIZE).map(({ id }) => id);
+  youtubeCountDispatchSequence += 1;
+  for (const id of dispatched) youtubeCountDispatchOrder.put(id, youtubeCountDispatchSequence);
+
+  activeYoutubeCountBatches += 1;
+  try {
+    const counts = await youtubeAdapter.fetchVideoViewCounts(dispatched, { signal: AbortSignal.timeout(6000) });
+    if (deferred.length === 0) return counts;
+
+    // Deferred IDs use transient retry freshness, never the negative cache for a known miss.
+    const meta = counts.meta || {};
+    counts.meta = meta.rateLimited
+      ? { ...meta, rateLimitedIds: new Set([...(meta.rateLimitedIds || []), ...deferred]) }
+      : { ...meta, failedIds: new Set([...(meta.failedIds || []), ...deferred]) };
+    return counts;
+  } finally {
+    activeYoutubeCountBatches -= 1;
+  }
+}
+
+async function resolveProviderTargets(allTargets) {
+  const resolvedByKey = new Map();
+  const waitPromises = [];
+  const toFetchByProvider = {
+    Spotify: [],
+    YouTube: [],
+    SoundCloud: [],
+  };
+  const priorLastGoodByKey = new Map();
+  const deferredByKey = new Map();
+  const now = Date.now();
+
+  for (const target of allTargets) {
+    const { provider, external_id: externalId } = target;
+    if (!provider || !externalId || provider === 'Local_Upload') continue;
+    const key = `${provider}:${externalId}`;
+    if (resolvedByKey.has(key) || deferredByKey.has(key)) continue;
+
+    // 1. Check cache (do NOT discard lastGood on expiry)
+    const cached = reportedCountsCache.get(key);
+    if (cached && now < cached.expiresAt) {
+      const effectiveStatus = cached.status === 'fresh' ? 'cached' : cached.status;
+      const retrySec = effectiveStatus === 'rate_limited'
+        ? Math.max(1, Math.ceil((cached.nextCheckAt - now) / 1000))
+        : null;
+      resolvedByKey.set(key, {
+        entry: cached.status === 'unavailable' ? null : cached.lastGood,
+        statusRecord: buildStatusEntry(provider, externalId, {
+          status: effectiveStatus,
+          asOf: cached.status === 'unavailable' ? null : (cached.lastGood?.as_of || null),
+          nextCheckAtMs: cached.nextCheckAt,
+          retryAfterSeconds: retrySec,
+        }),
+      });
+      continue;
+    }
+
+    const priorLastGood = cached?.lastGood || null;
+
+    // 2. Per-source singleflight deduplication
+    if (inFlightByTarget.has(key)) {
+      const inflightPromise = inFlightByTarget.get(key);
+      waitPromises.push(
+        inflightPromise.then((res) => {
+          resolvedByKey.set(key, res);
+        })
+      );
+      continue;
+    }
+
+    // 3. Unconfigured provider check
+    if (!isProviderConfigured(provider)) {
+      const nextCheckAtMs = now + UNCONFIGURED_CHECK_INTERVAL_MS;
+      resolvedByKey.set(key, {
+        entry: priorLastGood,
+        statusRecord: buildStatusEntry(provider, externalId, {
+          status: priorLastGood ? 'stale' : 'unavailable',
+          asOf: priorLastGood?.as_of || null,
+          nextCheckAtMs,
+        }),
+      });
+      continue;
+    }
+
+    // 4. Provider-level cooldown check (retain lastGood if available)
+    const cooldownEnd = providerCooldownUntil.get(provider) || 0;
+    if (cooldownEnd > now) {
+      const retryAfterSec = Math.max(1, Math.ceil((cooldownEnd - now) / 1000));
+      reportedCountsCache.put(key, {
+        lastGood: priorLastGood,
+        status: 'rate_limited',
+        expiresAt: cooldownEnd,
+        nextCheckAt: cooldownEnd,
+        retryAfterSeconds: retryAfterSec,
+      });
+      resolvedByKey.set(key, {
+        entry: priorLastGood,
+        statusRecord: buildStatusEntry(provider, externalId, {
+          status: 'rate_limited',
+          asOf: priorLastGood?.as_of || null,
+          nextCheckAtMs: cooldownEnd,
+          retryAfterSeconds: retryAfterSec,
+        }),
+      });
+      continue;
+    }
+
+    // 5. Enqueue for upstream fetch and register singleflight deferred immediately
+    let resolveTarget;
+    const promise = new Promise((resolve) => {
+      resolveTarget = resolve;
+    });
+    inFlightByTarget.set(key, promise);
+    deferredByKey.set(key, resolveTarget);
+    priorLastGoodByKey.set(key, priorLastGood);
+    toFetchByProvider[provider].push(externalId);
+    waitPromises.push(
+      promise.then((res) => {
+        resolvedByKey.set(key, res);
+      })
+    );
+  }
+
+  const runProviderBatch = async (provider, ids, fetcher) => {
+    if (!ids.length) return;
+    try {
+      const map = await fetcher(ids);
+      const completedAt = Date.now();
+      const meta = map?.meta || null;
+      const statusesMap = meta?.statuses instanceof Map ? meta.statuses : null;
+
+      let cooldownEnd = providerCooldownUntil.get(provider) || 0;
+      if (meta?.rateLimited) {
+        cooldownEnd = setProviderCooldown(provider, meta.retryAfterSeconds ?? null);
+      }
+
+      for (const id of ids) {
+        const key = `${provider}:${id}`;
+        const priorLastGood = priorLastGoodByKey.get(key) || null;
+        const rawVal = map instanceof Map ? map.get(id) : null;
+        const normalizedEntry = normalizeCountEntry(provider, id, rawVal);
+        const adapterStatus = statusesMap ? statusesMap.get(id) : null;
+
+        let resultObj;
+
+        if (adapterStatus) {
+          const parsedNext = Date.parse(adapterStatus.next_check_at);
+          const nextCheckAtMs = Number.isFinite(parsedNext) && parsedNext > completedAt
+            ? parsedNext
+            : completedAt + getPositiveTtlMs(provider);
+          const st = adapterStatus.status;
+          if (st === 'fresh' || st === 'cached') {
+            const entry = normalizedEntry || priorLastGood;
+            reportedCountsCache.put(key, {
+              lastGood: entry,
+              status: 'fresh',
+              expiresAt: nextCheckAtMs,
+              nextCheckAt: nextCheckAtMs,
+              retryAfterSeconds: null,
+            });
+            resultObj = {
+              entry,
+              statusRecord: buildStatusEntry(provider, id, {
+                status: st,
+                asOf: entry?.as_of || adapterStatus.as_of || null,
+                nextCheckAtMs,
+              }),
+            };
+          } else if (st === 'rate_limited') {
+            const effectiveEnd = Math.max(cooldownEnd, nextCheckAtMs);
+            const retrySec = adapterStatus.retry_after_seconds || Math.max(1, Math.ceil((effectiveEnd - completedAt) / 1000));
+            const retained = normalizedEntry || priorLastGood;
+            reportedCountsCache.put(key, {
+              lastGood: retained,
+              status: 'rate_limited',
+              expiresAt: effectiveEnd,
+              nextCheckAt: effectiveEnd,
+              retryAfterSeconds: retrySec,
+            });
+            resultObj = {
+              entry: retained,
+              statusRecord: buildStatusEntry(provider, id, {
+                status: 'rate_limited',
+                asOf: retained?.as_of || null,
+                nextCheckAtMs: effectiveEnd,
+                retryAfterSeconds: retrySec,
+              }),
+            };
+          } else if (st === 'stale') {
+            const retained = normalizedEntry || priorLastGood;
+            const status = retained ? 'stale' : 'unavailable';
+            reportedCountsCache.put(key, {
+              lastGood: retained,
+              status,
+              expiresAt: nextCheckAtMs,
+              nextCheckAt: nextCheckAtMs,
+              retryAfterSeconds: null,
+            });
+            resultObj = {
+              entry: retained,
+              statusRecord: buildStatusEntry(provider, id, {
+                status,
+                asOf: retained?.as_of || null,
+                nextCheckAtMs,
+              }),
+            };
+          } else {
+            // unavailable (deliberate miss or failure without lastGood)
+            const retained = meta?.failedIds?.has(id) ? priorLastGood : null;
+            const status = retained ? 'stale' : 'unavailable';
+            reportedCountsCache.put(key, {
+              lastGood: retained,
+              status,
+              expiresAt: nextCheckAtMs,
+              nextCheckAt: nextCheckAtMs,
+              retryAfterSeconds: null,
+            });
+            resultObj = {
+              entry: retained,
+              statusRecord: buildStatusEntry(provider, id, {
+                status,
+                asOf: retained?.as_of || null,
+                nextCheckAtMs,
+              }),
+            };
+          }
+        } else if (normalizedEntry) {
+          const ttlMs = getPositiveTtlMs(provider);
+          const expiresAt = completedAt + ttlMs;
+          reportedCountsCache.put(key, {
+            lastGood: normalizedEntry,
+            status: 'fresh',
+            expiresAt,
+            nextCheckAt: expiresAt,
+            retryAfterSeconds: null,
+          });
+          resultObj = {
+            entry: normalizedEntry,
+            statusRecord: buildStatusEntry(provider, id, {
+              status: 'fresh',
+              asOf: normalizedEntry.as_of,
+              nextCheckAtMs: expiresAt,
+            }),
+          };
+        } else if (
+          meta?.rateLimitedIds?.has(id)
+          || (meta?.rateLimited && !meta?.missingIds?.has(id) && !meta?.failedIds?.has(id))
+        ) {
+          const effectiveEnd = cooldownEnd > completedAt
+            ? cooldownEnd
+            : setProviderCooldown(provider, meta?.retryAfterSeconds ?? null);
+          const retrySec = Math.max(1, Math.ceil((effectiveEnd - completedAt) / 1000));
+          reportedCountsCache.put(key, {
+            lastGood: priorLastGood,
+            status: 'rate_limited',
+            expiresAt: effectiveEnd,
+            nextCheckAt: effectiveEnd,
+            retryAfterSeconds: retrySec,
+          });
+          resultObj = {
+            entry: priorLastGood,
+            statusRecord: buildStatusEntry(provider, id, {
+              status: 'rate_limited',
+              asOf: priorLastGood?.as_of || null,
+              nextCheckAtMs: effectiveEnd,
+              retryAfterSeconds: retrySec,
+            }),
+          };
+        } else if (
+          meta?.failedIds?.has(id)
+          || (meta && meta.ok === false && !meta?.missingIds?.has(id))
+        ) {
+          // Transient failure: retain lastGood as stale, short backoff + jitter, NO provider cooldown
+          const backoffMs = computeTransientBackoffMs();
+          const nextCheckAtMs = completedAt + backoffMs;
+          const status = priorLastGood ? 'stale' : 'unavailable';
+          reportedCountsCache.put(key, {
+            lastGood: priorLastGood,
+            status,
+            expiresAt: nextCheckAtMs,
+            nextCheckAt: nextCheckAtMs,
+            retryAfterSeconds: null,
+          });
+          resultObj = {
+            entry: priorLastGood,
+            statusRecord: buildStatusEntry(provider, id, {
+              status,
+              asOf: priorLastGood?.as_of || null,
+              nextCheckAtMs,
+            }),
+          };
+        } else {
+          // Deliberate miss (upstream succeeded without count for this ID): negative cache TTL, NO provider cooldown
+          const negTtlMs = getNegativeTtlMs(provider);
+          const nextCheckAtMs = completedAt + negTtlMs;
+          reportedCountsCache.put(key, {
+            lastGood: null,
+            status: 'unavailable',
+            expiresAt: nextCheckAtMs,
+            nextCheckAt: nextCheckAtMs,
+            retryAfterSeconds: null,
+          });
+          resultObj = {
+            entry: null,
+            statusRecord: buildStatusEntry(provider, id, {
+              status: 'unavailable',
+              asOf: null,
+              nextCheckAtMs,
+            }),
+          };
+        }
+
+        deferredByKey.get(key)(resultObj);
+      }
+    } catch (err) {
+      const failedAt = Date.now();
+      const isRateLimited =
+        err?.code === 'RATE_LIMITED'
+        || err?.code === 'QUOTA_EXCEEDED'
+        || err?.statusCode === 429;
+
+      if (isRateLimited) {
+        const cooldownEnd = setProviderCooldown(provider, err?.retryAfterSeconds ?? null);
+        const retrySec = Math.max(1, Math.ceil((cooldownEnd - failedAt) / 1000));
+        for (const id of ids) {
+          const key = `${provider}:${id}`;
+          const priorLastGood = priorLastGoodByKey.get(key) || null;
+          reportedCountsCache.put(key, {
+            lastGood: priorLastGood,
+            status: 'rate_limited',
+            expiresAt: cooldownEnd,
+            nextCheckAt: cooldownEnd,
+            retryAfterSeconds: retrySec,
+          });
+          deferredByKey.get(key)({
+            entry: priorLastGood,
+            statusRecord: buildStatusEntry(provider, id, {
+              status: 'rate_limited',
+              asOf: priorLastGood?.as_of || null,
+              nextCheckAtMs: cooldownEnd,
+              retryAfterSeconds: retrySec,
+            }),
+          });
+        }
+      } else {
+        const backoffMs = computeTransientBackoffMs();
+        const nextCheckAtMs = failedAt + backoffMs;
+        for (const id of ids) {
+          const key = `${provider}:${id}`;
+          const priorLastGood = priorLastGoodByKey.get(key) || null;
+          const status = priorLastGood ? 'stale' : 'unavailable';
+          reportedCountsCache.put(key, {
+            lastGood: priorLastGood,
+            status,
+            expiresAt: nextCheckAtMs,
+            nextCheckAt: nextCheckAtMs,
+            retryAfterSeconds: null,
+          });
+          deferredByKey.get(key)({
+            entry: priorLastGood,
+            statusRecord: buildStatusEntry(provider, id, {
+              status,
+              asOf: priorLastGood?.as_of || null,
+              nextCheckAtMs,
+            }),
+          });
+        }
+      }
+    } finally {
+      for (const id of ids) {
+        inFlightByTarget.delete(`${provider}:${id}`);
+      }
+    }
+  };
+
+  const fetchTasks = [];
+  if (toFetchByProvider.Spotify.length > 0) {
+    fetchTasks.push(
+      runProviderBatch('Spotify', toFetchByProvider.Spotify, (ids) =>
+        spotifyPlayCountAdapter.fetchTrackPlayCounts(ids, { signal: AbortSignal.timeout(8000) })
+      )
+    );
+  }
+  if (toFetchByProvider.YouTube.length > 0) {
+    fetchTasks.push(
+      runProviderBatch('YouTube', toFetchByProvider.YouTube, fetchYoutubeViewCountsBounded)
+    );
+  }
+  if (toFetchByProvider.SoundCloud.length > 0) {
+    fetchTasks.push(
+      runProviderBatch('SoundCloud', toFetchByProvider.SoundCloud, (ids) =>
+        soundcloudAdapter.fetchTrackPlayCounts(ids, { signal: AbortSignal.timeout(6000) })
+      )
+    );
+  }
+
+  if (fetchTasks.length > 0 || waitPromises.length > 0) {
+    await Promise.allSettled([...fetchTasks, ...waitPromises]);
+  }
+
+  return resolvedByKey;
 }
 
 async function getTrackPlayCounts({ tracks = [], userId = null, includeReported = true } = {}) {
@@ -56,7 +553,7 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
     throw err;
   }
   if (tracks.length === 0) {
-    return { counts: [] };
+    return { local_as_of: new Date(Date.now()).toISOString(), counts: [] };
   }
 
   const normalized = tracks.map((entry) => {
@@ -176,12 +673,11 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
   }
 
   // 4. Gather verified/available linked Platform_Sources for accessible active non-demo master tracks
-  //    (Executed before null-master history query so canonical alias aggregation is exact in one query.)
   const sourcesByMaster = new Map();
   const aliasKeysByMaster = new Map();
   const addMasterSource = (mtId, provider, rawExternalId, streamUri = null) => {
     const extId = String(rawExternalId || '').trim();
-    if (!provider || !extId) return;
+    if (!provider || !extId || provider === 'Local_Upload') return;
     if (!sourcesByMaster.has(mtId)) sourcesByMaster.set(mtId, []);
     if (!aliasKeysByMaster.has(mtId)) aliasKeysByMaster.set(mtId, new Set());
     const aliasSet = aliasKeysByMaster.get(mtId);
@@ -226,7 +722,6 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
     }
   }
 
-  // Also ensure any DB-verified (platform, external_track_id) -> accessible master mapping is tracked
   const accessibleMasterSet = new Set(accessibleMasterIds);
   for (const [pairKey, mtId] of pairToMasterId.entries()) {
     if (!accessibleMasterSet.has(mtId)) continue;
@@ -236,9 +731,7 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
     }
   }
 
-  // 5. Query disjoint historical qualified listens (master_track_id IS NULL) for:
-  //    (a) all verified/available linked aliases of accessible master tracks, AND
-  //    (b) unmatched live provider tracks (never untrusted caller aliases for a passed master_track_id).
+  // 5. Query disjoint historical qualified listens (master_track_id IS NULL)
   const nullMasterPairs = [];
   const seenNullMasterPairs = new Set();
   const enqueueNullMasterPair = (provider, externalId) => {
@@ -285,11 +778,10 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
     }
   }
 
-  // 6. Gather provider targets and fetch per-provider reported_counts only when includeReported === true
-  const spotifyIdsToFetch = new Set();
-  const youtubeIdsToFetch = new Set();
-  const soundcloudIdsToFetch = new Set();
+  const localAsOf = new Date(Date.now()).toISOString();
 
+  // 6. Gather provider targets and fetch per-provider reported_counts only when includeReported === true
+  const allTargets = [];
   const entrySources = normalized.map((item) => {
     const resolvedMasterId = item.master_track_id != null
       ? item.master_track_id
@@ -306,35 +798,32 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
     const targets = [];
     const seenTarget = new Set();
     const addTarget = (provider, rawExtId, streamUri = null) => {
+      if (provider === 'Local_Upload') return;
       if (provider === 'Spotify') {
         const spId = spotifyAdapter.extractSpotifyTrackId(rawExtId, streamUri);
         if (!spId || seenTarget.has(`Spotify:${spId}`)) return;
         seenTarget.add(`Spotify:${spId}`);
-        targets.push({ provider: 'Spotify', external_id: spId });
-        if (spotifyPlayCountAdapter.isConfigured()) {
-          spotifyIdsToFetch.add(spId);
-        }
+        const t = { provider: 'Spotify', external_id: spId };
+        targets.push(t);
+        allTargets.push(t);
       } else if (provider === 'YouTube') {
         const vid = youtubeAdapter.extractYouTubeVideoId(rawExtId, streamUri);
         if (!vid || seenTarget.has(`YouTube:${vid}`)) return;
         seenTarget.add(`YouTube:${vid}`);
-        targets.push({ provider: 'YouTube', external_id: vid });
-        if (getCachedCount('YouTube', vid) === undefined) {
-          youtubeIdsToFetch.add(vid);
-        }
+        const t = { provider: 'YouTube', external_id: vid };
+        targets.push(t);
+        allTargets.push(t);
       } else if (provider === 'SoundCloud') {
         const scId = String(rawExtId || '').trim();
         if (!/^\d+$/.test(scId) || seenTarget.has(`SoundCloud:${scId}`)) return;
         seenTarget.add(`SoundCloud:${scId}`);
-        targets.push({ provider: 'SoundCloud', external_id: scId });
-        if (getCachedCount('SoundCloud', scId) === undefined) {
-          soundcloudIdsToFetch.add(scId);
-        }
+        const t = { provider: 'SoundCloud', external_id: scId };
+        targets.push(t);
+        allTargets.push(t);
       }
     };
 
     if (resolvedMasterId != null) {
-      // Only trust verified/available Platform_Sources linked to the master track.
       for (const src of sourcesByMaster.get(resolvedMasterId) || []) {
         addTarget(src.provider, src.external_id, src.stream_uri);
       }
@@ -345,52 +834,11 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
     return { item, resolvedMasterId, blocked: false, providerTargets: targets };
   });
 
-  let spotifyCountsMap = new Map();
-  if (includeReported) {
-    const fetchTasks = [];
-    if (spotifyIdsToFetch.size > 0 && spotifyPlayCountAdapter.isConfigured()) {
-      const ids = [...spotifyIdsToFetch];
-      fetchTasks.push(
-        spotifyPlayCountAdapter
-          .fetchTrackPlayCounts(ids, { signal: AbortSignal.timeout(8000) })
-          .then((map) => {
-            spotifyCountsMap = map || new Map();
-          })
-          .catch(() => {})
-      );
-    }
-    if (youtubeIdsToFetch.size > 0 && youtubeAdapter.isSearchConfigured()) {
-      const ids = [...youtubeIdsToFetch];
-      fetchTasks.push(
-        youtubeAdapter
-          .fetchVideoViewCounts(ids, { signal: AbortSignal.timeout(6000) })
-          .then((map) => {
-            for (const id of ids) {
-              putCachedCount('YouTube', id, map.get(id) || null);
-            }
-          })
-          .catch(() => {})
-      );
-    }
-    if (soundcloudIdsToFetch.size > 0 && soundcloudAdapter.isConfigured()) {
-      const ids = [...soundcloudIdsToFetch];
-      fetchTasks.push(
-        soundcloudAdapter
-          .fetchTrackPlayCounts(ids, { signal: AbortSignal.timeout(6000) })
-          .then((map) => {
-            for (const id of ids) {
-              putCachedCount('SoundCloud', id, map.get(id) || null);
-            }
-          })
-          .catch(() => {})
-      );
-    }
-    if (fetchTasks.length > 0) {
-      await Promise.allSettled(fetchTasks);
-    }
-  }
+  const resolvedTargets = includeReported && allTargets.length > 0
+    ? await resolveProviderTargets(allTargets)
+    : new Map();
 
-  // 7. Assemble response with strict separation of local_listens and per-provider reported_counts
+  // 7. Assemble response with strict separation of local_listens, reported_counts, and reported_status
   const counts = entrySources.map(({ item, resolvedMasterId, blocked, providerTargets }) => {
     if (blocked) {
       return {
@@ -399,7 +847,9 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
         provider: item.provider,
         external_id: item.external_id,
         local_listens: 0,
+        local_as_of: localAsOf,
         reported_counts: [],
+        reported_status: [],
       };
     }
 
@@ -414,22 +864,26 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
     }
 
     const reportedCounts = [];
+    const reportedStatus = [];
     if (includeReported) {
       for (const target of providerTargets) {
-        const entry = target.provider === 'Spotify'
-          ? spotifyCountsMap.get(target.external_id)
-          : getCachedCount(target.provider, target.external_id);
-        if (entry && entry.value != null) {
-          const valStr = String(entry.value).trim();
+        const targetKey = `${target.provider}:${target.external_id}`;
+        const resolved = resolvedTargets.get(targetKey);
+        if (!resolved) continue;
+        if (resolved.entry && resolved.entry.value != null) {
+          const valStr = String(resolved.entry.value).trim();
           if (DECIMAL_STRING_RE.test(valStr)) {
             reportedCounts.push({
-              provider: entry.provider,
-              external_id: entry.external_id,
-              kind: entry.kind,
+              provider: resolved.entry.provider,
+              external_id: resolved.entry.external_id,
+              kind: resolved.entry.kind,
               value: valStr,
-              as_of: entry.as_of,
+              as_of: resolved.entry.as_of,
             });
           }
+        }
+        if (resolved.statusRecord) {
+          reportedStatus.push(resolved.statusRecord);
         }
       }
     }
@@ -440,15 +894,26 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
       provider: item.provider,
       external_id: item.external_id,
       local_listens: localListens,
+      local_as_of: localAsOf,
       reported_counts: reportedCounts,
+      reported_status: reportedStatus,
     };
   });
 
-  return { counts };
+  return {
+    local_as_of: localAsOf,
+    counts,
+  };
 }
 
 module.exports = {
   REPORTED_COUNTS_CACHE_TTL_MS,
+  YOUTUBE_CACHE_TTL_MS,
+  SOUNDCLOUD_CACHE_TTL_MS,
+  SPOTIFY_CACHE_TTL_MS,
+  NEGATIVE_CACHE_TTL_MS,
+  TRANSIENT_BACKOFF_BASE_MS,
+  RATE_LIMIT_FALLBACK_COOLDOWN_MS,
   resetPlayStatsCache,
   getTrackPlayCounts,
 };

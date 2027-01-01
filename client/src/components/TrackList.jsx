@@ -3,6 +3,7 @@ import TrackArtwork from './ui/TrackArtwork';
 import ContextMenu from './ui/ContextMenu';
 import LikeButton from './ui/LikeButton';
 import TrackStatsBadge from './ui/TrackStatsBadge';
+import SuggestionShelf from './SuggestionShelf';
 import {
   AlertIcon,
   ListPlusIcon,
@@ -80,6 +81,9 @@ export default function TrackList({
   onRequireAuth,
   onLikeError,
   statsByKey = {},
+  queueTracks = [],
+  queueRevision = 0,
+  onRegisterVisibleTracks,
 }) {
   const [filterMode, setFilterMode] = useState('all');
   const [filterText, setFilterText] = useState('');
@@ -184,28 +188,49 @@ export default function TrackList({
       )}
 
       {!loading && !error && tracks.length === 0 && (
-        <div className="state-block">
-          <span className="state-icon">
-            <SparkIcon />
-          </span>
-          <h2 className="state-title">Nothing in the library yet</h2>
-          <p className="state-text">
-            Upload audio you have permission to use, import a playlist, or
-            search a connected provider to find your first track.
-          </p>
-          <div className="state-actions">
-            <button type="button" onClick={onUpload} className="btn btn-primary">
-              <UploadIcon width={15} height={15} />
-              Upload audio
-            </button>
-            <button type="button" onClick={onImport} className="btn btn-secondary">
-              Import a playlist
-            </button>
-            <button type="button" onClick={onSearchFocus} className="btn btn-ghost">
-              Search services
-            </button>
+        <>
+          <div className="state-block">
+            <span className="state-icon">
+              <SparkIcon />
+            </span>
+            <h2 className="state-title">Nothing in the library yet</h2>
+            <p className="state-text">
+              Upload audio you have permission to use, import a playlist, or
+              search a connected provider to find your first track.
+            </p>
+            <div className="state-actions">
+              <button type="button" onClick={onUpload} className="btn btn-primary">
+                <UploadIcon width={15} height={15} />
+                Upload audio
+              </button>
+              <button type="button" onClick={onImport} className="btn btn-secondary">
+                Import a playlist
+              </button>
+              <button type="button" onClick={onSearchFocus} className="btn btn-ghost">
+                Search services
+              </button>
+            </div>
           </div>
-        </div>
+          <SuggestionShelf
+            surface="library"
+            excludeTracks={queueTracks}
+            limit={12}
+            variant="grid"
+            title="Suggested tracks to start your library"
+            subtitle="Play directly or add to your queue"
+            token={authToken}
+            queueRevision={queueRevision}
+            statsByKey={statsByKey}
+            onRegisterVisibleTracks={onRegisterVisibleTracks}
+            onPlayTrack={onPlayTrack}
+            onPlayNext={onPlayNext}
+            onAddToQueue={onAddToQueue}
+            onAddToPlaylist={onRequestAddToPlaylist}
+            onOpenCredits={onOpenCredits}
+            onRequireAuth={onRequireAuth}
+            onLikeError={onLikeError}
+          />
+        </>
       )}
 
       {!loading && !error && tracks.length > 0 && (
@@ -444,6 +469,27 @@ export default function TrackList({
               </ol>
             </div>
           )}
+
+          <SuggestionShelf
+            surface="library"
+            seed={tracks[0] || null}
+            excludeTracks={[...tracks, ...queueTracks]}
+            limit={10}
+            variant="grid"
+            title="Expand your library"
+            subtitle="Fresh picks excluding tracks already in your library"
+            token={authToken}
+            queueRevision={queueRevision}
+            statsByKey={statsByKey}
+            onRegisterVisibleTracks={onRegisterVisibleTracks}
+            onPlayTrack={onPlayTrack}
+            onPlayNext={onPlayNext}
+            onAddToQueue={onAddToQueue}
+            onAddToPlaylist={onRequestAddToPlaylist}
+            onOpenCredits={onOpenCredits}
+            onRequireAuth={onRequireAuth}
+            onLikeError={onLikeError}
+          />
         </>
       )}
     </section>

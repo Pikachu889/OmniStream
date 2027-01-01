@@ -5,6 +5,7 @@ import ProviderMark from './ui/ProviderMark';
 import ContextMenu from './ui/ContextMenu';
 import LikeButton from './ui/LikeButton';
 import TrackStatsBadge from './ui/TrackStatsBadge';
+import SuggestionShelf from './SuggestionShelf';
 import {
   AlbumIcon,
   AlertIcon,
@@ -72,6 +73,9 @@ export default function ArtistView({
   onRequireAuth,
   onLikeError,
   statsByKey = {},
+  queueTracks = [],
+  queueRevision = 0,
+  onRegisterVisibleTracks,
 }) {
   const [entityData, setEntityData] = useState(null);
   const [entityTracks, setEntityTracks] = useState([]);
@@ -684,6 +688,31 @@ export default function ArtistView({
               </div>
             </section>
           )}
+
+          <SuggestionShelf
+            surface="artist"
+            seed={rawDisplayTracks[0] || null}
+            seedExtra={{
+              artist_name: displayName,
+              provider: resolvedEntity?.provider || '',
+              external_id: resolvedEntity?.external_id || resolvedEntity?.id || '',
+            }}
+            excludeTracks={[...rawDisplayTracks, ...queueTracks]}
+            limit={10}
+            variant="grid"
+            title={`More like ${displayName}`}
+            subtitle="Contextual tracks inspired by this artist"
+            token={authToken}
+            queueRevision={queueRevision}
+            statsByKey={statsByKey}
+            onRegisterVisibleTracks={onRegisterVisibleTracks}
+            onPlayTrack={onPlayTrack}
+            onPlayNext={onPlayNext}
+            onAddToQueue={onAddToQueue}
+            onOpenCredits={onOpenCredits}
+            onRequireAuth={onRequireAuth}
+            onLikeError={onLikeError}
+          />
         </div>
       </div>
     </section>
