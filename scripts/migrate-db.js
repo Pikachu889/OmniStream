@@ -22,6 +22,7 @@ const MIGRATIONS = [
   'db/19_playback_feedback.sql',
   'db/20_listening_atlas_milestones.sql',
   'db/21_track_genre_provider.sql',
+  'db/22_milestone_play_evidence.sql',
 ];
 
 async function main() {

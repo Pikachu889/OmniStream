@@ -7,6 +7,15 @@ export const FEEDBACK_COMPLETE_MIN_RATIO = 0.85;
 const MAX_PROGRESS_STEP_SECONDS = 5;
 const FULL_MODE_PLATFORMS = new Set(['Local_Upload', 'Spotify', 'YouTube', 'SoundCloud']);
 
+export function getBrowserTimezone() {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return typeof tz === 'string' && tz.trim() ? tz.trim() : 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
 export function generateOccurrenceId() {
   if (typeof globalThis !== 'undefined' && globalThis.crypto?.randomUUID) {
     return globalThis.crypto.randomUUID();
@@ -53,6 +62,8 @@ export function createOccurrenceState({
   isPreview = false,
   sourceFallback = false,
   feedbackSent = false,
+  sourceIntentToken = null,
+  contextGrant = null,
 } = {}) {
   const normalizedAcceptedIdentity = acceptedIdentity && typeof acceptedIdentity === 'object'
     ? {
@@ -89,6 +100,19 @@ export function createOccurrenceState({
     trackArtists: Array.isArray(track?.artists) ? track.artists.join(', ') : (track?.artists || ''),
     artworkUrl: safeArtwork,
     durationSeconds: getKnownTrackDurationSeconds(track),
+    // In-memory playback evidence lease state (never persisted to localStorage)
+    evidenceLeaseToken: null,
+    evidenceLeaseStatus: 'idle',
+    evidenceSeq: 0,
+    pendingEvidenceDeltaMs: 0,
+    evidenceSourceUsed: '',
+    evidenceExternalId: '',
+    evidenceAdapter: '',
+    evidenceSourceIntentToken: sourceIntentToken || null,
+    evidenceContextGrant: contextGrant || track?.context_grant || null,
+    evidenceStarting: false,
+    evidenceCheckpointInFlight: false,
+    evidenceTimezone: getBrowserTimezone(),
   };
 }
 
@@ -127,12 +151,15 @@ export function buildOccurrenceUpdatePayload(state, track, stream, { updateOnly 
   const artworkUrl = artworkRaw && !String(artworkRaw).includes('cdn.omnistream.local')
     ? (sanitizeSessionUrl(artworkRaw) || undefined)
     : undefined;
+  const rawCanonicalUrl = sanitizeSessionUrl(stream?.canonical_url || track?.canonical_url);
+  const canonicalUrl = rawCanonicalUrl && rawCanonicalUrl.startsWith('https://') ? rawCanonicalUrl : undefined;
 
   return {
     occurrence_id: state.occurrenceId,
     ...(masterTrackId != null && Number.isInteger(masterTrackId) ? { master_track_id: masterTrackId } : {}),
     source_used: sourceUsed,
     ...(externalId ? { external_id: String(externalId) } : {}),
+    ...(canonicalUrl ? { canonical_url: canonicalUrl } : {}),
     duration_listened_seconds: durationSeconds,
     update_only: Boolean(updateOnly),
     ...(title ? { track_title: String(title).slice(0, 255) } : {}),

@@ -118,7 +118,7 @@ function panelTitle(panel) {
   return `${providerLabel(panel?.provider) || panel?.provider || 'Provider'} chart`;
 }
 
-function adaptChartTrack(track, provider) {
+function adaptChartTrack(track, provider, contextGrant = '') {
   if (!track || typeof track !== 'object') return null;
   const isLive = track._kind === 'live' || (track.master_track_id == null && Boolean(track.external_id || provider));
   return {
@@ -126,6 +126,7 @@ function adaptChartTrack(track, provider) {
     _kind: isLive ? 'live' : 'local',
     provider: track.provider || provider || undefined,
     artists: Array.isArray(track.artists) ? track.artists.join(', ') : track.artists,
+    ...(contextGrant ? { context_grant: contextGrant } : {}),
   };
 }
 
@@ -373,7 +374,7 @@ export default function ChartsView({
                 ) : (
                   <ol className="chart-list" aria-label={`Ranked tracks for ${panelTitle(panel)}`}>
                     {items.map((item, idx) => {
-                      const track = adaptChartTrack(item.track, panel.provider);
+                      const track = adaptChartTrack(item.track, panel.provider, item.context_grant || '');
                       if (!track) return null;
                       const publishedRank = item.rank ?? item.position;
                       const key = getTrackKey(track);

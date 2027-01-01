@@ -400,7 +400,7 @@ export default function ImportExportModal({
         authToken
       );
       setResult(res);
-      onSynced?.();
+      onSynced?.(res);
     } catch (err) {
       captureAuthRecovery(err);
       setError(providerErrorText(err, 'The export did not finish.'));

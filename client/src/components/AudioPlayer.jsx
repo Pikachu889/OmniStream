@@ -16,6 +16,7 @@ import {
   VolumeIcon,
 } from './ui/Icons';
 import { displayArtists, formatDuration } from '../lib/format';
+import { deriveSourceDropdownOptions } from '../lib/sourceDiscovery';
 
 export default function AudioPlayer({
   track,
@@ -28,6 +29,7 @@ export default function AudioPlayer({
   localNotice,
   preferredPlatform,
   sources = [],
+  sourceDiscovery = null,
   onChangePlatform,
   onRetryPlayback,
   rightPanelMode,
@@ -90,21 +92,23 @@ export default function AudioPlayer({
     null;
   const openPlatform = platform || fallbackExhausted?.openPlatform || '';
   const artists = displayArtists(track?.artists);
-  const sourceOptions = [...new Map(
-    [
-      ...sources,
-      ...(track?._kind === 'live'
-        ? ['Spotify', 'YouTube', 'SoundCloud'].map((p) => ({ platform: p, is_available: true }))
-        : []),
-    ]
-      .filter((source) => Boolean(source?.platform))
-      .map((source) => [source.platform, source])
-  ).values()];
-  const hasPreferredOption =
-    !preferredPlatform ||
-    sourceOptions.some((source) => source.platform === preferredPlatform);
-  const sourceIsAvailable = (source) =>
-    source?.is_available === true || source?.is_available === 1 || source?.is_available === '1';
+  const {
+    options: sourceOptions,
+    defaultPlatform,
+    unavailablePreferred,
+    unavailableProviders,
+  } = deriveSourceDropdownOptions({
+    discovery: sourceDiscovery,
+    fallbackSources: sources,
+    preferredPlatform,
+  });
+  const isDiscoveringSources = sourceDiscovery?.status === 'loading';
+  const sourceDiscoveryError = sourceDiscovery?.status === 'error'
+    ? (sourceDiscovery.error || 'Could not check sources.')
+    : '';
+  const unavailableNames = unavailableProviders
+    .map((entry) => providerLabel(entry.platform) || entry.platform.replace('_', ' '))
+    .join(', ');
 
   let statusText = 'Choose a track to start listening.';
   let statusTone = '';
@@ -121,6 +125,11 @@ export default function AudioPlayer({
       statusTone = 'is-error';
     } else if (!stream) {
       statusText = 'No source resolved yet.';
+      statusTone = 'is-warn';
+    } else if (isDiscoveringSources) {
+      statusText = `Checking sources… (${providerLabel(platform) || 'active'})`;
+    } else if (sourceDiscoveryError) {
+      statusText = sourceDiscoveryError;
       statusTone = 'is-warn';
     } else if (isLocal) {
       statusText = localAudioSrc
@@ -278,24 +287,28 @@ export default function AudioPlayer({
             onChange={(event) => onChangePlatform(event.target.value)}
             className="field dock-source-select"
             disabled={!track}
+            aria-busy={isDiscoveringSources || undefined}
+            title={
+              isDiscoveringSources
+                ? 'Checking available sources…'
+                : unavailableNames
+                  ? `Unavailable: ${unavailableNames}`
+                  : undefined
+            }
           >
-            <option value="">Auto source</option>
-            {sourceOptions.length > 0 ? (
-              sourceOptions.map((source) => (
-                <option key={source.platform} value={source.platform} disabled={!sourceIsAvailable(source)}>
-                  {source.platform.replace('_', ' ')}{sourceIsAvailable(source) ? '' : ' · unavailable'}
-                </option>
-              ))
-            ) : (
-              <>
-                <option value="Spotify">Spotify</option>
-                <option value="YouTube">YouTube</option>
-                <option value="SoundCloud">SoundCloud</option>
-              </>
-            )}
-            {!hasPreferredOption && (
-              <option value={preferredPlatform}>
-                {providerLabel(preferredPlatform) || preferredPlatform.replace('_', ' ')}
+            <option value="">
+              {defaultPlatform
+                ? `Auto source (${providerLabel(defaultPlatform) || defaultPlatform})`
+                : 'Auto source'}
+            </option>
+            {sourceOptions.map((source) => (
+              <option key={source.platform} value={source.platform}>
+                {providerLabel(source.platform) || source.platform.replace('_', ' ')}
+              </option>
+            ))}
+            {unavailablePreferred && (
+              <option value={preferredPlatform} disabled>
+                {providerLabel(preferredPlatform) || preferredPlatform.replace('_', ' ')} · unavailable
               </option>
             )}
           </select>
@@ -320,7 +333,7 @@ export default function AudioPlayer({
             </button>
           )}
 
-          {error && preferredPlatform && (
+          {(error || unavailablePreferred) && preferredPlatform && (
             <button
               type="button"
               onClick={() => onChangePlatform('')}

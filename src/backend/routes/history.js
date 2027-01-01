@@ -1,12 +1,37 @@
 const express = require('express');
 const db = require('../config/db');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
+const { createRateLimiter } = require('../middleware/rateLimit');
 const { getProviderAdapter, normalizeArtworkUrl } = require('../providers');
 const { getTrackPlayCounts } = require('../services/playStatsService');
+const { newMilestones } = require('../services/milestoneService');
+const {
+  startPlaybackEvidence,
+  checkpointPlaybackEvidence,
+  stopPlaybackEvidence,
+} = require('../services/milestoneEvidenceService');
 
 const listening = require('../services/listeningHistoryService');
 
 const router = express.Router();
+const evidenceRateLimiter = createRateLimiter({ windowMs: 60_000, max: 120 });
+
+function evidenceHandler(fn) {
+  return async (req, res, next) => {
+    try {
+      const result = await fn(req);
+      return res.status(result.status ?? 200).json(result.body ?? result);
+    } catch (err) {
+      if (err.statusCode) {
+        return res.status(err.statusCode).json({
+          error: err.message,
+          ...(err.code ? { code: err.code } : {}),
+        });
+      }
+      return next(err);
+    }
+  };
+}
 
 function privateHistory(handler) {
   return async (req, res, next) => {
@@ -36,6 +61,40 @@ router.put('/spotify-sync', listening.privateResponse, requireAuth, privateHisto
 router.delete('/imported', listening.privateResponse, requireAuth, privateHistory(
   (userId, req) => listening.removeImported(userId, req.body)
 ));
+
+router.post(
+  '/evidence/start',
+  listening.privateResponse,
+  requireAuth,
+  evidenceRateLimiter,
+  evidenceHandler((req) => startPlaybackEvidence({
+    userId: req.user.user_id,
+    body: req.body,
+    verifyLiveOfficialSource,
+  }))
+);
+
+router.post(
+  '/evidence/checkpoint',
+  listening.privateResponse,
+  requireAuth,
+  evidenceRateLimiter,
+  evidenceHandler((req) => checkpointPlaybackEvidence({
+    userId: req.user.user_id,
+    body: req.body,
+  }))
+);
+
+router.post(
+  '/evidence/stop',
+  listening.privateResponse,
+  requireAuth,
+  evidenceRateLimiter,
+  evidenceHandler((req) => stopPlaybackEvidence({
+    userId: req.user.user_id,
+    body: req.body,
+  }))
+);
 
 function createFeedbackRateLimiter({ windowMs = 60_000, max = 60 } = {}) {
   const hits = new Map();
@@ -193,6 +252,7 @@ async function handleExistingOccurrence(existing, incoming, req, res) {
     duration_listened_seconds: ackedDuration,
     deduplicated: true,
     updated: ackedDuration > prevDuration,
+    new_milestones: await newMilestones(req.user.user_id),
   });
 }
 
@@ -436,6 +496,7 @@ router.post('/', requireAuth, async (req, res, next) => {
       occurrence_id: occurrenceId,
       duration_listened_seconds: duration,
       deduplicated: false,
+      new_milestones: await newMilestones(req.user.user_id),
     });
   } catch (err) {
     next(err);

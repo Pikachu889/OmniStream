@@ -91,6 +91,7 @@ export default function LyricsPanel({
   stream,
   positionSeconds = 0,
   authToken = '',
+  onMilestonesUnlocked,
 }) {
   const [payload, setPayload] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -112,9 +113,18 @@ export default function LyricsPanel({
     setLoading(true);
     setError('');
     try {
-      const response = await fetchTrackLyrics(identity.kind, identity.id, authToken, controller.signal);
+      const response = await fetchTrackLyrics(
+        identity.kind,
+        identity.id,
+        authToken,
+        controller.signal,
+        { recordView: Boolean(authToken) }
+      );
       if (controller.signal.aborted || seq !== reqSeqRef.current) return;
       setPayload(response || null);
+      if (response?.new_milestones?.length > 0) {
+        onMilestonesUnlocked?.(response);
+      }
     } catch (err) {
       if (err?.name === 'AbortError' || controller.signal.aborted || seq !== reqSeqRef.current) return;
       setPayload(null);
@@ -124,7 +134,7 @@ export default function LyricsPanel({
         setLoading(false);
       }
     }
-  }, [active, identityKey, identity, authToken]);
+  }, [active, identityKey, identity, authToken, onMilestonesUnlocked]);
 
   // Fetch ONLY while Lyrics tab is actively visible; abort on close or track switch
   useEffect(() => {

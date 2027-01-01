@@ -225,6 +225,27 @@
   font-size: 0.82rem;
   color: var(--color-secondary);
 }
+.source-discovery-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.15rem;
+  font-size: 0.72rem;
+  line-height: 1.35;
+}
+.source-discovery-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--color-signal);
+}
+.source-discovery-note {
+  color: var(--color-muted);
+}
+.source-discovery-error {
+  color: #ffd39b;
+}
 .np-notes-box {
   padding: 0.75rem;
   border-radius: 10px;

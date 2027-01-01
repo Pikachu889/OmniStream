@@ -250,6 +250,8 @@ export function fetchTrackStream(trackId, platform = '', signal, options = {}) {
   const params = new URLSearchParams();
   if (platform) params.set('platform', platform);
   if (options?.strict) params.set('strict', '1');
+  if (options?.occurrenceId) params.set('occurrence_id', String(options.occurrenceId));
+  if (options?.fromPlatform) params.set('from_platform', String(options.fromPlatform));
   const qs = params.toString() ? `?${params.toString()}` : '';
   const headers = options?.token ? { Authorization: `Bearer ${options.token}` } : undefined;
   return request(`/api/tracks/${trackId}/stream${qs}`, {
@@ -258,8 +260,8 @@ export function fetchTrackStream(trackId, platform = '', signal, options = {}) {
   });
 }
 
-export function resolveStrictPlayback(payload, token, signal) {
-  return request('/api/tracks/playback/resolve', {
+export function discoverPlaybackSources(payload, token = '', signal) {
+  return request('/api/tracks/playback/sources', {
     method: 'POST',
     headers: token ? { Authorization: `Bearer ${token}` } : {},
     body: JSON.stringify(payload),
@@ -267,11 +269,25 @@ export function resolveStrictPlayback(payload, token, signal) {
   });
 }
 
+export function resolveStrictPlayback(payload, token, signal) {
+  const body = { ...(payload || {}) };
+  if (body.occurrence_id == null) delete body.occurrence_id;
+  if (!body.from_platform) delete body.from_platform;
+  return request('/api/tracks/playback/resolve', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+  });
+}
+
 export function resolvePlaybackFallback(payload, token, signal) {
+  const body = { ...(payload || {}) };
+  if (body.occurrence_id == null) delete body.occurrence_id;
   return request('/api/tracks/playback/fallback', {
     method: 'POST',
     headers: token ? { Authorization: `Bearer ${token}` } : {},
-    body: JSON.stringify(payload),
+    body: JSON.stringify(body),
     ...(signal ? { signal } : {}),
   });
 }
@@ -518,6 +534,36 @@ export function recordListeningHistory(payload, token, options = {}) {
   });
 }
 
+export function startPlaybackEvidence(payload, token, options = {}) {
+  return request('/api/history/evidence/start', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(payload),
+    ...(options?.signal ? { signal: options.signal } : {}),
+    ...(options?.keepalive ? { keepalive: true } : {}),
+  });
+}
+
+export function checkpointPlaybackEvidence(payload, token, options = {}) {
+  return request('/api/history/evidence/checkpoint', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(payload),
+    ...(options?.signal ? { signal: options.signal } : {}),
+    ...(options?.keepalive ? { keepalive: true } : {}),
+  });
+}
+
+export function stopPlaybackEvidence(payload, token, options = {}) {
+  return request('/api/history/evidence/stop', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(payload),
+    ...(options?.signal ? { signal: options.signal } : {}),
+    ...(options?.keepalive ? { keepalive: true } : {}),
+  });
+}
+
 export function fetchListeningHistory(token, limit = 30) {
   return request(`/api/history/recent?limit=${limit}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -633,9 +679,10 @@ export function createStreamTicket(uploadId, token) {
   });
 }
 
-export function fetchTrackCredits(kind, id, token = '', signal) {
+export function fetchTrackCredits(kind, id, token = '', signal, options = {}) {
+  const qs = options?.recordView === true ? '?record_view=1' : '';
   return request(
-    `/api/track-information/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/credits`,
+    `/api/track-information/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/credits${qs}`,
     {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
       ...(signal ? { signal } : {}),
@@ -643,9 +690,10 @@ export function fetchTrackCredits(kind, id, token = '', signal) {
   );
 }
 
-export function fetchTrackLyrics(kind, id, token = '', signal) {
+export function fetchTrackLyrics(kind, id, token = '', signal, options = {}) {
+  const qs = options?.recordView === true ? '?record_view=1' : '';
   return request(
-    `/api/track-information/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/lyrics`,
+    `/api/track-information/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/lyrics${qs}`,
     {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
       ...(signal ? { signal } : {}),

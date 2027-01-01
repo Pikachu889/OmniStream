@@ -201,7 +201,7 @@ test('Phase 21: milestones unlock only at exact proof boundaries with determinis
   const below = createMilestonePool({ progress: progressAtBoundary(false) });
   await withPool(below.pool, async () => {
     const result = await milestones.getMilestones(USER_ID, '10');
-    assert.equal(result.definitions.length, 8);
+    assert.equal(result.definitions.length, 26);
     assert.ok(result.definitions.every((item) => item.unlocked === false));
     assert.equal(result.definitions.find((item) => item.key === 'artist_discovery').progress, 4);
     assert.equal(result.definitions.find((item) => item.key === 'genre_exploration').progress, 2);
@@ -238,9 +238,31 @@ test('Phase 21: milestones unlock only at exact proof boundaries with determinis
     assert.equal(firstSteps.reward_snapshot, 'Signal Tuner badge');
     assert.equal(firstSteps.xp_snapshot, 25);
     assert.deepEqual(first.level, {
-      number: 5, xp: 0, total_xp: 400, next_level_xp: 100, level_xp_span: 100,
+      number: 5,
+      xp: 0,
+      total_xp: 400,
+      next_level_xp: 100,
+      level_xp_span: 100,
+      level_start_xp: 400,
+      next_level_total_xp: 500,
+      progress_percent: 0,
+      title: 'Patchbay Engineer',
+      studio_title: 'Patchbay Engineer',
+      next_studio_title: 'Broadcast Selector',
+      next_studio_title_level: 6,
     });
-    assert.ok(first.definitions.every((item) => item.unlocked && item.sequence !== null));
+    assert.deepEqual(first.summary, {
+      earned_count: 8,
+      total_count: 26,
+      total_xp: 400,
+      studio_title: 'Patchbay Engineer',
+    });
+    const phase21Keys = new Set(Object.keys(MILESTONE_PROGRESS));
+    assert.ok(
+      first.definitions
+        .filter((item) => phase21Keys.has(item.key))
+        .every((item) => item.unlocked && item.sequence !== null)
+    );
 
     const evidenceSql = exact.log.find(({ q }) => q.startsWith('WITH viewer AS')).q;
     assert.match(evidenceSql, /COUNT\(DISTINCT ta\.artist_id\)/, 'artist discovery counts distinct catalog artists');

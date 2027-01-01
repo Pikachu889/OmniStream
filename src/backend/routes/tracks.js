@@ -15,10 +15,14 @@ const {
   verifyPlatformSourceRow,
   resolvePlaybackFallback,
   resolvePlaybackForPlatform,
+  discoverPlaybackSources,
 } = require('../services/playbackResolver');
+const { privateResponse } = require('../services/listeningHistoryService');
+const { UUID_RE, signSourceIntentToken } = require('../services/milestoneEvidenceService');
 
 const router = express.Router();
 const fallbackRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
+const sourcesRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
 const VALID_FALLBACK_REASONS = new Set(['source_unavailable', 'embed_error', 'load_timeout']);
 
 async function canModifyTrackSources(user, trackId) {
@@ -38,11 +42,175 @@ async function canModifyTrackSources(user, trackId) {
 const VALID_PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload']);
 const LIVE_RESOLVE_PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud']);
 
+function parseOptionalUuid(raw) {
+  if (raw === undefined || raw === null || raw === '') return { valid: true, value: null };
+  if (typeof raw !== 'string') return { valid: false, value: null };
+  const trimmed = raw.trim().toLowerCase();
+  if (!UUID_RE.test(trimmed)) return { valid: false, value: null };
+  return { valid: true, value: trimmed };
+}
+
+function parseOptionalPlatform(raw) {
+  if (raw === undefined || raw === null || raw === '') return { valid: true, value: null };
+  if (typeof raw !== 'string') return { valid: false, value: null };
+  const trimmed = raw.trim();
+  if (!VALID_PLATFORMS.has(trimmed)) return { valid: false, value: null };
+  return { valid: true, value: trimmed };
+}
+
+function attachStreamSourceIntent(payload, { userId, occurrenceId, strict, fromPlatform, preferredPlatform }) {
+  const out = { ...payload };
+  if (!userId || !occurrenceId) return out;
+  if (strict && fromPlatform && fromPlatform !== out.platform) {
+    const token = signSourceIntentToken({
+      kind: 'manual_switch',
+      userId,
+      occurrenceId,
+      masterTrackId: out.master_track_id ?? null,
+      provider: out.platform,
+      externalId: out.external_track_id || null,
+      fromProvider: fromPlatform,
+    });
+    if (token) out.source_intent_token = token;
+  } else if (!strict && out.fallback_triggered === true) {
+    const token = signSourceIntentToken({
+      kind: 'fallback_rescue',
+      userId,
+      occurrenceId,
+      masterTrackId: out.master_track_id ?? null,
+      provider: out.platform,
+      externalId: out.external_track_id || null,
+      fromProvider: preferredPlatform || 'unknown',
+    });
+    if (token) out.source_intent_token = token;
+  }
+  return out;
+}
+
+router.post('/playback/sources', privateResponse, sourcesRateLimiter, optionalAuth, async (req, res, next) => {
+  try {
+    const { master_track_id, track } = req.body || {};
+    const hasMasterId = master_track_id !== undefined && master_track_id !== null;
+    const hasTrack = track !== undefined && track !== null;
+
+    if (!hasMasterId && !hasTrack) {
+      return res.status(400).json({ error: 'Either master_track_id or a valid track object is required' });
+    }
+    if (hasMasterId && hasTrack) {
+      return res.status(400).json({ error: 'Provide either master_track_id or track, not both' });
+    }
+
+    let parsedMasterTrackId = null;
+    let normalizedTrack = null;
+
+    if (hasMasterId) {
+      const id = Number(master_track_id);
+      if (typeof master_track_id === 'boolean' || !Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'master_track_id must be a positive integer' });
+      }
+      parsedMasterTrackId = id;
+    } else {
+      if (typeof track !== 'object' || Array.isArray(track)) {
+        return res.status(400).json({ error: 'A valid track object is required' });
+      }
+      const title = typeof track.title === 'string' ? track.title.trim() : '';
+      if (!title || title.length > 255) {
+        return res.status(400).json({ error: 'track.title is required and must be 1-255 characters' });
+      }
+      if (
+        track.artists !== undefined &&
+        track.artists !== null &&
+        typeof track.artists !== 'string' &&
+        (!Array.isArray(track.artists) || track.artists.length > 30 || track.artists.some((a) => typeof a !== 'string' || a.length > 255))
+      ) {
+        return res.status(400).json({ error: 'track.artists must be a string or array of strings' });
+      }
+      if (typeof track.artists === 'string' && track.artists.length > 500) {
+        return res.status(400).json({ error: 'track.artists string is too long' });
+      }
+      const durationMs =
+        track.duration_ms === undefined || track.duration_ms === null ? 0 : Number(track.duration_ms);
+      if (typeof track.duration_ms === 'boolean' || !Number.isFinite(durationMs) || durationMs < 0 || durationMs > 86_400_000) {
+        return res.status(400).json({ error: 'track.duration_ms must be a non-negative number' });
+      }
+      if (
+        track.isrc !== undefined &&
+        track.isrc !== null &&
+        (typeof track.isrc !== 'string' || track.isrc.trim().length > 20)
+      ) {
+        return res.status(400).json({ error: 'track.isrc must be a string up to 20 characters' });
+      }
+      let provider = null;
+      if (track.provider !== undefined && track.provider !== null && track.provider !== '') {
+        if (typeof track.provider !== 'string' || !LIVE_RESOLVE_PLATFORMS.has(track.provider.trim())) {
+          return res.status(400).json({ error: 'track.provider must be Spotify, YouTube, or SoundCloud' });
+        }
+        provider = track.provider.trim();
+      }
+      let externalId = null;
+      if (track.external_id !== undefined && track.external_id !== null && track.external_id !== '') {
+        if (typeof track.external_id !== 'string' || track.external_id.trim().length > 255) {
+          return res.status(400).json({ error: 'track.external_id must be a string up to 255 characters' });
+        }
+        externalId = track.external_id.trim();
+      }
+      let canonicalUrl = null;
+      if (track.canonical_url !== undefined && track.canonical_url !== null && track.canonical_url !== '') {
+        if (typeof track.canonical_url !== 'string' || track.canonical_url.trim().length > 1024) {
+          return res.status(400).json({ error: 'track.canonical_url must be a valid HTTPS URL' });
+        }
+        const trimmedUrl = track.canonical_url.trim();
+        try {
+          const parsedUrl = new URL(trimmedUrl);
+          if (parsedUrl.protocol !== 'https:' || parsedUrl.username || parsedUrl.password) {
+            return res.status(400).json({ error: 'track.canonical_url must be a valid HTTPS URL' });
+          }
+        } catch {
+          return res.status(400).json({ error: 'track.canonical_url must be a valid HTTPS URL' });
+        }
+        canonicalUrl = trimmedUrl;
+      }
+
+      normalizedTrack = {
+        title,
+        artists: track.artists ?? [],
+        duration_ms: durationMs,
+        isrc: track.isrc ? track.isrc.trim() : null,
+        provider,
+        external_id: externalId,
+        canonical_url: canonicalUrl,
+      };
+    }
+
+    const result = await discoverPlaybackSources({
+      masterTrackId: parsedMasterTrackId,
+      track: normalizedTrack,
+      userId: req.user?.user_id || null,
+    });
+
+    if (!result.found) {
+      return res.status(404).json({ error: 'Track not found', code: 'TRACK_NOT_FOUND' });
+    }
+
+    return res.json(result.data);
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post('/playback/resolve', fallbackRateLimiter, optionalAuth, async (req, res, next) => {
   try {
-    const { track, platform } = req.body || {};
+    const { track, platform, occurrence_id, from_platform } = req.body || {};
     if (!LIVE_RESOLVE_PLATFORMS.has(platform)) {
       return res.status(400).json({ error: 'platform must be Spotify, YouTube, or SoundCloud' });
+    }
+    const parsedOcc = parseOptionalUuid(occurrence_id);
+    if (!parsedOcc.valid) {
+      return res.status(400).json({ error: 'occurrence_id must be a valid UUID' });
+    }
+    const parsedFrom = parseOptionalPlatform(from_platform);
+    if (!parsedFrom.valid) {
+      return res.status(400).json({ error: 'from_platform must be a valid platform' });
     }
     if (!track || typeof track !== 'object' || Array.isArray(track)) {
       return res.status(400).json({ error: 'A valid track object is required' });
@@ -91,7 +259,21 @@ router.post('/playback/resolve', fallbackRateLimiter, optionalAuth, async (req, 
       });
     }
 
-    return res.json(resolved);
+    const out = { ...resolved };
+    if (req.user?.user_id && parsedOcc.value && parsedFrom.value && parsedFrom.value !== out.platform) {
+      const token = signSourceIntentToken({
+        kind: 'manual_switch',
+        userId: req.user.user_id,
+        occurrenceId: parsedOcc.value,
+        masterTrackId: null,
+        provider: out.platform,
+        externalId: out.external_track_id || null,
+        fromProvider: parsedFrom.value,
+      });
+      if (token) out.source_intent_token = token;
+    }
+
+    return res.json(out);
   } catch (err) {
     next(err);
   }
@@ -106,7 +288,13 @@ router.post('/playback/fallback', fallbackRateLimiter, optionalAuth, async (req,
       failed_external_track_id,
       excluded_platforms,
       reason,
+      occurrence_id,
     } = req.body || {};
+
+    const parsedOcc = parseOptionalUuid(occurrence_id);
+    if (!parsedOcc.valid) {
+      return res.status(400).json({ error: 'occurrence_id must be a valid UUID' });
+    }
 
     if (!VALID_FALLBACK_REASONS.has(reason)) {
       return res.status(400).json({
@@ -202,7 +390,21 @@ router.post('/playback/fallback', fallbackRateLimiter, optionalAuth, async (req,
       });
     }
 
-    return res.json(resolved);
+    const out = { ...resolved };
+    if (req.user?.user_id && parsedOcc.value && out.fallback_triggered === true) {
+      const token = signSourceIntentToken({
+        kind: 'fallback_rescue',
+        userId: req.user.user_id,
+        occurrenceId: parsedOcc.value,
+        masterTrackId: out.master_track_id ?? null,
+        provider: out.platform,
+        externalId: out.external_track_id || null,
+        fromProvider: failed_platform || 'auto',
+      });
+      if (token) out.source_intent_token = token;
+    }
+
+    return res.json(out);
   } catch (err) {
     next(err);
   }
@@ -339,7 +541,23 @@ router.get('/:id/stream', optionalAuth, async (req, res, next) => {
       return res.status(400).json({ error: 'Invalid platform parameter' });
     }
 
+    const parsedOcc = parseOptionalUuid(req.query.occurrence_id);
+    if (!parsedOcc.valid) {
+      return res.status(400).json({ error: 'Invalid occurrence_id parameter' });
+    }
+    const parsedFrom = parseOptionalPlatform(req.query.from_platform);
+    if (!parsedFrom.valid) {
+      return res.status(400).json({ error: 'Invalid from_platform parameter' });
+    }
+
     const strict = req.query.strict === '1' || req.query.strict === 'true';
+    const intentCtx = {
+      userId: req.user?.user_id || null,
+      occurrenceId: parsedOcc.value,
+      strict,
+      fromPlatform: parsedFrom.value,
+      preferredPlatform,
+    };
 
     if (strict) {
       if (!preferredPlatform) {
@@ -349,11 +567,12 @@ router.get('/:id/stream', optionalAuth, async (req, res, next) => {
       const strictCacheKey = getStrictStreamCacheKey(trackId, preferredPlatform, userScope);
       const cachedStrict = streamCache.get(strictCacheKey);
       if (cachedStrict) {
-        return res.json({ ...cachedStrict, cached: true });
+        return res.json(attachStreamSourceIntent({ ...cachedStrict, cached: true }, intentCtx));
       }
 
       const rows = await db.query(
         `SELECT ps.source_id, ps.master_track_id, ps.platform, ps.external_track_id, ps.stream_uri,
+                ps.is_available, mt.status, mt.is_demo,
                 (
                   SELECT lu.owner_id
                   FROM Local_Uploads lu
@@ -364,52 +583,121 @@ router.get('/:id/stream', optionalAuth, async (req, res, next) => {
          INNER JOIN Master_Tracks mt ON mt.master_track_id = ps.master_track_id
          WHERE ps.master_track_id = ?
            AND ps.platform = ?
-           AND ps.is_available = TRUE
-           AND mt.status = 'Active'
-         ORDER BY ps.source_id ASC
+         ORDER BY ps.is_available DESC, ps.source_id ASC
          LIMIT 1`,
         [trackId, preferredPlatform]
       );
       const row = rows[0];
-      if (!row) {
-        return res.status(404).json({
-          error: `Requested ${preferredPlatform} source is unavailable for this track`,
-          code: 'REQUESTED_SOURCE_UNAVAILABLE',
-          requested_platform: preferredPlatform,
-        });
-      }
-      if (row.platform === 'Local_Upload') {
-        if (!req.user || row.local_upload_owner_id == null || Number(row.local_upload_owner_id) !== Number(req.user.user_id)) {
+
+      if (row) {
+        if (row.status !== 'Active' || Boolean(row.is_demo) || !Boolean(row.is_available)) {
           return res.status(404).json({
             error: `Requested ${preferredPlatform} source is unavailable for this track`,
             code: 'REQUESTED_SOURCE_UNAVAILABLE',
             requested_platform: preferredPlatform,
           });
         }
+        if (row.platform === 'Local_Upload') {
+          if (!req.user || row.local_upload_owner_id == null || Number(row.local_upload_owner_id) !== Number(req.user.user_id)) {
+            return res.status(404).json({
+              error: `Requested ${preferredPlatform} source is unavailable for this track`,
+              code: 'REQUESTED_SOURCE_UNAVAILABLE',
+              requested_platform: preferredPlatform,
+            });
+          }
+        }
+
+        const playbackMeta = buildPlaybackMetadata(row);
+        const payload = {
+          source_id: row.source_id,
+          master_track_id: row.master_track_id,
+          platform: row.platform,
+          external_track_id: row.external_track_id,
+          stream_uri: row.stream_uri,
+          ...playbackMeta,
+          fallback_triggered: false,
+          match_confidence: 100.0,
+          requested_source_id: row.source_id,
+          requested_platform: preferredPlatform,
+          cached: false,
+        };
+        streamCache.put(strictCacheKey, payload);
+        return res.json(attachStreamSourceIntent(payload, intentCtx));
       }
 
-      const playbackMeta = buildPlaybackMetadata(row);
-      const payload = {
-        source_id: row.source_id,
-        master_track_id: row.master_track_id,
-        platform: row.platform,
-        external_track_id: row.external_track_id,
-        stream_uri: row.stream_uri,
-        ...playbackMeta,
-        fallback_triggered: false,
-        match_confidence: 100.0,
-        requested_source_id: row.source_id,
+      // No Platform_Sources row for (trackId, preferredPlatform): dynamically resolve for allowlisted external providers
+      if (LIVE_RESOLVE_PLATFORMS.has(preferredPlatform)) {
+        const trackRows = await db.query(
+          `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.isrc_code, mt.status, mt.is_demo,
+                  (
+                    SELECT GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ')
+                    FROM Track_Artists ta
+                    INNER JOIN Artists a ON a.artist_id = ta.artist_id
+                    WHERE ta.master_track_id = mt.master_track_id
+                  ) AS artists,
+                  (
+                    SELECT MAX(lu.owner_id)
+                    FROM Local_Uploads lu
+                    WHERE lu.master_track_id = mt.master_track_id
+                  ) AS local_upload_owner_id
+           FROM Master_Tracks mt
+           WHERE mt.master_track_id = ?
+           LIMIT 1`,
+          [trackId]
+        );
+        const trackRow = trackRows[0];
+        if (
+          trackRow
+          && trackRow.status === 'Active'
+          && !Boolean(trackRow.is_demo)
+          && trackRow.local_upload_owner_id == null
+        ) {
+          const canonicalMeta = {
+            title: trackRow.title || '',
+            artists: trackRow.artists || '',
+            duration_ms: (Number(trackRow.duration_seconds) || 0) * 1000,
+            isrc: trackRow.isrc_code || null,
+          };
+          const resolved = await resolvePlaybackForPlatform({
+            track: canonicalMeta,
+            platform: preferredPlatform,
+            userId: req.user?.user_id || null,
+          });
+          if (resolved && resolved.embed_valid === true) {
+            const payload = {
+              source_id: null,
+              master_track_id: trackId,
+              platform: preferredPlatform,
+              external_track_id: resolved.external_track_id,
+              stream_uri: resolved.stream_uri,
+              adapter_type: resolved.adapter_type,
+              canonical_url: resolved.canonical_url,
+              embed_url: resolved.embed_url,
+              embed_valid: resolved.embed_valid,
+              fallback_triggered: false,
+              match_confidence: resolved.match_confidence,
+              requested_source_id: null,
+              requested_platform: preferredPlatform,
+              cached: false,
+              resolved_dynamically: true,
+            };
+            streamCache.put(strictCacheKey, payload);
+            return res.json(attachStreamSourceIntent(payload, intentCtx));
+          }
+        }
+      }
+
+      return res.status(404).json({
+        error: `Requested ${preferredPlatform} source is unavailable for this track`,
+        code: 'REQUESTED_SOURCE_UNAVAILABLE',
         requested_platform: preferredPlatform,
-        cached: false,
-      };
-      streamCache.put(strictCacheKey, payload);
-      return res.json(payload);
+      });
     }
 
     const cacheKey = getStreamCacheKey(trackId, preferredPlatform);
     const cached = streamCache.get(cacheKey);
     if (cached) {
-      return res.json({ ...cached, cached: true });
+      return res.json(attachStreamSourceIntent({ ...cached, cached: true }, intentCtx));
     }
 
     const [resultSets] = await db.getPool().query('CALL sp_resolve_track_stream(?, ?)', [
@@ -474,7 +762,7 @@ router.get('/:id/stream', optionalAuth, async (req, res, next) => {
     if (resolved.platform !== 'Local_Upload') {
       streamCache.put(cacheKey, payload);
     }
-    return res.json(payload);
+    return res.json(attachStreamSourceIntent(payload, intentCtx));
   } catch (err) {
     next(err);
   }

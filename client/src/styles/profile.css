@@ -221,6 +221,46 @@
   font-size: 1.35rem;
   font-weight: 700;
 }
+.milestone-studio-title {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.16rem 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--color-signal) 38%, var(--color-line));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--color-signal) 10%, transparent);
+  color: var(--color-paper);
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.milestone-next-title {
+  margin-top: 0.3rem;
+  color: var(--color-muted);
+  font-size: 0.72rem;
+}
+.milestone-card-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+  min-width: 0;
+}
+.milestone-family {
+  color: var(--color-muted);
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.milestone-hint {
+  margin-top: -0.15rem;
+  padding: 0.35rem 0.55rem;
+  border-left: 2px solid var(--color-signal-dim);
+  border-radius: 0 4px 4px 0;
+  background: var(--color-raised);
+  color: var(--color-secondary);
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
 .milestone-level-kicker,
 .milestone-level-meta,
 .milestone-card-desc,
@@ -264,6 +304,12 @@
   display: block;
   height: 100%;
   background: var(--color-signal);
+  transition: width 220ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .milestone-progress-fill {
+    transition: none;
+  }
 }
 .milestone-progress-track.is-unlocked .milestone-progress-fill {
   background: var(--color-ok);

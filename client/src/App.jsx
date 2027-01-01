@@ -1,6 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import {
+  checkpointPlaybackEvidence,
+  discoverPlaybackSources,
   fetchLikedTracks,
   fetchListeningCounts,
   fetchPlaylistDetail,
@@ -15,6 +17,8 @@ import {
   removeTrackFromPlaylist,
   resolvePlaybackFallback,
   resolveStrictPlayback,
+  startPlaybackEvidence,
+  stopPlaybackEvidence,
   addTracksToPlaylistBatch,
   recordListeningHistory,
   resolveCatalogArtist,
@@ -65,10 +69,16 @@ import {
   buildStatsKey,
   createOccurrenceState,
   generateOccurrenceId,
+  getBrowserTimezone,
   isCompletionFeedback,
   shouldSendSkipFeedback,
   shouldSyncOccurrenceDuration,
 } from './lib/listeningOccurrence';
+import {
+  buildSourceDiscoveryKey,
+  buildSourceDiscoveryPayload,
+  createSourceDiscoveryCache,
+} from './lib/sourceDiscovery';
 import {
   isSameResolvedSource,
   loadPlaybackSession,
@@ -95,6 +105,7 @@ const PENDING_HISTORY_PREFIX = 'omnistream.history.pending.v1:';
 const PENDING_HISTORY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const PENDING_HISTORY_MAX_ENTRIES = 25;
 const HISTORY_CHECKPOINT_DELTA_SECONDS = 15;
+const EVIDENCE_CHECKPOINT_DELTA_MS = 10_000;
 const STATS_LOCAL_POLL_MS = 4000;
 const STATS_REPORTED_TTL_MS = 90_000;
 const STATS_REQUEST_TIMEOUT_MS = 12_000;
@@ -566,6 +577,251 @@ export default function App() {
   }, [showNotice]);
 
   const flushOccurrenceSyncRef = useRef(null);
+  const sendEvidenceStopRef = useRef(null);
+
+  const captureMilestonesSafe = useCallback((result) => {
+    const userId = currentUserIdRef.current;
+    const token = authTokenRef.current;
+    if (!userId || !token || !Array.isArray(result?.new_milestones) || result.new_milestones.length === 0) {
+      return true;
+    }
+    const fresh = [];
+    for (const milestone of result.new_milestones) {
+      if (!milestone?.key || milestone?.sequence == null) continue;
+      const id = `${userId}:${milestone.key}:${milestone.sequence}`;
+      if (seenMilestones.current.has(id)) continue;
+      seenMilestones.current.add(id);
+      fresh.push({ ...milestone, id });
+    }
+    if (fresh.length) setMilestoneToasts((previous) => [...previous, ...fresh]);
+    return true;
+  }, []);
+
+  const sendEvidenceStart = useCallback((occ, info = {}) => {
+    const token = authTokenRef.current;
+    const userId = currentUserIdRef.current;
+    if (!token || !userId || !occ?.occurrenceId) return;
+    if (!ownershipRef.current?.isAudioOwner?.()) return;
+    if (info.adapterPlaying !== true || info.isPreview === true) return;
+    if (occ.evidenceStarting) return;
+
+    const track = activeTrackRef.current;
+    const streamObj = streamRef.current;
+    const sourceUsed = streamObj?.platform || occ.sourceUsed || track?.provider || '';
+    if (!sourceUsed) return;
+
+    const externalId = streamObj?.external_track_id || occ.externalId || track?.external_id || undefined;
+    const canonicalUrl = streamObj?.canonical_url || track?.canonical_url || undefined;
+    const masterTrackId = track?.master_track_id != null
+      ? Number(track.master_track_id)
+      : occ.masterTrackId;
+    const posMs = Math.max(0, Math.round((Number(info.positionSeconds ?? positionSecondsRef.current) || 0) * 1000));
+    const timezone = occ.evidenceTimezone || getBrowserTimezone();
+    const capturedEpoch = accountEpochRef.current;
+    const capturedOccId = occ.occurrenceId;
+    const capturedSourceIntent = occ.evidenceSourceIntentToken || undefined;
+    const capturedContextGrant = occ.evidenceContextGrant || track?.context_grant || undefined;
+
+    occ.evidenceStarting = true;
+    occ.evidenceLeaseStatus = 'starting';
+    occ.pendingEvidenceDeltaMs = 0;
+    occ.evidenceAdapter = info.adapter || occ.evidenceAdapter || '';
+    occ.evidenceSourceUsed = sourceUsed;
+    occ.evidenceExternalId = externalId ? String(externalId) : '';
+
+    startPlaybackEvidence(
+      {
+        occurrence_id: capturedOccId,
+        ...(masterTrackId != null && Number.isInteger(masterTrackId) ? { master_track_id: masterTrackId } : {}),
+        source_used: sourceUsed,
+        ...(externalId ? { external_id: String(externalId) } : {}),
+        ...(canonicalUrl ? { canonical_url: String(canonicalUrl) } : {}),
+        position_ms: posMs,
+        adapter: info.adapter || undefined,
+        adapter_playing: true,
+        is_preview: false,
+        timezone,
+        replace_active: true,
+        ...(capturedSourceIntent ? { source_intent_token: capturedSourceIntent } : {}),
+        ...(capturedContextGrant ? { context_grant: capturedContextGrant } : {}),
+      },
+      token
+    )
+      .then((res) => {
+        if (capturedEpoch !== accountEpochRef.current || currentUserIdRef.current !== userId) return;
+        const liveOcc = occurrenceRef.current?.occurrenceId === capturedOccId ? occurrenceRef.current : null;
+        if (liveOcc) {
+          liveOcc.evidenceStarting = false;
+          if (liveOcc.evidenceLeaseStatus === 'paused' || liveOcc.evidenceLeaseStatus === 'stopped') {
+            if (res?.lease_token) {
+              stopPlaybackEvidence(
+                {
+                  occurrence_id: capturedOccId,
+                  lease_token: res.lease_token,
+                  seq: Math.max((Number(liveOcc.evidenceSeq) || 0) + 1, (Number(res.seq) || 0) + 1),
+                  action: liveOcc.evidenceLeaseStatus === 'paused' ? 'pause' : 'switch',
+                  position_ms: Math.max(0, Math.round((Number(positionSecondsRef.current) || 0) * 1000)),
+                  measured_delta_ms: 0,
+                  adapter_playing: false,
+                  is_preview: false,
+                  timezone: liveOcc.evidenceTimezone || getBrowserTimezone(),
+                },
+                token
+              ).catch(() => {});
+            }
+          } else if (res?.lease_token) {
+            liveOcc.evidenceLeaseToken = res.lease_token;
+            liveOcc.evidenceLeaseStatus = 'active';
+            if (Number.isInteger(Number(res.seq)) && Number(res.seq) >= liveOcc.evidenceSeq) {
+              liveOcc.evidenceSeq = Number(res.seq);
+            }
+          } else {
+            liveOcc.evidenceLeaseStatus = 'idle';
+          }
+          if (capturedSourceIntent && liveOcc.evidenceSourceIntentToken === capturedSourceIntent) {
+            liveOcc.evidenceSourceIntentToken = null;
+          }
+        }
+        captureMilestonesSafe(res);
+      })
+      .catch(() => {
+        if (capturedEpoch !== accountEpochRef.current) return;
+        const liveOcc = occurrenceRef.current?.occurrenceId === capturedOccId ? occurrenceRef.current : null;
+        if (liveOcc) {
+          liveOcc.evidenceStarting = false;
+          if (liveOcc.evidenceLeaseStatus === 'starting') {
+            liveOcc.evidenceLeaseStatus = 'idle';
+          }
+        }
+      });
+  }, [captureMilestonesSafe]);
+
+  const sendEvidenceCheckpoint = useCallback((occ, info = {}) => {
+    const token = authTokenRef.current;
+    const userId = currentUserIdRef.current;
+    if (!token || !userId || !occ?.occurrenceId || !occ.evidenceLeaseToken) return;
+    if (!ownershipRef.current?.isAudioOwner?.()) return;
+    if (info.adapterPlaying !== true || info.isPreview === true) return;
+    if (occ.evidenceCheckpointInFlight) return;
+
+    const deltaMs = Math.max(0, Math.round(Number(occ.pendingEvidenceDeltaMs) || 0));
+    if (deltaMs <= 0) return;
+
+    const track = activeTrackRef.current;
+    const streamObj = streamRef.current;
+    const sourceUsed = streamObj?.platform || occ.evidenceSourceUsed || occ.sourceUsed || track?.provider || '';
+    const externalId = streamObj?.external_track_id || occ.evidenceExternalId || occ.externalId || track?.external_id || undefined;
+    const posMs = Math.max(0, Math.round((Number(info.positionSeconds ?? positionSecondsRef.current) || 0) * 1000));
+    const nextSeq = (Number(occ.evidenceSeq) || 0) + 1;
+    const capturedEpoch = accountEpochRef.current;
+    const capturedOccId = occ.occurrenceId;
+    const capturedLeaseToken = occ.evidenceLeaseToken;
+    const capturedSourceIntent = occ.evidenceSourceIntentToken || undefined;
+    const capturedContextGrant = occ.evidenceContextGrant || track?.context_grant || undefined;
+
+    occ.evidenceSeq = nextSeq;
+    occ.pendingEvidenceDeltaMs = 0;
+    occ.evidenceCheckpointInFlight = true;
+
+    checkpointPlaybackEvidence(
+      {
+        occurrence_id: capturedOccId,
+        lease_token: capturedLeaseToken,
+        seq: nextSeq,
+        source_used: sourceUsed,
+        ...(externalId ? { external_id: String(externalId) } : {}),
+        position_ms: posMs,
+        measured_delta_ms: deltaMs,
+        adapter: info.adapter || occ.evidenceAdapter || undefined,
+        adapter_playing: true,
+        is_preview: false,
+        timezone: occ.evidenceTimezone || getBrowserTimezone(),
+        ...(capturedSourceIntent ? { source_intent_token: capturedSourceIntent } : {}),
+        ...(capturedContextGrant ? { context_grant: capturedContextGrant } : {}),
+      },
+      token
+    )
+      .then((res) => {
+        if (capturedEpoch !== accountEpochRef.current || currentUserIdRef.current !== userId) return;
+        const liveOcc = occurrenceRef.current?.occurrenceId === capturedOccId ? occurrenceRef.current : null;
+        if (liveOcc) {
+          liveOcc.evidenceCheckpointInFlight = false;
+          if (res?.lease_token) liveOcc.evidenceLeaseToken = res.lease_token;
+          if (capturedSourceIntent && liveOcc.evidenceSourceIntentToken === capturedSourceIntent) {
+            liveOcc.evidenceSourceIntentToken = null;
+          }
+        }
+        captureMilestonesSafe(res);
+      })
+      .catch((err) => {
+        if (capturedEpoch !== accountEpochRef.current) return;
+        const liveOcc = occurrenceRef.current?.occurrenceId === capturedOccId ? occurrenceRef.current : null;
+        if (liveOcc) {
+          liveOcc.evidenceCheckpointInFlight = false;
+          if (err?.status === 409 || err?.status === 404) {
+            liveOcc.evidenceLeaseToken = null;
+            liveOcc.evidenceLeaseStatus = 'idle';
+          } else {
+            liveOcc.pendingEvidenceDeltaMs = Math.max(0, (Number(liveOcc.pendingEvidenceDeltaMs) || 0) + deltaMs);
+          }
+        }
+      });
+  }, [captureMilestonesSafe]);
+
+  const sendEvidenceStop = useCallback((occ, action = 'pause', options = {}) => {
+    const token = authTokenRef.current;
+    const userId = currentUserIdRef.current;
+    if (!token || !userId || !occ?.occurrenceId) return;
+    if (!occ.evidenceLeaseToken) {
+      if (occ.evidenceStarting) {
+        occ.evidenceLeaseStatus = action === 'pause' ? 'paused' : 'stopped';
+      }
+      occ.pendingEvidenceDeltaMs = 0;
+      return;
+    }
+
+    const leaseToken = occ.evidenceLeaseToken;
+    const nextSeq = (Number(occ.evidenceSeq) || 0) + 1;
+    const deltaMs = action === 'end'
+      ? Math.max(0, Math.round(Number(options.measuredDeltaMs ?? occ.pendingEvidenceDeltaMs) || 0))
+      : 0;
+    const posMs = Math.max(0, Math.round((Number(options.positionSeconds ?? positionSecondsRef.current) || 0) * 1000));
+    const capturedEpoch = accountEpochRef.current;
+    const capturedOccId = occ.occurrenceId;
+
+    occ.evidenceSeq = nextSeq;
+    occ.evidenceLeaseToken = null;
+    occ.evidenceLeaseStatus = action === 'pause' ? 'paused' : 'stopped';
+    occ.evidenceStarting = false;
+    occ.evidenceCheckpointInFlight = false;
+    occ.pendingEvidenceDeltaMs = 0;
+
+    stopPlaybackEvidence(
+      {
+        occurrence_id: capturedOccId,
+        lease_token: leaseToken,
+        seq: nextSeq,
+        action,
+        position_ms: posMs,
+        measured_delta_ms: deltaMs,
+        adapter_playing: false,
+        is_preview: false,
+        timezone: occ.evidenceTimezone || getBrowserTimezone(),
+      },
+      token,
+      { keepalive: Boolean(options.keepalive) }
+    )
+      .then((res) => {
+        if (options.keepalive) return;
+        if (capturedEpoch !== accountEpochRef.current || currentUserIdRef.current !== userId) return;
+        captureMilestonesSafe(res);
+      })
+      .catch(() => {
+        // Non-fatal telemetry close
+      });
+  }, [captureMilestonesSafe]);
+
+  sendEvidenceStopRef.current = sendEvidenceStop;
 
   const handleProviderPlaybackState = useCallback((playing, eventIdentity, eventSourceGen) => {
     if (eventSourceGen != null && eventSourceGen !== playSessionRef.current.sessionId) return;
@@ -589,6 +845,7 @@ export default function App() {
       setAutoplayBlocked(false);
     } else {
       wantsAutoplayRef.current = false;
+      sendEvidenceStopRef.current?.(occurrenceRef.current, 'pause', { measuredDeltaMs: 0 });
       flushOccurrenceSyncRef.current?.({ force: true });
     }
     setIsPlaying(playing);
@@ -604,6 +861,16 @@ export default function App() {
   const [streamError, setStreamError] = useState('');
   const [fallbackExhausted, setFallbackExhausted] = useState(null);
   const [preferredPlatform, setPreferredPlatform] = useState('');
+  const [sourceDiscovery, setSourceDiscovery] = useState({
+    status: 'idle',
+    sources: [],
+    providers: {},
+    defaultPlatform: '',
+    error: '',
+  });
+  const sourceDiscoveryCacheRef = useRef(createSourceDiscoveryCache());
+  const sourceDiscoveryAbortRef = useRef(null);
+  const sourceDiscoveryFenceRef = useRef({ viewer: '', key: '', seq: 0 });
   const [queueState, setQueueState] = useState({ queue: [], baseQueue: null, currentUid: null, queueIndex: -1 });
   const [playHistory, setPlayHistory] = useState([]);
   const activeTrackRef = useRef(activeTrack);
@@ -629,6 +896,7 @@ export default function App() {
   useEffect(() => () => {
     playSessionRef.current.fallbackAbortController?.abort();
     playSessionRef.current.streamAbortController?.abort();
+    sourceDiscoveryAbortRef.current?.abort();
     catalogSearchControllerRef.current?.abort();
     statsLocalAbortRef.current?.abort();
     statsReportedAbortRef.current?.abort();
@@ -1214,6 +1482,8 @@ export default function App() {
     playSessionRef.current.streamAbortController = null;
     playSessionRef.current.inFlight = false;
     playSessionRef.current.sessionId += 1;
+    sourceDiscoveryAbortRef.current?.abort();
+    sourceDiscoveryAbortRef.current = null;
     catalogSearchControllerRef.current?.abort();
     catalogSearchControllerRef.current = null;
     searchGenRef.current += 1;
@@ -1480,6 +1750,7 @@ export default function App() {
     recordListeningHistory(payload, token)
       .then((res) => {
         if (capturedEpoch !== accountEpochRef.current || currentUserIdRef.current !== capturedUserId) return;
+        captureMilestonesSafe(res);
         const acked = Math.max(sentDuration, Math.round(Number(res?.duration_listened_seconds) || 0));
         const liveOcc = occurrenceRef.current?.occurrenceId === occId ? occurrenceRef.current : null;
         if (liveOcc) {
@@ -1561,6 +1832,7 @@ export default function App() {
         try {
           const res = await recordListeningHistory(buildPendingHistoryRequestBody(entry), authTokenRef.current);
           if (capturedEpoch !== accountEpochRef.current) break;
+          captureMilestonesSafe(res);
           const acked = Math.max(entry.duration_listened_seconds, Math.round(Number(res?.duration_listened_seconds) || 0));
           if (acked >= entry.duration_listened_seconds) {
             removePendingHistory(userId, entry.occurrence_id);
@@ -1640,6 +1912,7 @@ export default function App() {
     }
     function handlePageHide() {
       if (hydratedAccountRef.current !== (currentUserIdRef.current ?? 'guest')) return;
+      sendEvidenceStopRef.current?.(occurrenceRef.current, 'switch', { measuredDeltaMs: 0, keepalive: true });
       flushOccurrenceSync({ force: true, keepalive: true });
       // Persist audioActive: false / isPlaying: false, stop playback synchronously, then yield & release lock
       isPlayingRef.current = false;
@@ -1697,6 +1970,7 @@ export default function App() {
 
     const occ = occurrenceRef.current;
     if (occ) {
+      const adapterPlaying = info.adapterPlaying === true;
       const res = advanceOccurrenceProgress(occ, {
         positionSeconds: nextPos,
         durationSeconds: nextDur,
@@ -1704,6 +1978,39 @@ export default function App() {
         isPreview,
       });
       occurrenceRef.current = res.state;
+
+      if (
+        authTokenRef.current
+        && ownershipRef.current?.isAudioOwner?.()
+        && adapterPlaying
+        && !isPreview
+        && !res.state.isPreview
+      ) {
+        if (res.delta > 0) {
+          res.state.pendingEvidenceDeltaMs = (Number(res.state.pendingEvidenceDeltaMs) || 0) + Math.round(res.delta * 1000);
+        }
+        const currentStreamPlatform = streamRef.current?.platform || '';
+        const providerChanged = Boolean(
+          res.state.evidenceSourceUsed &&
+          currentStreamPlatform &&
+          res.state.evidenceSourceUsed !== currentStreamPlatform
+        );
+        if (
+          !res.state.evidenceLeaseToken ||
+          res.state.evidenceLeaseStatus === 'paused' ||
+          res.state.evidenceLeaseStatus === 'idle' ||
+          providerChanged
+        ) {
+          sendEvidenceStart(res.state, info);
+        } else if (
+          res.state.evidenceLeaseStatus === 'active' &&
+          res.state.pendingEvidenceDeltaMs >= EVIDENCE_CHECKPOINT_DELTA_MS &&
+          !res.state.evidenceCheckpointInFlight
+        ) {
+          sendEvidenceCheckpoint(res.state, info);
+        }
+      }
+
       if (
         authTokenRef.current
         && !res.state.isPreview
@@ -1716,7 +2023,7 @@ export default function App() {
     if (Date.now() - lastSessionWriteAtRef.current >= 5000 && ownershipRef.current?.isOwner()) {
       persistCurrentSession({ force: false });
     }
-  }, [persistCurrentSession, flushOccurrenceSync]);
+  }, [persistCurrentSession, flushOccurrenceSync, sendEvidenceStart, sendEvidenceCheckpoint]);
 
   const handleSeekApplied = useCallback((eventGen) => {
     if (eventGen != null && eventGen !== playSessionRef.current.sessionId) return;
@@ -1879,6 +2186,17 @@ export default function App() {
     setCreatePlaylistOpen(false);
     setLibraryScope('saved');
     setTrackSources([]);
+    sourceDiscoveryCacheRef.current.clear();
+    sourceDiscoveryAbortRef.current?.abort();
+    sourceDiscoveryAbortRef.current = null;
+    sourceDiscoveryFenceRef.current = { viewer: '', key: '', seq: 0 };
+    setSourceDiscovery({
+      status: 'idle',
+      sources: [],
+      providers: {},
+      defaultPlatform: '',
+      error: '',
+    });
     setPlaylistTrack(null);
     setStatsByKey({});
     setDriftState({ links: [], partial: false, checked: false });
@@ -2042,6 +2360,7 @@ export default function App() {
               },
             }
           : { master_track_id: track.master_track_id }),
+        ...(occurrenceRef.current?.occurrenceId ? { occurrence_id: occurrenceRef.current.occurrenceId } : {}),
         failed_platform: normalizedFailed || null,
         ...(failedExternalTrackId ? { failed_external_track_id: String(failedExternalTrackId) } : {}),
         excluded_platforms: Array.from(session.excludedPlatforms),
@@ -2084,6 +2403,7 @@ export default function App() {
             ...occurrenceRef.current,
             sourceFallback: true,
             lastPositionSeconds: null,
+            ...(resolved.source_intent_token ? { evidenceSourceIntentToken: resolved.source_intent_token } : {}),
           };
         }
         if (session.autoplay) {
@@ -2139,6 +2459,7 @@ export default function App() {
         preservePosition = false,
         restoreSessionData = null,
         openPanel = true,
+        fromPlatform = '',
       } = options;
 
       // Cancel any in-flight stream or fallback requests from the previous selection.
@@ -2163,6 +2484,7 @@ export default function App() {
 
       // Separate occurrenceId (same across pause/fallback/switch/hydrate) from sourceGeneration (new on every attempt)
       if (!keepOccurrence && !restoreSessionData && occurrenceRef.current) {
+        sendEvidenceStopRef.current?.(occurrenceRef.current, 'switch', { measuredDeltaMs: 0 });
         // Flush outgoing occurrence snapshot BEFORE resetting occurrenceRef
         flushOutgoingOccurrence();
       }
@@ -2267,35 +2589,16 @@ export default function App() {
         setStreamLoading(false);
         setStreamError('');
 
-        // Strict manual selection: use an exact known source from the group if present, else resolve on that provider
-        if (isStrictManual) {
-          const matchedSource = availableLiveSources.find(
-            (s) => s.platform === platformToUse && s.is_available && s.embed_url
-          );
-          if (matchedSource) {
-            playSessionRef.current.excludedPlatforms.add(matchedSource.platform);
-            const directGroupStream = {
-              platform: matchedSource.platform,
-              external_track_id: matchedSource.external_track_id,
-              stream_uri: matchedSource.canonical_url,
-              canonical_url: matchedSource.canonical_url,
-              embed_url: matchedSource.embed_url,
-              embed_valid: true,
-              fallback_triggered: false,
-              cached: false,
-            };
-            lastResolvedRef.current = {
-              platform: directGroupStream.platform,
-              externalTrackId: directGroupStream.external_track_id != null ? String(directGroupStream.external_track_id) : '',
-              sourceId: '',
-            };
-            applyRestoreSeekIfEligible(directGroupStream);
-            setStream(directGroupStream);
-            return;
-          }
-        }
+        // Strict manual selection: when switching platforms on a live track, prefer server-signed resolveStrictPlayback
+        const previousLivePlatform = fromPlatform || streamRef.current?.platform || track.provider || '';
+        const switchingLivePlatform = Boolean(isStrictManual && previousLivePlatform && platformToUse !== previousLivePlatform);
+        const matchedSource = isStrictManual
+          ? availableLiveSources.find(
+              (s) => s.platform === platformToUse && s.is_available && s.embed_url
+            )
+          : null;
 
-        if (isStrictManual && platformToUse !== track.provider) {
+        if (switchingLivePlatform) {
           setStreamLoading(true);
           try {
             const payload = {
@@ -2310,12 +2613,20 @@ export default function App() {
                 ...(track.isrc ? { isrc: track.isrc } : {}),
               },
               platform: platformToUse,
+              ...(occurrenceRef.current?.occurrenceId ? { occurrence_id: occurrenceRef.current.occurrenceId } : {}),
+              ...(previousLivePlatform ? { from_platform: previousLivePlatform } : {}),
             };
             const resolved = await resolveStrictPlayback(payload, currentToken, streamController.signal);
             if (streamController.signal.aborted || playSessionRef.current.sessionId !== sessionId) return;
             const isLocal = resolved?.platform === 'Local_Upload';
             if (!resolved || (!isLocal && (!resolved.embed_url || resolved.embed_valid === false))) {
               throw new Error(`Requested source (${platformToUse}) is unavailable for this track.`);
+            }
+            if (resolved.source_intent_token && occurrenceRef.current) {
+              occurrenceRef.current = {
+                ...occurrenceRef.current,
+                evidenceSourceIntentToken: resolved.source_intent_token,
+              };
             }
             lastResolvedRef.current = {
               platform: resolved.platform || '',
@@ -2326,6 +2637,28 @@ export default function App() {
             setStream(resolved);
           } catch (err) {
             if (err?.name === 'AbortError' || streamController.signal.aborted || playSessionRef.current.sessionId !== sessionId) return;
+            if (matchedSource) {
+              // Fall back to known valid embedded source without signed intent token
+              playSessionRef.current.excludedPlatforms.add(matchedSource.platform);
+              const directGroupStream = {
+                platform: matchedSource.platform,
+                external_track_id: matchedSource.external_track_id,
+                stream_uri: matchedSource.canonical_url,
+                canonical_url: matchedSource.canonical_url,
+                embed_url: matchedSource.embed_url,
+                embed_valid: true,
+                fallback_triggered: false,
+                cached: false,
+              };
+              lastResolvedRef.current = {
+                platform: directGroupStream.platform,
+                externalTrackId: directGroupStream.external_track_id != null ? String(directGroupStream.external_track_id) : '',
+                sourceId: '',
+              };
+              applyRestoreSeekIfEligible(directGroupStream);
+              setStream(directGroupStream);
+              return;
+            }
             wantsAutoplayRef.current = false;
             autoplayConfirmedRef.current = false;
             setIsPlaying(false);
@@ -2334,6 +2667,28 @@ export default function App() {
           } finally {
             if (playSessionRef.current.sessionId === sessionId) setStreamLoading(false);
           }
+          return;
+        }
+
+        if (isStrictManual && matchedSource) {
+          playSessionRef.current.excludedPlatforms.add(matchedSource.platform);
+          const directGroupStream = {
+            platform: matchedSource.platform,
+            external_track_id: matchedSource.external_track_id,
+            stream_uri: matchedSource.canonical_url,
+            canonical_url: matchedSource.canonical_url,
+            embed_url: matchedSource.embed_url,
+            embed_valid: true,
+            fallback_triggered: false,
+            cached: false,
+          };
+          lastResolvedRef.current = {
+            platform: directGroupStream.platform,
+            externalTrackId: directGroupStream.external_track_id != null ? String(directGroupStream.external_track_id) : '',
+            sourceId: '',
+          };
+          applyRestoreSeekIfEligible(directGroupStream);
+          setStream(directGroupStream);
           return;
         }
 
@@ -2392,9 +2747,21 @@ export default function App() {
           track.master_track_id,
           platformToUse,
           streamController.signal,
-          { strict: isStrictManual, token: currentToken }
+          {
+            strict: isStrictManual,
+            token: currentToken,
+            ...(occurrenceRef.current?.occurrenceId ? { occurrenceId: occurrenceRef.current.occurrenceId } : {}),
+            ...(fromPlatform ? { fromPlatform } : {}),
+          }
         );
         if (streamController.signal.aborted || playSessionRef.current.sessionId !== sessionId) return;
+
+        if (resolved?.source_intent_token && occurrenceRef.current) {
+          occurrenceRef.current = {
+            ...occurrenceRef.current,
+            evidenceSourceIntentToken: resolved.source_intent_token,
+          };
+        }
 
         const isLocal = resolved?.platform === 'Local_Upload';
         if (!isLocal && !track.is_demo && (!resolved?.embed_url || resolved?.embed_valid === false)) {
@@ -2490,6 +2857,113 @@ export default function App() {
   useEffect(() => {
     if (stream) syncOccurrenceSource(stream);
   }, [stream, syncOccurrenceSource]);
+
+  // Independent source discovery fenced by viewer + normalized track identity (decoupled from playSessionRef.current.sessionId)
+  const activeTrackDiscoveryKey = useMemo(
+    () => buildSourceDiscoveryKey(activeTrack),
+    [activeTrack]
+  );
+
+  useEffect(() => {
+    const track = activeTrackRef.current;
+    const viewerKey = currentUserId != null && String(currentUserId).trim() !== ''
+      ? String(currentUserId).trim()
+      : 'guest';
+
+    if (!track || !activeTrackDiscoveryKey) {
+      sourceDiscoveryAbortRef.current?.abort();
+      sourceDiscoveryAbortRef.current = null;
+      sourceDiscoveryFenceRef.current = { viewer: viewerKey, key: '', seq: sourceDiscoveryFenceRef.current.seq + 1 };
+      setSourceDiscovery({ status: 'idle', sources: [], providers: {}, defaultPlatform: '', error: '' });
+      return undefined;
+    }
+
+    const cached = sourceDiscoveryCacheRef.current.get(viewerKey, activeTrackDiscoveryKey);
+    if (cached) {
+      sourceDiscoveryAbortRef.current?.abort();
+      sourceDiscoveryAbortRef.current = null;
+      const nextSources = Array.isArray(cached.sources) ? cached.sources : [];
+      setSourceDiscovery({
+        status: 'ready',
+        sources: nextSources,
+        providers: cached.providers && typeof cached.providers === 'object' ? cached.providers : {},
+        defaultPlatform: cached.default_platform || '',
+        error: '',
+      });
+      if (nextSources.length > 0) setTrackSources(nextSources);
+      return undefined;
+    }
+
+    const payload = buildSourceDiscoveryPayload(track);
+    if (!payload) {
+      setSourceDiscovery({ status: 'idle', sources: [], providers: {}, defaultPlatform: '', error: '' });
+      return undefined;
+    }
+
+    sourceDiscoveryAbortRef.current?.abort();
+    const controller = new AbortController();
+    sourceDiscoveryAbortRef.current = controller;
+    const seq = sourceDiscoveryFenceRef.current.seq + 1;
+    const capturedEpoch = accountEpochRef.current;
+    sourceDiscoveryFenceRef.current = { viewer: viewerKey, key: activeTrackDiscoveryKey, seq };
+
+    setSourceDiscovery((prev) => ({
+      status: 'loading',
+      sources: [],
+      providers: {},
+      defaultPlatform: prev.defaultPlatform && sourceDiscoveryFenceRef.current.key === activeTrackDiscoveryKey ? prev.defaultPlatform : '',
+      error: '',
+    }));
+
+    discoverPlaybackSources(payload, authToken, controller.signal)
+      .then((data) => {
+        if (
+          controller.signal.aborted ||
+          capturedEpoch !== accountEpochRef.current ||
+          sourceDiscoveryFenceRef.current.seq !== seq ||
+          sourceDiscoveryFenceRef.current.viewer !== viewerKey ||
+          sourceDiscoveryFenceRef.current.key !== activeTrackDiscoveryKey
+        ) {
+          return;
+        }
+        sourceDiscoveryCacheRef.current.set(viewerKey, activeTrackDiscoveryKey, data);
+        const discoveredSources = Array.isArray(data?.sources) ? data.sources : [];
+        setSourceDiscovery({
+          status: 'ready',
+          sources: discoveredSources,
+          providers: data?.providers && typeof data.providers === 'object' ? data.providers : {},
+          defaultPlatform: data?.default_platform || '',
+          error: '',
+        });
+        if (discoveredSources.length > 0) {
+          setTrackSources(discoveredSources);
+        }
+      })
+      .catch((err) => {
+        if (
+          err?.name === 'AbortError' ||
+          controller.signal.aborted ||
+          capturedEpoch !== accountEpochRef.current ||
+          sourceDiscoveryFenceRef.current.seq !== seq ||
+          sourceDiscoveryFenceRef.current.viewer !== viewerKey ||
+          sourceDiscoveryFenceRef.current.key !== activeTrackDiscoveryKey
+        ) {
+          return;
+        }
+        // Never cache error responses
+        setSourceDiscovery({
+          status: 'error',
+          sources: [],
+          providers: {},
+          defaultPlatform: '',
+          error: err?.message || 'Could not check available sources.',
+        });
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeTrackDiscoveryKey, currentUserId, authToken]);
 
   // Derived auto-queue strictly separate from manual queue; filters dismissed keys and manual queue items
   const visibleAutoQueue = useMemo(() => {
@@ -3070,14 +3544,17 @@ export default function App() {
   function handlePromoteAutoQueue(suggestion) {
     const track = suggestion?.track;
     if (!track) return;
-    const key = getTrackKey(track);
-    handleAddToQueue(track);
+    const promoted = suggestion.context_grant && !track.context_grant
+      ? { ...track, context_grant: suggestion.context_grant }
+      : track;
+    const key = getTrackKey(promoted);
+    handleAddToQueue(promoted);
     setDismissedAutoQueueKeys((prev) => {
       const next = new Set(prev);
       next.add(key);
       return next;
     });
-    announceQueueStatus(`Added ${track.title} to your queue.`);
+    announceQueueStatus(`Added ${promoted.title} to your queue.`);
   }
 
   function handleDismissAutoQueue(trackKey) {
@@ -3119,6 +3596,9 @@ export default function App() {
 
     // Natural track end: flush final measured duration & emit completed feedback BEFORE advancing or replaying
     if (isAutoAdvance && activeTrackRef.current) {
+      sendEvidenceStopRef.current?.(occurrenceRef.current, 'end', {
+        measuredDeltaMs: occurrenceRef.current?.pendingEvidenceDeltaMs || 0,
+      });
       flushOutgoingOccurrence();
       sendPlaybackFeedback('completed', activeTrackRef.current, streamRef.current);
     }
@@ -3142,6 +3622,7 @@ export default function App() {
 
     // Intentional manual Next on a different track flushes duration & emits skipped feedback if eligible
     if (!isAutoAdvance && delta > 0 && activeTrackRef.current) {
+      sendEvidenceStopRef.current?.(occurrenceRef.current, 'switch', { measuredDeltaMs: 0 });
       flushOutgoingOccurrence();
       sendPlaybackFeedback('skipped', activeTrackRef.current, streamRef.current);
     }
@@ -3156,7 +3637,13 @@ export default function App() {
       if (isAutoAdvance) {
         // Opt-in auto-continue ONLY when manual queue ended AND repeat is off
         if (repeatModeRef.current === 'off' && autoContinueRef.current && visibleAutoQueueRef.current.length > 0) {
-          const nextSuggestion = visibleAutoQueueRef.current[0]?.track;
+          const nextEntry = visibleAutoQueueRef.current[0];
+          const nextRawTrack = nextEntry?.track;
+          const nextSuggestion = nextRawTrack
+            ? (nextEntry.context_grant && !nextRawTrack.context_grant
+                ? { ...nextRawTrack, context_grant: nextEntry.context_grant }
+                : nextRawTrack)
+            : null;
           if (nextSuggestion) {
             const sugKey = getTrackKey(nextSuggestion);
             setDismissedAutoQueueKeys((prev) => {
@@ -3218,6 +3705,7 @@ export default function App() {
     if (isPlayingRef.current) {
       wantsAutoplayRef.current = false;
       suppressPauseIdentityRef.current = null;
+      sendEvidenceStopRef.current?.(occurrenceRef.current, 'pause', { measuredDeltaMs: 0 });
       flushOccurrenceSync({ force: true });
       setIsPlaying(false);
       return;
@@ -3251,6 +3739,7 @@ export default function App() {
   }
 
   function handleChangePlatform(nextPlatform) {
+    const previousPlatform = streamRef.current?.platform || '';
     setPreferredPlatform(nextPlatform);
     preferredPlatformRef.current = nextPlatform;
     if (activeTrack) {
@@ -3258,6 +3747,7 @@ export default function App() {
       resolveAndPlay(activeTrack, nextPlatform, isPlaying, {
         keepOccurrence: true,
         preservePosition: true,
+        fromPlatform: previousPlatform,
       });
     }
   }
@@ -4043,11 +4533,13 @@ export default function App() {
           localNotice={localNotice}
           preferredPlatform={preferredPlatform}
           sources={trackSources}
+          sourceDiscovery={sourceDiscovery}
           onChangePlatform={handleChangePlatform}
           onUseAutoSource={() => handleChangePlatform('')}
           onRetryPlayback={handleRetryPlayback}
           onEmbedFailure={handleEmbedFailure}
           onOpenCredits={openCreditsForTrack}
+          onMilestonesUnlocked={captureMilestonesSafe}
           queue={queueState.queue}
           queueIndex={queueState.queueIndex}
           onPlayQueueIndex={handlePlayQueueIndex}
@@ -4120,6 +4612,7 @@ export default function App() {
         localNotice={localNotice}
         preferredPlatform={preferredPlatform}
         sources={trackSources}
+        sourceDiscovery={sourceDiscovery}
         onChangePlatform={handleChangePlatform}
         onRetryPlayback={handleRetryPlayback}
         rightPanelMode={rightPanelMode}
@@ -4420,6 +4913,7 @@ export default function App() {
         target={creditsTarget}
         seedTrack={creditsSeedTrack}
         authToken={authToken}
+        onMilestonesUnlocked={captureMilestonesSafe}
         onClose={closeCreditsDialog}
       />
     </div>

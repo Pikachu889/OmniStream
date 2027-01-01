@@ -27,6 +27,7 @@ function mergeHistory(existing = [], incoming = []) {
 
 export default function MilestonesPanel({ token }) {
   const [level, setLevel] = useState(null);
+  const [summary, setSummary] = useState(null);
   const [definitions, setDefinitions] = useState([]);
   const [history, setHistory] = useState([]);
   const [nextCursor, setNextCursor] = useState(null);
@@ -44,6 +45,7 @@ export default function MilestonesPanel({ token }) {
     const currentToken = tokenRef.current;
     if (!currentToken) {
       setLevel(null);
+      setSummary(null);
       setDefinitions([]);
       setHistory([]);
       setNextCursor(null);
@@ -82,6 +84,7 @@ export default function MilestonesPanel({ token }) {
         return;
       }
       setLevel(data.level || null);
+      setSummary(data.summary || null);
       if (!append) {
         setDefinitions(Array.isArray(data.definitions) ? data.definitions : []);
         setHistory(Array.isArray(data.history) ? data.history : []);
@@ -116,6 +119,7 @@ export default function MilestonesPanel({ token }) {
     epochRef.current += 1;
     abortRef.current?.abort();
     setLevel(null);
+    setSummary(null);
     setDefinitions([]);
     setHistory([]);
     setNextCursor(null);
@@ -131,12 +135,22 @@ export default function MilestonesPanel({ token }) {
   }, [token, loadPage]);
 
   const levelNumber = Number(level?.number) || 1;
+  const studioTitle = level?.studio_title || level?.title || summary?.studio_title || '';
+  const nextStudioTitle = level?.next_studio_title || '';
+  const nextStudioTitleLevel = Number(level?.next_studio_title_level) || 0;
   const levelXp = Math.max(0, Number(level?.xp) || 0);
   const levelSpan = Math.max(1, Number(level?.level_xp_span) || 100);
-  const totalXp = Math.max(0, Number(level?.total_xp) || 0);
+  const totalXp = Math.max(0, Number(level?.total_xp ?? summary?.total_xp) || 0);
   const nextLevelXp = Math.max(0, Number(level?.next_level_xp) ?? Math.max(0, levelSpan - levelXp));
-  const levelPercent = Math.min(100, Math.round((levelXp / levelSpan) * 100));
-  const unlockedCount = definitions.filter((def) => Boolean(def.unlocked)).length;
+  const levelPercent = Number.isFinite(Number(level?.progress_percent))
+    ? Math.min(100, Math.max(0, Math.round(Number(level.progress_percent))))
+    : Math.min(100, Math.round((levelXp / levelSpan) * 100));
+  const unlockedCount = summary?.earned_count != null
+    ? Number(summary.earned_count)
+    : definitions.filter((def) => Boolean(def.unlocked)).length;
+  const totalCount = summary?.total_count != null
+    ? Number(summary.total_count)
+    : definitions.length;
 
   return (
     <div className="profile-section milestones-panel">
@@ -173,18 +187,27 @@ export default function MilestonesPanel({ token }) {
           <section className="milestone-level-card" aria-label="Account level summary">
             <div className="milestone-level-top">
               <div className="milestone-level-badge-group">
-                <span className="milestone-level-kicker">Listening rank</span>
+                <span className="milestone-level-kicker">Studio rank</span>
                 <div className="milestone-level-heading">
                   <span className="milestone-level-number tabular">Level {formatCount(levelNumber)}</span>
+                  {studioTitle && (
+                    <span className="milestone-studio-title">{studioTitle}</span>
+                  )}
                   <span className="badge badge-signal tabular">
                     <SparkIcon width={12} height={12} />
                     {formatCount(totalXp)} total XP
                   </span>
                 </div>
+                {nextStudioTitle && (
+                  <p className="milestone-next-title tabular">
+                    Next title: {nextStudioTitle}
+                    {nextStudioTitleLevel > 0 ? ` at Level ${formatCount(nextStudioTitleLevel)}` : ''}
+                  </p>
+                )}
               </div>
               <div className="milestone-level-meta tabular">
                 <span>
-                  {formatCount(unlockedCount)} / {formatCount(definitions.length)} unlocked
+                  {formatCount(unlockedCount)} / {formatCount(totalCount)} unlocked
                 </span>
                 <span className="milestone-level-next">
                   {formatCount(nextLevelXp)} XP to level {formatCount(levelNumber + 1)}
@@ -200,7 +223,7 @@ export default function MilestonesPanel({ token }) {
                 aria-valuemin={0}
                 aria-valuemax={levelSpan}
                 aria-valuenow={Math.min(levelXp, levelSpan)}
-                aria-valuetext={`${levelXp} of ${levelSpan} XP in level ${levelNumber}`}
+                aria-valuetext={`${levelXp} of ${levelSpan} XP in level ${levelNumber} (${levelPercent}%)`}
               >
                 <span className="milestone-progress-fill" style={{ width: `${levelPercent}%` }} />
               </div>
@@ -242,7 +265,12 @@ export default function MilestonesPanel({ token }) {
                       className={`milestone-card${unlocked ? ' is-unlocked' : ''}`}
                     >
                       <div className="milestone-card-head">
-                        <h4 className="milestone-card-title">{item.display_name || item.key}</h4>
+                        <div className="milestone-card-title-group">
+                          <h4 className="milestone-card-title">{item.display_name || item.key}</h4>
+                          {item.family && (
+                            <span className="milestone-family">{String(item.family).replace(/_/g, ' ')}</span>
+                          )}
+                        </div>
                         <span className={`badge ${unlocked ? 'badge-ok' : 'badge-muted'}`}>
                           {unlocked && <CheckIcon width={12} height={12} />}
                           {unlocked ? 'Unlocked' : 'In progress'}
@@ -251,6 +279,10 @@ export default function MilestonesPanel({ token }) {
 
                       {item.description && (
                         <p className="milestone-card-desc">{item.description}</p>
+                      )}
+
+                      {!unlocked && item.hint && (
+                        <p className="milestone-hint">{item.hint}</p>
                       )}
 
                       <div className="milestone-progress-wrap">

@@ -3,7 +3,10 @@ const db = require('../config/db');
 
 const streamCache = new LRUCache(200);
 const fallbackCache = new LRUCache(200);
+const playbackSourcesCache = new LRUCache(200);
 const FALLBACK_CACHE_TTL_MS = 5 * 60 * 1000;
+const PLAYBACK_SOURCES_CACHE_TTL_MS = 5 * 60 * 1000;
+const PLAYBACK_SOURCES_MISS_TTL_MS = 30 * 1000;
 let searchTrie = new TrieSearch();
 let trieLoaded = false;
 let trieCatalogRows = [];
@@ -47,6 +50,38 @@ function invalidateTrackFallbackCache(trackId) {
   }
 }
 
+function getCachedPlaybackSources(key) {
+  const entry = playbackSourcesCache.get(key);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    playbackSourcesCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function putCachedPlaybackSources(key, value, ttlMs = PLAYBACK_SOURCES_CACHE_TTL_MS) {
+  const safeTtl = Number(ttlMs);
+  if (!Number.isFinite(safeTtl) || safeTtl <= 0) return;
+  playbackSourcesCache.put(key, {
+    value,
+    expiresAt: Date.now() + safeTtl,
+  });
+}
+
+function invalidateTrackPlaybackSourcesCache(trackId) {
+  const needle = `mt:${trackId}|`;
+  const keysToDelete = [];
+  for (const key of playbackSourcesCache.map.keys()) {
+    if (typeof key === 'string' && (key.startsWith(needle) || key.includes(needle))) {
+      keysToDelete.push(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    playbackSourcesCache.delete(key);
+  }
+}
+
 function invalidateTrackStreamCache(trackId) {
   const platforms = ['ANY', 'Spotify', 'YouTube', 'SoundCloud', 'Local_Upload'];
   for (const p of platforms) {
@@ -63,6 +98,7 @@ function invalidateTrackStreamCache(trackId) {
     streamCache.delete(key);
   }
   invalidateTrackFallbackCache(trackId);
+  invalidateTrackPlaybackSourcesCache(trackId);
 }
 
 function stripDiacriticsSimple(value) {
@@ -135,6 +171,7 @@ async function getSearchCatalogRows(forceReload = false) {
 function resetDsaRegistry() {
   streamCache.clear();
   fallbackCache.clear();
+  playbackSourcesCache.clear();
   searchTrie = new TrieSearch();
   trieCatalogRows = [];
   trieLoaded = false;
@@ -147,12 +184,18 @@ function invalidateSearchTrie() {
 module.exports = {
   streamCache,
   fallbackCache,
+  playbackSourcesCache,
   FALLBACK_CACHE_TTL_MS,
+  PLAYBACK_SOURCES_CACHE_TTL_MS,
+  PLAYBACK_SOURCES_MISS_TTL_MS,
   getStreamCacheKey,
   getStrictStreamCacheKey,
   getCachedFallback,
   putCachedFallback,
   invalidateTrackFallbackCache,
+  getCachedPlaybackSources,
+  putCachedPlaybackSources,
+  invalidateTrackPlaybackSourcesCache,
   invalidateTrackStreamCache,
   getSearchTrie,
   getSearchCatalogRows,

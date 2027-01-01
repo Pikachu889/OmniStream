@@ -3,7 +3,14 @@ const { getProviderAdapter } = require('../providers');
 const spotifyAdapter = require('../providers/spotifyAdapter');
 const youtubeAdapter = require('../providers/youtubeAdapter');
 const soundcloudAdapter = require('../providers/soundcloudAdapter');
-const { getCachedFallback, putCachedFallback } = require('./dsaRegistry');
+const {
+  getCachedFallback,
+  putCachedFallback,
+  PLAYBACK_SOURCES_CACHE_TTL_MS,
+  PLAYBACK_SOURCES_MISS_TTL_MS,
+  getCachedPlaybackSources,
+  putCachedPlaybackSources,
+} = require('./dsaRegistry');
 const { normalizeText, findBestPlaybackMatch } = require('./trackMatcher');
 
 const MIN_FALLBACK_CONFIDENCE = 85.0;
@@ -497,12 +504,52 @@ async function resolvePlaybackFallback({
   }
 }
 
-async function resolvePlaybackForPlatform({
+function isProviderReadyForOfficialSearch(platform, connectedPlatforms) {
+  const adapter = getProviderAdapter(platform);
+  if (!adapter) return false;
+  if (platform === 'SoundCloud') {
+    return Boolean(connectedPlatforms.has('SoundCloud') || adapter.isConfigured?.());
+  }
+  if (platform === 'YouTube') {
+    return Boolean(connectedPlatforms.has('YouTube') || adapter.isSearchConfigured?.());
+  }
+  return Boolean(connectedPlatforms.has(platform) || adapter.isConfigured?.());
+}
+
+function classifyOfficialSearchError(err, aborted = false) {
+  const code = err?.code || '';
+  if (code === 'NOT_CONFIGURED') {
+    return { status: 'unavailable', reason: 'provider_unconfigured' };
+  }
+  if (code === 'RATE_LIMITED' || code === 'QUOTA_EXCEEDED' || err?.statusCode === 429) {
+    return { status: 'error', reason: 'rate_limited' };
+  }
+  if (aborted || code === 'TIMEOUT' || err?.name === 'AbortError' || err?.name === 'TimeoutError') {
+    return { status: 'error', reason: 'timeout' };
+  }
+  return { status: 'error', reason: 'provider_error' };
+}
+
+function clonePlaybackSourcesData(data, cachedFlag) {
+  return {
+    ...data,
+    cached: Boolean(cachedFlag),
+    sources: (data.sources || []).map((s) => ({ ...s })),
+    providers: Object.fromEntries(
+      Object.entries(data.providers || {}).map(([k, v]) => [k, { ...v }])
+    ),
+  };
+}
+
+async function resolvePlaybackForPlatformDetailed({
   track,
   platform,
   userId = null,
+  signal = null,
 }) {
-  if (!SEARCH_PROVIDER_ORDER.includes(platform)) return null;
+  if (!SEARCH_PROVIDER_ORDER.includes(platform)) {
+    return { status: 'unavailable', reason: 'provider_unconfigured' };
+  }
   const targetTrack = {
     master_track_id: null,
     title: String(track?.title || '').trim(),
@@ -510,10 +557,14 @@ async function resolvePlaybackForPlatform({
     duration_ms: Number(track?.duration_ms) || 0,
     isrc: typeof track?.isrc === 'string' && track.isrc.trim() ? track.isrc.trim() : null,
   };
-  if (!targetTrack.title) return null;
+  if (!targetTrack.title) {
+    return { status: 'unavailable', reason: 'no_match' };
+  }
 
   const adapter = getProviderAdapter(platform);
-  if (!adapter || typeof adapter.searchTracks !== 'function') return null;
+  if (!adapter || typeof adapter.searchTracks !== 'function') {
+    return { status: 'unavailable', reason: 'provider_unconfigured' };
+  }
 
   const accessToken = await getOptionalUserAccessToken(userId, platform);
   // Official metadata search ONLY: SoundCloud requires official credentials or connected OAuth token (never scrape).
@@ -522,7 +573,9 @@ async function resolvePlaybackForPlatform({
     : platform === 'YouTube'
       ? Boolean(accessToken || adapter.isSearchConfigured?.())
       : Boolean(accessToken || adapter.isConfigured?.());
-  if (!canSearchOfficial) return null;
+  if (!canSearchOfficial) {
+    return { status: 'unavailable', reason: 'provider_unconfigured' };
+  }
 
   const artistStr = Array.isArray(targetTrack.artists)
     ? targetTrack.artists.join(' ')
@@ -533,14 +586,24 @@ async function resolvePlaybackForPlatform({
   const cached = getCachedFallback(cacheKey);
   if (cached && cached.platform === platform) {
     return {
-      ...cached,
-      cached: true,
-      fallback_triggered: false,
-      requested_platform: platform,
+      status: 'matched',
+      payload: {
+        ...cached,
+        cached: true,
+        fallback_triggered: false,
+        requested_platform: platform,
+      },
     };
   }
 
   const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) {
+      return { status: 'error', reason: 'timeout' };
+    }
+    signal.addEventListener('abort', onParentAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), FALLBACK_AGGREGATE_TIMEOUT_MS);
   try {
     let results = [];
@@ -557,12 +620,16 @@ async function resolvePlaybackForPlatform({
 
     if (!results.length && !controller.signal.aborted) {
       const query = buildSearchQuery(targetTrack, platform, false);
-      if (!query) return null;
+      if (!query) return { status: 'unavailable', reason: 'no_match' };
       results = await adapter.searchTracks(query, 5, {
         accessToken: accessToken || undefined,
         signal: controller.signal,
         officialOnly: true,
       });
+    }
+
+    if (controller.signal.aborted) {
+      return { status: 'error', reason: 'timeout' };
     }
 
     const candidates = (results || []).filter((item) => {
@@ -577,12 +644,16 @@ async function resolvePlaybackForPlatform({
       return meta.embed_valid;
     });
 
-    if (!candidates.length) return null;
+    if (!candidates.length) {
+      return { status: 'unavailable', reason: 'no_match' };
+    }
 
     const best = findBestPlaybackMatch(targetTrack, candidates, {
       minConfidence: MIN_FALLBACK_CONFIDENCE,
     });
-    if (!best.matched || !best.candidate) return null;
+    if (!best.matched || !best.candidate) {
+      return { status: 'unavailable', reason: 'no_match' };
+    }
 
     const winner = best.candidate;
     const winnerMeta = buildPlaybackMetadata({
@@ -590,7 +661,9 @@ async function resolvePlaybackForPlatform({
       external_track_id: winner.external_id,
       stream_uri: winner.canonical_url,
     });
-    if (!winnerMeta.embed_valid) return null;
+    if (!winnerMeta.embed_valid) {
+      return { status: 'unavailable', reason: 'no_match' };
+    }
 
     const payload = {
       source_id: null,
@@ -606,12 +679,445 @@ async function resolvePlaybackForPlatform({
       cached: false,
     };
     putCachedFallback(cacheKey, payload);
-    return payload;
-  } catch {
-    return null;
+    return { status: 'matched', payload };
+  } catch (err) {
+    return classifyOfficialSearchError(err, controller.signal.aborted || Boolean(signal?.aborted));
   } finally {
     clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onParentAbort);
   }
+}
+
+async function resolvePlaybackForPlatform({
+  track,
+  platform,
+  userId = null,
+}) {
+  const outcome = await resolvePlaybackForPlatformDetailed({ track, platform, userId });
+  return outcome.status === 'matched' ? outcome.payload : null;
+}
+
+async function discoverPlaybackSources({
+  masterTrackId = null,
+  track = null,
+  userId = null,
+}) {
+  const userScope = userId ? String(userId) : 'anon';
+
+  if (masterTrackId != null) {
+    const trackRows = await db.query(
+      `SELECT mt.master_track_id, mt.title, mt.duration_seconds, mt.isrc_code, mt.status, mt.is_demo,
+              (
+                SELECT GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ')
+                FROM Track_Artists ta
+                INNER JOIN Artists a ON a.artist_id = ta.artist_id
+                WHERE ta.master_track_id = mt.master_track_id
+              ) AS artists,
+              (
+                SELECT MAX(lu.owner_id)
+                FROM Local_Uploads lu
+                WHERE lu.master_track_id = mt.master_track_id
+              ) AS local_upload_owner_id
+       FROM Master_Tracks mt
+       WHERE mt.master_track_id = ?
+       LIMIT 1`,
+      [masterTrackId]
+    );
+    const row = trackRows[0];
+    if (!row || row.status !== 'Active' || Boolean(row.is_demo)) {
+      return { found: false };
+    }
+
+    const isPrivateUpload = row.local_upload_owner_id != null;
+    if (isPrivateUpload) {
+      if (userId == null || Number(row.local_upload_owner_id) !== Number(userId)) {
+        return { found: false };
+      }
+
+      const privateCacheKey = `mt:${masterTrackId}|u:${userScope}|p:private`;
+      const cachedPrivate = getCachedPlaybackSources(privateCacheKey);
+      if (cachedPrivate) {
+        return { found: true, data: clonePlaybackSourcesData(cachedPrivate, true) };
+      }
+
+      const localRows = await db.query(
+        `SELECT ps.source_id, ps.master_track_id, ps.platform, ps.external_track_id, ps.stream_uri, ps.is_available,
+                (
+                  SELECT lu.owner_id
+                  FROM Local_Uploads lu
+                  WHERE lu.source_id = ps.source_id OR lu.master_track_id = ps.master_track_id
+                  LIMIT 1
+                ) AS local_upload_owner_id
+         FROM Platform_Sources ps
+         WHERE ps.master_track_id = ? AND ps.platform = 'Local_Upload' AND ps.is_available = TRUE
+         ORDER BY ps.source_id ASC
+         LIMIT 1`,
+        [masterTrackId]
+      );
+
+      const sources = [];
+      const providers = {};
+      let defaultPlatform = null;
+
+      const localSrc = localRows[0];
+      if (localSrc && Number(localSrc.local_upload_owner_id) === Number(userId)) {
+        const meta = buildPlaybackMetadata(localSrc);
+        if (meta.embed_valid) {
+          defaultPlatform = 'Local_Upload';
+          sources.push({
+            platform: 'Local_Upload',
+            status: 'default',
+            available: true,
+            is_available: true,
+            origin: 'catalog',
+            source_id: localSrc.source_id,
+            external_track_id: localSrc.external_track_id || null,
+            stream_uri: localSrc.stream_uri,
+            canonical_url: meta.canonical_url,
+            embed_url: meta.embed_url,
+            embed_valid: true,
+            adapter_type: meta.adapter_type,
+            match_confidence: 100,
+          });
+          providers.Local_Upload = { status: 'default', available: true, match_confidence: 100 };
+        }
+      }
+
+      for (const p of SEARCH_PROVIDER_ORDER) {
+        providers[p] = { status: 'unavailable', available: false, reason: 'private_upload' };
+      }
+
+      const data = {
+        identity_key: `mt:${masterTrackId}`,
+        master_track_id: Number(masterTrackId),
+        default_platform: defaultPlatform,
+        cached: false,
+        sources,
+        providers,
+      };
+      putCachedPlaybackSources(
+        privateCacheKey,
+        data,
+        sources.length > 0 ? PLAYBACK_SOURCES_CACHE_TTL_MS : PLAYBACK_SOURCES_MISS_TTL_MS
+      );
+      return { found: true, data: clonePlaybackSourcesData(data, false) };
+    }
+
+    const connectedPlatforms = await getConnectedPlatformsForUser(userId);
+    const readinessSig = SEARCH_PROVIDER_ORDER.map(
+      (p) => `${p}:${isProviderReadyForOfficialSearch(p, connectedPlatforms) ? '1' : '0'}`
+    ).join(',');
+    const cacheKey = `mt:${masterTrackId}|u:${userScope}|p:${readinessSig}`;
+
+    const cached = getCachedPlaybackSources(cacheKey);
+    if (cached) {
+      return { found: true, data: clonePlaybackSourcesData(cached, true) };
+    }
+
+    const sourceRows = await db.query(
+      `SELECT ps.source_id, ps.master_track_id, ps.platform, ps.external_track_id, ps.stream_uri, ps.is_available,
+              (
+                SELECT sp.origin_type
+                FROM Source_Provenance sp
+                WHERE sp.source_id = ps.source_id
+                ORDER BY sp.provenance_id DESC
+                LIMIT 1
+              ) AS origin_type,
+              (
+                SELECT lu.owner_id
+                FROM Local_Uploads lu
+                WHERE lu.source_id = ps.source_id
+                LIMIT 1
+              ) AS local_upload_owner_id
+       FROM Platform_Sources ps
+       WHERE ps.master_track_id = ?
+       ORDER BY FIELD(ps.platform, 'Spotify', 'YouTube', 'SoundCloud', 'Local_Upload'), ps.source_id ASC`,
+      [masterTrackId]
+    );
+
+    const availableByPlatform = new Map();
+    const disabledPlatforms = new Set();
+
+    for (const src of sourceRows || []) {
+      if (src.origin_type === 'demo_fixture') continue;
+      if (src.platform === 'Local_Upload') {
+        if (userId == null || Number(src.local_upload_owner_id) !== Number(userId)) continue;
+      }
+      if (!Boolean(src.is_available)) {
+        disabledPlatforms.add(src.platform);
+        continue;
+      }
+      if (availableByPlatform.has(src.platform)) continue;
+      const meta = buildPlaybackMetadata(src);
+      if (!meta.embed_valid) continue;
+      availableByPlatform.set(src.platform, { src, meta });
+    }
+
+    const sources = [];
+    const providers = {};
+    let defaultPlatform = null;
+
+    for (const platform of [...SEARCH_PROVIDER_ORDER, 'Local_Upload']) {
+      const existing = availableByPlatform.get(platform);
+      if (!existing) continue;
+      const status = defaultPlatform ? 'matched' : 'default';
+      if (!defaultPlatform) defaultPlatform = platform;
+      const { src, meta } = existing;
+      sources.push({
+        platform,
+        status,
+        available: true,
+        is_available: true,
+        origin: 'catalog',
+        source_id: src.source_id,
+        external_track_id: src.external_track_id,
+        stream_uri: src.stream_uri,
+        canonical_url: meta.canonical_url,
+        embed_url: meta.embed_url,
+        embed_valid: true,
+        adapter_type: meta.adapter_type,
+        match_confidence: 100,
+      });
+      providers[platform] = { status, available: true, match_confidence: 100 };
+    }
+
+    const platformsToProbe = [];
+    for (const platform of SEARCH_PROVIDER_ORDER) {
+      if (availableByPlatform.has(platform)) continue;
+      if (disabledPlatforms.has(platform)) {
+        providers[platform] = { status: 'unavailable', available: false, reason: 'disabled' };
+      } else {
+        platformsToProbe.push(platform);
+      }
+    }
+
+    if (platformsToProbe.length > 0) {
+      const targetTrack = {
+        master_track_id: Number(row.master_track_id),
+        title: row.title || '',
+        artists: row.artists || '',
+        duration_ms: (Number(row.duration_seconds) || 0) * 1000,
+        isrc: row.isrc_code || null,
+      };
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), FALLBACK_AGGREGATE_TIMEOUT_MS);
+      let outcomes = [];
+      try {
+        outcomes = await Promise.all(
+          platformsToProbe.map(async (platform) => [
+            platform,
+            await resolvePlaybackForPlatformDetailed({
+              track: targetTrack,
+              platform,
+              userId,
+              signal: controller.signal,
+            }),
+          ])
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const outcomeMap = new Map(outcomes);
+      for (const platform of SEARCH_PROVIDER_ORDER) {
+        if (!outcomeMap.has(platform)) continue;
+        const outcome = outcomeMap.get(platform);
+        if (outcome.status === 'matched' && outcome.payload) {
+          const p = outcome.payload;
+          const status = defaultPlatform ? 'matched' : 'default';
+          if (!defaultPlatform) defaultPlatform = platform;
+          sources.push({
+            platform,
+            status,
+            available: true,
+            is_available: true,
+            origin: 'live_match',
+            source_id: null,
+            external_track_id: p.external_track_id,
+            stream_uri: p.stream_uri,
+            canonical_url: p.canonical_url,
+            embed_url: p.embed_url,
+            embed_valid: true,
+            adapter_type: p.adapter_type,
+            match_confidence: Number(p.match_confidence),
+          });
+          providers[platform] = {
+            status,
+            available: true,
+            match_confidence: Number(p.match_confidence),
+          };
+        } else if (outcome.status === 'error') {
+          providers[platform] = { status: 'error', available: false, reason: outcome.reason };
+        } else {
+          providers[platform] = { status: 'unavailable', available: false, reason: outcome.reason };
+        }
+      }
+    }
+
+    const data = {
+      identity_key: `mt:${masterTrackId}`,
+      master_track_id: Number(masterTrackId),
+      default_platform: defaultPlatform,
+      cached: false,
+      sources,
+      providers,
+    };
+
+    const hasError = Object.values(providers).some((entry) => entry.status === 'error');
+    if (!hasError) {
+      putCachedPlaybackSources(
+        cacheKey,
+        data,
+        sources.length > 0 ? PLAYBACK_SOURCES_CACHE_TTL_MS : PLAYBACK_SOURCES_MISS_TTL_MS
+      );
+    }
+
+    return { found: true, data: clonePlaybackSourcesData(data, false) };
+  }
+
+  // Live track discovery
+  const title = String(track?.title || '').trim();
+  if (!title) return { found: false };
+  const artists = track?.artists ?? [];
+  const artistsStr = Array.isArray(artists) ? artists.filter(Boolean).join(' ') : String(artists || '');
+  const durationMs = Number(track?.duration_ms) || 0;
+  const isrc = typeof track?.isrc === 'string' && track.isrc.trim() ? track.isrc.trim() : null;
+  const liveProvider = SEARCH_PROVIDER_ORDER.includes(track?.provider) ? track.provider : null;
+  const liveExternalId = typeof track?.external_id === 'string' && track.external_id.trim()
+    ? track.external_id.trim()
+    : null;
+  const liveCanonicalUrl = typeof track?.canonical_url === 'string' && track.canonical_url.trim()
+    ? track.canonical_url.trim()
+    : null;
+
+  const identityKey = liveProvider && liveExternalId
+    ? `${liveProvider}:${liveExternalId}`
+    : `live:${normalizeText(title)}:${normalizeText(artistsStr)}:${Math.round(durationMs / 1000)}`;
+
+  const connectedPlatforms = await getConnectedPlatformsForUser(userId);
+  const readinessSig = SEARCH_PROVIDER_ORDER.map(
+    (p) => `${p}:${isProviderReadyForOfficialSearch(p, connectedPlatforms) ? '1' : '0'}`
+  ).join(',');
+  const cacheKey = `${identityKey}|t:${normalizeText(title)}:${normalizeText(artistsStr)}:${Math.round(durationMs / 1000)}:${String(isrc || '').toUpperCase()}|u:${userScope}|p:${readinessSig}`;
+
+  const cached = getCachedPlaybackSources(cacheKey);
+  if (cached) {
+    return { found: true, data: clonePlaybackSourcesData(cached, true) };
+  }
+
+  const sources = [];
+  const providers = {};
+  let defaultPlatform = null;
+
+  if (liveProvider && liveExternalId) {
+    let defaultUri = liveCanonicalUrl;
+    if (!defaultUri) {
+      if (liveProvider === 'Spotify') defaultUri = `https://open.spotify.com/track/${liveExternalId}`;
+      else if (liveProvider === 'YouTube') defaultUri = `https://www.youtube.com/watch?v=${liveExternalId}`;
+    }
+    const meta = buildPlaybackMetadata({
+      platform: liveProvider,
+      external_track_id: liveExternalId,
+      stream_uri: defaultUri,
+    });
+    if (meta.embed_valid) {
+      defaultPlatform = liveProvider;
+      sources.push({
+        platform: liveProvider,
+        status: 'default',
+        available: true,
+        is_available: true,
+        origin: 'live_source',
+        source_id: null,
+        external_track_id: liveExternalId,
+        stream_uri: meta.canonical_url || defaultUri,
+        canonical_url: meta.canonical_url,
+        embed_url: meta.embed_url,
+        embed_valid: true,
+        adapter_type: meta.adapter_type,
+        match_confidence: 100,
+      });
+      providers[liveProvider] = { status: 'default', available: true, match_confidence: 100 };
+    }
+  }
+
+  const platformsToProbe = SEARCH_PROVIDER_ORDER.filter((p) => !providers[p]);
+  if (platformsToProbe.length > 0) {
+    const targetTrack = { title, artists, duration_ms: durationMs, isrc };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FALLBACK_AGGREGATE_TIMEOUT_MS);
+    let outcomes = [];
+    try {
+      outcomes = await Promise.all(
+        platformsToProbe.map(async (platform) => [
+          platform,
+          await resolvePlaybackForPlatformDetailed({
+            track: targetTrack,
+            platform,
+            userId,
+            signal: controller.signal,
+          }),
+        ])
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const outcomeMap = new Map(outcomes);
+    for (const platform of SEARCH_PROVIDER_ORDER) {
+      if (!outcomeMap.has(platform)) continue;
+      const outcome = outcomeMap.get(platform);
+      if (outcome.status === 'matched' && outcome.payload) {
+        const p = outcome.payload;
+        const status = defaultPlatform ? 'matched' : 'default';
+        if (!defaultPlatform) defaultPlatform = platform;
+        sources.push({
+          platform,
+          status,
+          available: true,
+          is_available: true,
+          origin: 'live_match',
+          source_id: null,
+          external_track_id: p.external_track_id,
+          stream_uri: p.stream_uri,
+          canonical_url: p.canonical_url,
+          embed_url: p.embed_url,
+          embed_valid: true,
+          adapter_type: p.adapter_type,
+          match_confidence: Number(p.match_confidence),
+        });
+        providers[platform] = {
+          status,
+          available: true,
+          match_confidence: Number(p.match_confidence),
+        };
+      } else if (outcome.status === 'error') {
+        providers[platform] = { status: 'error', available: false, reason: outcome.reason };
+      } else {
+        providers[platform] = { status: 'unavailable', available: false, reason: outcome.reason };
+      }
+    }
+  }
+
+  const data = {
+    identity_key: identityKey,
+    master_track_id: null,
+    default_platform: defaultPlatform,
+    cached: false,
+    sources,
+    providers,
+  };
+
+  const hasError = Object.values(providers).some((entry) => entry.status === 'error');
+  if (!hasError) {
+    putCachedPlaybackSources(
+      cacheKey,
+      data,
+      sources.length > 0 ? PLAYBACK_SOURCES_CACHE_TTL_MS : PLAYBACK_SOURCES_MISS_TTL_MS
+    );
+  }
+
+  return { found: true, data: clonePlaybackSourcesData(data, false) };
 }
 
 module.exports = {
@@ -621,4 +1127,6 @@ module.exports = {
   verifyPlatformSourceRow,
   resolvePlaybackFallback,
   resolvePlaybackForPlatform,
+  resolvePlaybackForPlatformDetailed,
+  discoverPlaybackSources,
 };

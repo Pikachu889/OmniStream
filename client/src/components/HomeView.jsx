@@ -392,6 +392,7 @@ export default function HomeView({
                       ...recTrack,
                       _kind: recTrack._kind || (recTrack.master_track_id != null ? 'local' : 'live'),
                       artists: Array.isArray(recTrack.artists) ? recTrack.artists.join(', ') : recTrack.artists,
+                      ...(entry.context_grant ? { context_grant: entry.context_grant } : {}),
                     };
                     const artSrc = normalized._kind === 'live' ? normalized.artwork_url : normalized.cover_art_url;
                     const reasons = Array.isArray(entry.reasons) ? entry.reasons : [];

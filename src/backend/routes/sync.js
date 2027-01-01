@@ -482,6 +482,12 @@ router.post('/:platform/export-playlist', requireAuth, async (req, res, next) =>
       Number(playlist_id),
       approved
     );
+    if (result?.status === 'Success' && Number(result.tracks_processed) > 0) {
+      return res.json({
+        ...result,
+        new_milestones: await newMilestones(req.user.user_id),
+      });
+    }
     return res.json(result);
   } catch (err) {
     next(err);

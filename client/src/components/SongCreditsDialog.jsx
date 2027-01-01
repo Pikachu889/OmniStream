@@ -144,6 +144,7 @@ export default function SongCreditsDialog({
   target,
   seedTrack = null,
   authToken = '',
+  onMilestonesUnlocked,
   onClose,
 }) {
   const [data, setData] = useState(null);
@@ -164,9 +165,18 @@ export default function SongCreditsDialog({
     setLoading(true);
     setError('');
     try {
-      const response = await fetchTrackCredits(target.kind, target.id, authToken, controller.signal);
+      const response = await fetchTrackCredits(
+        target.kind,
+        target.id,
+        authToken,
+        controller.signal,
+        { recordView: Boolean(authToken) }
+      );
       if (controller.signal.aborted || seq !== reqSeqRef.current) return;
       setData(response || null);
+      if (response?.new_milestones?.length > 0) {
+        onMilestonesUnlocked?.(response);
+      }
     } catch (err) {
       if (err?.name === 'AbortError' || controller.signal.aborted || seq !== reqSeqRef.current) return;
       setData(null);
@@ -176,7 +186,7 @@ export default function SongCreditsDialog({
         setLoading(false);
       }
     }
-  }, [target?.kind, target?.id, authToken]);
+  }, [target?.kind, target?.id, authToken, onMilestonesUnlocked]);
 
   useEffect(() => {
     if (!open || !target?.kind || !target?.id) {

@@ -19,6 +19,7 @@ import {
 } from './ui/Icons';
 import { displayArtists, formatDuration } from '../lib/format';
 import { getTrackKey } from '../lib/queue';
+import { deriveSourceDropdownOptions } from '../lib/sourceDiscovery';
 
 const SOURCE_PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload'];
 const ROW_TRANSITION = {
@@ -73,11 +74,13 @@ export default function NowPlayingPanel({
   localNotice,
   preferredPlatform,
   sources = [],
+  sourceDiscovery = null,
   onChangePlatform,
   onUseAutoSource,
   onRetryPlayback,
   onEmbedFailure,
   onOpenCredits,
+  onMilestonesUnlocked,
   queue,
   queueIndex,
   onPlayQueueIndex,
@@ -294,6 +297,23 @@ export default function NowPlayingPanel({
     stream?.canonical_url ||
     (stream?.stream_uri?.startsWith('http') ? stream.stream_uri : null);
   const artists = displayArtists(track?.artists);
+  const {
+    options: sourceOptions,
+    defaultPlatform,
+    unavailablePreferred,
+    unavailableProviders,
+  } = deriveSourceDropdownOptions({
+    discovery: sourceDiscovery,
+    fallbackSources: sources,
+    preferredPlatform,
+  });
+  const isDiscoveringSources = sourceDiscovery?.status === 'loading';
+  const sourceDiscoveryError = sourceDiscovery?.status === 'error'
+    ? (sourceDiscovery.error || 'Could not check alternate sources.')
+    : '';
+  const unavailableNames = unavailableProviders
+    .map((entry) => providerLabel(entry.platform) || entry.platform.replace('_', ' '))
+    .join(', ');
 
   const upcomingCount =
     queueIndex >= 0 ? Math.max(queue.length - queueIndex - 1, 0) : queue.length;
@@ -482,45 +502,23 @@ export default function NowPlayingPanel({
                 onChange={(event) => onChangePlatform?.(event.target.value)}
                 className="field dock-source-select"
                 style={{ width: 'auto' }}
+                aria-busy={isDiscoveringSources || undefined}
               >
-                <option value="">Auto source</option>
-                {(() => {
-                  const npOptions = sources.length > 0
-                    ? [...new Map(
-                        [
-                          ...sources,
-                          ...(track?._kind === 'live'
-                            ? ['Spotify', 'YouTube', 'SoundCloud'].map((p) => ({ platform: p, is_available: true }))
-                            : []),
-                        ]
-                          .filter((source) => Boolean(source?.platform))
-                          .map((source) => [source.platform, source])
-                      ).values()]
-                    : [
-                        { platform: 'Spotify', is_available: true },
-                        { platform: 'YouTube', is_available: true },
-                        { platform: 'SoundCloud', is_available: true },
-                        ...(track?._kind === 'live' ? [] : [{ platform: 'Local_Upload', is_available: true }]),
-                      ];
-                  const hasPreferred = !preferredPlatform || npOptions.some((s) => s.platform === preferredPlatform);
-                  return (
-                    <>
-                      {npOptions.map((source) => {
-                        const available = source?.is_available === true || source?.is_available === 1 || source?.is_available === '1';
-                        return (
-                          <option key={source.platform} value={source.platform} disabled={!available}>
-                            {providerLabel(source.platform) || source.platform}{available ? '' : ' · unavailable'}
-                          </option>
-                        );
-                      })}
-                      {!hasPreferred && (
-                        <option value={preferredPlatform}>
-                          {providerLabel(preferredPlatform) || preferredPlatform.replace('_', ' ')}
-                        </option>
-                      )}
-                    </>
-                  );
-                })()}
+                <option value="">
+                  {defaultPlatform
+                    ? `Auto source (${providerLabel(defaultPlatform) || defaultPlatform})`
+                    : 'Auto source'}
+                </option>
+                {sourceOptions.map((source) => (
+                  <option key={source.platform} value={source.platform}>
+                    {providerLabel(source.platform) || source.platform.replace('_', ' ')}
+                  </option>
+                ))}
+                {unavailablePreferred && (
+                  <option value={preferredPlatform} disabled>
+                    {providerLabel(preferredPlatform) || preferredPlatform.replace('_', ' ')} · unavailable
+                  </option>
+                )}
               </select>
               {onOpenCredits && (
                 <button
@@ -543,12 +541,32 @@ export default function NowPlayingPanel({
                   <ExternalIcon />
                 </a>
               )}
-              {preferredPlatform && error && onUseAutoSource && (
+              {preferredPlatform && (error || unavailablePreferred) && onUseAutoSource && (
                 <button type="button" onClick={onUseAutoSource} className="btn btn-secondary btn-sm">
                   Use Auto source
                 </button>
               )}
             </div>
+            {(isDiscoveringSources || sourceDiscoveryError || unavailableNames) && (
+              <div className="source-discovery-meta" aria-live="polite">
+                {isDiscoveringSources && (
+                  <span className="source-discovery-loading" role="status">
+                    <span className="spinner" aria-hidden="true" />
+                    Checking sources…
+                  </span>
+                )}
+                {!isDiscoveringSources && sourceDiscoveryError && (
+                  <span className="source-discovery-error" role="status">
+                    {sourceDiscoveryError}
+                  </span>
+                )}
+                {!isDiscoveringSources && !sourceDiscoveryError && unavailableNames && (
+                  <span className="source-discovery-note">
+                    Unavailable: {unavailableNames}
+                  </span>
+                )}
+              </div>
+            )}
             <div className="np-playback-controls mt-2">
               {onToggleShuffle && (
                 <button
@@ -634,6 +652,9 @@ export default function NowPlayingPanel({
                 <p>
                   Some tracks cannot be embedded. When that happens, use the external link to open the track on its provider.
                 </p>
+                <p className="mt-1.5">
+                  Browser telemetry limits: unauthenticated Spotify 30-second previews and failed provider iframe APIs cannot verify full-track listening time. Listening XP and progress only accrue during active verified audio playback events.
+                </p>
               </div>
             )}
           </div>
@@ -646,6 +667,7 @@ export default function NowPlayingPanel({
             stream={stream}
             positionSeconds={positionSeconds}
             authToken={authToken}
+            onMilestonesUnlocked={onMilestonesUnlocked}
           />
         )}
 

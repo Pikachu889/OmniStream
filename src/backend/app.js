@@ -57,7 +57,10 @@ app.use(
 
 app.all([
   '/api/history/summary', '/api/history/listens', '/api/history/import/spotify',
-  '/api/history/spotify-sync', '/api/history/imported', '/api/atlas', '/api/milestones',
+  '/api/history/spotify-sync', '/api/history/imported',
+  '/api/history/evidence/start', '/api/history/evidence/checkpoint', '/api/history/evidence/stop',
+  '/api/tracks/playback/sources',
+  '/api/atlas', '/api/milestones',
 ], require('./services/listeningHistoryService').privateResponse);
 app.use(express.json({ limit: '1mb' }));
 app.use('/api', createRateLimiter({ windowMs: 60_000, max: 120 }));
