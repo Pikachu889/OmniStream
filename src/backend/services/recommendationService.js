@@ -345,14 +345,14 @@ function selectDiverseItems(scoredEntries, limit, maxPerArtist = MAX_PER_ARTIST_
   return chosen;
 }
 
-function spaceAdjacentArtists(entries) {
-  if (entries.length <= 2) return entries;
+function spaceAdjacentArtists(entries, { previousArtist = null, stopAtRepeat = false } = {}) {
   const remaining = [...entries];
   const ordered = [];
 
   while (remaining.length > 0) {
-    const lastArtist = ordered.length > 0 ? primaryArtistKey(ordered[ordered.length - 1].track) : null;
+    const lastArtist = ordered.length > 0 ? primaryArtistKey(ordered[ordered.length - 1].track) : previousArtist;
     const nextIdx = remaining.findIndex((e) => primaryArtistKey(e.track) !== lastArtist);
+    if (nextIdx === -1 && stopAtRepeat) break;
     const pickIdx = nextIdx !== -1 ? nextIdx : 0;
     ordered.push(remaining.splice(pickIdx, 1)[0]);
   }
@@ -519,7 +519,9 @@ async function fetchSignalTrackMetadata(trackIds, userId) {
   return map;
 }
 
-async function fetchCandidatePool({ userId, topArtistIds = [], topGenreIds = [], signalTrackIds = [], limit = 150 }) {
+async function fetchCandidatePool({
+  userId, topArtistIds = [], topGenreIds = [], signalTrackIds = [], searchText = '', limit = 150,
+}) {
   const safeUserId = userId != null ? Number(userId) : null;
   const filters = [];
   const filterParams = [];
@@ -538,6 +540,12 @@ async function fetchCandidatePool({ userId, topArtistIds = [], topGenreIds = [],
     const ph = signalTrackIds.map(() => '?').join(', ');
     filters.push(`mt.master_track_id IN (${ph})`);
     filterParams.push(...signalTrackIds);
+  }
+  if (searchText) {
+    filters.push(`LOCATE(?, mt.title) > 0 OR LOCATE(?, al.title) > 0
+      OR EXISTS (SELECT 1 FROM Track_Artists ta_q JOIN Artists a_q ON a_q.artist_id = ta_q.artist_id
+        WHERE ta_q.master_track_id = mt.master_track_id AND LOCATE(?, a_q.name) > 0)`);
+    filterParams.push(searchText, searchText, searchText);
   }
 
   const baseSelect = `
@@ -570,7 +578,7 @@ async function fetchCandidatePool({ userId, topArtistIds = [], topGenreIds = [],
 
   const byId = new Map();
 
-  if (filters.length > 0 && safeUserId != null) {
+  if (filters.length > 0 && (safeUserId != null || searchText)) {
     const affinityRows = await db.query(
       `${baseSelect}
         AND (${filters.join(' OR ')})
@@ -585,7 +593,7 @@ async function fetchCandidatePool({ userId, topArtistIds = [], topGenreIds = [],
     }
   }
 
-  if (byId.size < limit) {
+  if (byId.size < limit && !searchText) {
     const popularRows = await db.query(
       `${baseSelect}
        GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, mt.isrc_code, mt.total_plays,
@@ -673,9 +681,9 @@ async function fetchExternalDiscovery({ topGenres = [], topPublicArtists = [] })
     })());
   }
 
-  // 3. Bounded artist catalog discovery for top 2 non-private followed/interacted artists on Spotify
+  // 3. Discover unheard releases across a bounded set of public artist seeds.
   if (spotifyAdapter?.isConfigured?.() && topPublicArtists.length > 0) {
-    const artistSeeds = topPublicArtists.slice(0, 2);
+    const artistSeeds = topPublicArtists.slice(0, 4);
     for (const seed of artistSeeds) {
       discoveryTasks.push((async () => {
         try {
@@ -1069,8 +1077,11 @@ async function buildViewerProfile(userId) {
   const topArtistIds = topArtistEntries.slice(0, 20).map(([id]) => id);
   const topPublicArtists = topArtistEntries
     .filter(([, v]) => v.fromPublicTrack && v.name)
-    .slice(0, 3)
-    .map(([, v]) => v);
+    .map(([, v]) => v)
+    .filter((artist, index, artists) =>
+      artists.findIndex((other) => normalizeText(other.name) === normalizeText(artist.name)) === index
+    )
+    .slice(0, 4);
   const knownArtistNames = new Set(
     topArtistEntries.map(([, v]) => normalizeText(v.name)).filter(Boolean)
   );
@@ -1292,7 +1303,10 @@ async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {})
   const unheardLocalArtistPicks = nonSkipped.filter((c) => !c.isKnown && c.hasArtistSignal);
   const unheardExternalArtistPicks = externalDiscovery.artistPickEntries.filter((e) => !isKnownTrack(e.track));
   const artistPicksPool = [...unheardLocalArtistPicks, ...unheardExternalArtistPicks].sort((a, b) => b.score - a.score);
-  const artistEntries = selectDiverseItems(artistPicksPool, safeLimit, MAX_PER_ARTIST_PER_SHELF, sharedCrossShelfSeen);
+  const artistEntries = selectDiverseItems(artistPicksPool, safeLimit, 1, sharedCrossShelfSeen);
+  artistEntries.push(...selectDiverseItems(
+    artistPicksPool, safeLimit - artistEntries.length, 1, sharedCrossShelfSeen
+  ));
 
   // Shelf 3: `from_library_and_blends` — explicit liked/saved/playlist/Blend membership ONLY
   const libraryPool = nonSkipped.filter((c) => c.isExplicitLibraryMember);
@@ -1355,21 +1369,27 @@ async function getRecommendations({ userId = null, limit = DEFAULT_LIMIT } = {})
     });
   }
 
-  // Build autoQueue by interleaving across shelves (discovery + artist picks + library),
-  // strictly excluding heavily skipped tracks when alternatives exist, and spacing adjacent artists.
-  const queuePool = [...artistEntries, ...forYouEntries, ...libraryEntries];
-  const queueSource = queuePool.length > 0
-    ? queuePool
-    : (nonSkipped.length > 0 ? nonSkipped : scoredCandidates);
-  const autoQueueEntries = spaceAdjacentArtists(
-    selectDiverseItems(queueSource, safeLimit, MAX_PER_ARTIST_PER_SHELF)
+  const queueSeen = new Set();
+  const discoveryQueue = spaceAdjacentArtists(
+    selectDiverseItems([...forYouEntries, ...artistEntries, ...novelForYouPool, ...artistPicksPool],
+      safeLimit, MAX_PER_ARTIST_PER_SHELF, queueSeen)
   );
+  const familiarQueue = selectDiverseItems(
+    [...libraryEntries, ...nonSkipped.filter((entry) => entry.isKnown)],
+    safeLimit, MAX_PER_ARTIST_PER_SHELF, queueSeen
+  );
+  const lastDiscovery = discoveryQueue.at(-1);
+  const autoQueueEntries = [...discoveryQueue, ...spaceAdjacentArtists(familiarQueue, {
+    previousArtist: lastDiscovery ? primaryArtistKey(lastDiscovery.track) : null,
+    stopAtRepeat: true,
+  })].slice(0, safeLimit);
 
   return cacheAndReturn({
     mode: 'personalized',
     source_status: sourceStatus,
     shelves,
-    autoQueue: autoQueueEntries.map((e) => ({ track: toWireTrack(e.track), reasons: e.reasons })),
+    autoQueue: autoQueueEntries.map((e, index) => ({ track: toWireTrack(e.track), reasons: e.reasons,
+      is_discovery: index < discoveryQueue.length })),
   });
 }
 
@@ -1818,6 +1838,14 @@ async function getContextualSuggestions({ userId = null, body = {} } = {}) {
     for (const row of candidateRows) {
       candidateById.set(Number(row.master_track_id), row);
     }
+    const contextText = surface === 'search' ? query
+      : (surface === 'artist' || surface === 'track' || surface === 'queue')
+        ? seedContext?.artist_name || seedContext?.artists?.[0]
+        : null;
+    if (contextText) {
+      const contextualRows = await fetchCandidatePool({ userId, searchText: contextText, limit: 24 });
+      for (const row of contextualRows) candidateById.set(Number(row.master_track_id), row);
+    }
     const missingCoIds = [...coOccurrenceScores.keys()]
       .filter((id) => !candidateById.has(id))
       .slice(0, 30);
@@ -2006,16 +2034,15 @@ async function getContextualSuggestions({ userId = null, body = {} } = {}) {
       // 6. Novelty boost for unheard/unsaved tracks
       const known = isKnownTrack(track);
       if (!known) {
-        const noveltyBonus = surface === 'library' ? 3.5 : (surface === 'home' ? 2.8 : 2.0);
+        const noveltyBonus = surface === 'queue' ? 8 : (surface === 'library' || surface === 'home' ? 5 : 4);
         score += noveltyBonus;
         if (surface === 'library') {
           reasons.push({ kind: 'library_complement', label: 'Fresh pick to complement your library' });
         } else if (reasons.length < 2) {
           reasons.push({ kind: 'novel_discovery', label: 'Fresh pick you have not played yet' });
         }
-      } else if (surface === 'library') {
-        // Library surface focuses on complementing existing library with new tracks
-        score -= 3.0;
+      } else {
+        score -= surface === 'queue' ? 6 : 3;
       }
 
       // 7. Playback feedback skip penalty & completion boost
@@ -2060,6 +2087,7 @@ async function getContextualSuggestions({ userId = null, body = {} } = {}) {
       scored.push({
         track,
         score,
+        known,
         reasons: uniqueReasons,
         heavilySkipped,
         _aliasDesc: normalizeTrackDescriptor(track),
@@ -2098,19 +2126,31 @@ async function getContextualSuggestions({ userId = null, body = {} } = {}) {
   const nonSkipped = filtered.filter((entry) => !entry.heavilySkipped);
   const eligible = nonSkipped.length > 0 ? nonSkipped : filtered;
 
-  const rotated = rotateCloseCandidates(eligible, contextKey, rotation);
-
   const seedArtistKey = seedContext?.artist_name
     ? primaryArtistKeyOf({ primary_artist_name: seedContext.artist_name })
     : (seedContext?.artists?.[0] ? primaryArtistKeyOf({ primary_artist_name: seedContext.artists[0] }) : null);
 
-  const chosen = selectDiverseSuggestions(rotated, {
+  const selection = {
     limit,
     maxPerArtist: MAX_PER_ARTIST_PER_SHELF,
     seedArtistKey,
     surface,
     rotation,
-  });
+  };
+  let chosen;
+  if (surface === 'queue') {
+    const discoveries = rotateCloseCandidates(eligible.filter((entry) => !entry.known), contextKey, rotation);
+    chosen = selectDiverseSuggestions(discoveries, selection);
+    if (chosen.length < limit) {
+      const chosenDescriptors = chosen.map((entry) => entry._aliasDesc);
+      const familiar = eligible.filter((entry) => entry.known && !isAliasedToAny(entry._aliasDesc, chosenDescriptors));
+      chosen.push(...selectDiverseSuggestions(rotateCloseCandidates(familiar, contextKey, rotation), {
+        ...selection, limit: limit - chosen.length,
+      }));
+    }
+  } else {
+    chosen = selectDiverseSuggestions(rotateCloseCandidates(eligible, contextKey, rotation), selection);
+  }
 
   if (rotation === 0 && chosen.length > 0) {
     recordViewerExposure(viewerKey, contextKey, chosen);
@@ -2120,6 +2160,7 @@ async function getContextualSuggestions({ userId = null, body = {} } = {}) {
     items: chosen.map((entry) => ({
       track: toSuggestionWireTrack(entry.track),
       reasons: entry.reasons.map((r) => ({ kind: r.kind, label: r.label })),
+      is_discovery: !entry.known,
     })),
     source_status: defaultSourceStatus(hasLocalCandidates),
     context_key: contextKey,

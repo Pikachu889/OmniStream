@@ -617,6 +617,19 @@ export function fetchPlaylistDrift(token, signal) {
   });
 }
 
+export function fetchImportDurationRepairs(afterId, token, signal) {
+  return request(`/api/sync/import-duration-repair?after_id=${encodeURIComponent(afterId)}`, {
+    headers: { Authorization: `Bearer ${token}` }, signal,
+  });
+}
+
+export function applyImportDurationRepairs(trackIds, token, signal) {
+  return request('/api/sync/import-duration-repair', {
+    method: 'POST', headers: { Authorization: `Bearer ${token}` }, signal,
+    body: JSON.stringify({ confirm: true, track_ids: trackIds }),
+  });
+}
+
 export function suppressPlaylistDrift(linkId, payload, token, signal) {
   return request(`/api/sync/playlist-drift/${encodeURIComponent(linkId)}`, {
     method: 'PATCH',

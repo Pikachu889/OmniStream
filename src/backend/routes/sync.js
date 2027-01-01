@@ -17,12 +17,45 @@ const {
 } = require('../services/playlistDriftService');
 
 const { newMilestones } = require('../services/milestoneService');
+const {
+  BATCH_SIZE, findImportedDurationCandidates, repairImportedDurations,
+} = require('../services/importDurationRepair');
 
 const router = express.Router();
 const driftCheckRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
+const durationRepairRateLimiter = createRateLimiter({ windowMs: 60_000, max: 5 });
 
 const SYNC_PLATFORMS = new Set(['Spotify', 'YouTube', 'SoundCloud']);
 const EXPORT_PLATFORMS = new Set(['Spotify', 'YouTube']);
+
+router.get('/import-duration-repair', driftCheckRateLimiter, requireAuth, async (req, res, next) => {
+  try {
+    const afterId = Number(req.query.after_id ?? 0);
+    if (!Number.isSafeInteger(afterId) || afterId < 0) {
+      return res.status(400).json({ error: 'Invalid repair cursor.' });
+    }
+    res.set('Cache-Control', 'private, no-store');
+    const rows = await findImportedDurationCandidates(req.user.user_id, afterId);
+    const tracks = rows.slice(0, BATCH_SIZE);
+    return res.json({ tracks, next_after_id: rows.length > BATCH_SIZE ? tracks.at(-1).master_track_id : null });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post('/import-duration-repair', durationRepairRateLimiter, requireAuth, async (req, res, next) => {
+  try {
+    const { confirm, track_ids: ids } = req.body || {};
+    if (confirm !== true || !Array.isArray(ids) || ids.length < 1 || ids.length > BATCH_SIZE
+      || ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+      return res.status(400).json({ error: 'Confirm a valid batch of imported tracks to repair.' });
+    }
+    res.set('Cache-Control', 'private, no-store');
+    return res.json(await repairImportedDurations(req.user.user_id, [...new Set(ids)]));
+  } catch (error) {
+    return next(error);
+  }
+});
 
 router.post('/import', requireAuth, async (req, res, next) => {
   if (process.env.ENABLE_LEGACY_SYNC !== 'true') {

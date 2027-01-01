@@ -309,6 +309,7 @@ export function normalizeSuggestionItem(entry) {
   return {
     track,
     reasons: Array.isArray(entry.reasons) ? entry.reasons : [],
+    is_discovery: entry.is_discovery === true,
     ...(entry.context_grant ? { context_grant: entry.context_grant } : {}),
   };
 }

@@ -481,7 +481,7 @@ export function applyStepQueue(state, delta, options = {}) {
   const nextBase = snap.baseQueue
     ? snap.baseQueue.filter((e) => survivingUids.has(e.uid))
     : null;
-  return {
+  const next = {
     queue: target.queue,
     baseQueue: nextBase && nextBase.length > 0 ? nextBase : null,
     currentUid,
@@ -489,6 +489,10 @@ export function applyStepQueue(state, delta, options = {}) {
     track: target.track,
     repeated: Boolean(target.repeated),
   };
+  if (options.isAutoAdvance && options.repeat === 'off' && snap.currentUid && snap.currentUid !== currentUid) {
+    return { ...next, ...applyRemoveQueueEntry(next, snap.currentUid) };
+  }
+  return next;
 }
 
 export function stepQueueWithOptions(state, delta, options = {}) {

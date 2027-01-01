@@ -395,6 +395,9 @@ test('Phase 20: personalized recommendations use completions and skips and space
     assert.ok(result.shelves.map((s) => s.id).includes('for_you'));
     assert.ok(result.shelves.map((s) => s.id).includes('artist_picks'));
     const autoQueueArtists = result.autoQueue.map(artistOf);
+    assert.ok(result.autoQueue[0].is_discovery, 'unheard tracks lead the automatic queue');
+    const firstFamiliar = result.autoQueue.findIndex((entry) => !entry.is_discovery);
+    assert.ok(firstFamiliar < 0 || result.autoQueue.slice(firstFamiliar).every((entry) => !entry.is_discovery));
     assert.equal(result.autoQueue.some((e) => e.track.master_track_id === 11), false, 'heavily skipped track must be excluded when alternatives exist');
     for (let i = 1; i < autoQueueArtists.length; i += 1) {
       assert.notEqual(autoQueueArtists[i], autoQueueArtists[i - 1], 'adjacent auto-queue artists must be spaced');

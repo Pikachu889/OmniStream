@@ -59,6 +59,45 @@ function withServer(fn) {
   });
 }
 
+test('import duration repair requires confirmation and updates only owned placeholder tracks', async (t) => {
+  const writes = [];
+  const candidate = { master_track_id: 41, title: 'Imported track', provider: 'Spotify', external_track_id: 'spotify-track' };
+  const execute = async (sql, params) => {
+    if (sql.includes('FROM User_Import_Entries i')) {
+      assert.equal(params[0], 7);
+      assert.match(sql, /p.owner_id = i.user_id/);
+      if (params.includes(41) || params.length === 3) return [[candidate], []];
+      return [[], []];
+    }
+    if (sql.startsWith('UPDATE')) {
+      writes.push(params);
+      return [{ affectedRows: 1 }, []];
+    }
+    return [[], []];
+  };
+  const connection = { execute, beginTransaction: async () => {}, commit: async () => {},
+    rollback: async () => {}, release: () => {} };
+  setMockPoolWithActiveUsers(db, { execute, getConnection: async () => connection });
+  t.after(() => db.setPool(null));
+  const verify = t.mock.method(spotifyAdapter, 'verifySource', async () => ({ duration_ms: 183000 }));
+  const token = signToken({ user_id: 7, username: 'listener', role: 'Listener' });
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  await withServer(async (baseUrl) => {
+    const url = `${baseUrl}/api/sync/import-duration-repair`;
+    const preview = await fetch(url, { headers });
+    assert.equal(preview.status, 200);
+    assert.deepEqual((await preview.json()).tracks, [candidate]);
+    const submit = (body) => fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    assert.equal((await submit({ track_ids: [41] })).status, 400);
+    assert.equal(verify.mock.callCount(), 0);
+    const result = await submit({ confirm: true, track_ids: [41, 99] });
+    assert.deepEqual(await result.json(), { updated: 1, skipped: 1, checked: 1 });
+    assert.deepEqual(writes, [[183, 41], [41, 182]]);
+    assert.equal(verify.mock.callCount(), 1);
+    assert.equal(verify.mock.calls[0].arguments[0], 'spotify-track');
+  });
+});
+
 function createOAuthDbMock() {
   const pkceStates = new Map();
   const connections = new Map();

@@ -26,6 +26,18 @@ const track = (id, title = `Track ${id}`) => ({
 
 const uids = (state) => state.queue.map((entry) => entry.uid);
 
+test('natural queue advance consumes the finished UID and preserves repeat mode', () => {
+  const initial = applyReplaceQueue([track(1), track(2), track(3)], 0);
+  const state = { ...initial, baseQueue: [...initial.queue] };
+  const next = applyStepQueue(state, 1, { repeat: 'off', isAutoAdvance: true, preserveHistory: true });
+  assert.deepEqual(uids(next), uids(state).slice(1));
+  assert.deepEqual(next.baseQueue.map((entry) => entry.uid), uids(next));
+  assert.equal(next.currentUid, state.queue[1].uid);
+  assert.equal(next.queueIndex, 0);
+  const repeated = applyStepQueue(state, 1, { repeat: 'all', isAutoAdvance: true });
+  assert.deepEqual(uids(repeated), uids(state));
+});
+
 test('Phase 20: queue snapshots track the active entry by UID rather than numeric index', () => {
   const initial = applyReplaceQueue([track(1), track(2), track(3)], 1);
   assert.equal(initial.queue.length, 3);

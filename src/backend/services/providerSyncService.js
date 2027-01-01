@@ -19,6 +19,7 @@ const {
 } = require('./operationalSafety');
 
 const { hasSpotifyScope } = require('./listeningHistoryService');
+const { verifiedDurationSeconds, updatePlaceholderDuration } = require('./importDurationRepair');
 
 const EXPORT_PLATFORMS = new Set(['Spotify', 'YouTube']);
 const MAX_EXPORT_SEARCH_LOOKUPS = 10;
@@ -514,6 +515,12 @@ async function importProviderPlaylistPage(
            WHERE platform = ? AND external_track_id = ?`,
           [platform, item.external_id]
         );
+        const duration = verifiedDurationSeconds(verification.duration_ms) || verifiedDurationSeconds(item.duration_ms);
+        if (duration) {
+          await updatePlaceholderDuration(
+            async (sql, params) => (await connection.execute(sql, params))[0], masterTrackId, duration
+          );
+        }
       }
       let outcome = 'matched_existing';
 

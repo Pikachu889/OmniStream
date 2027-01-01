@@ -3966,6 +3966,9 @@ export default function App() {
     }
 
     const capturedQueueRevForEnd = queueRevisionRef.current;
+    const finishedUid = isAutoAdvance && repeatModeRef.current === 'off'
+      ? queueStateRef.current.currentUid
+      : null;
     const target = applyStepQueue(queueStateRef.current, delta, {
       repeat: repeatModeRef.current,
       shuffle: shuffleRef.current,
@@ -3992,8 +3995,9 @@ export default function App() {
           ];
           const contextual = rightPanelMode === 'queue' && !stageExpanded
             ? queueSuggestionsRef.current : backgroundQueueSuggestionsRef.current;
+          const suggestions = [...contextual, ...visibleAutoQueueRef.current];
           const dedupedCandidates = filterUniqueSuggestions(
-            [...contextual, ...visibleAutoQueueRef.current],
+            [...suggestions.filter((entry) => entry.is_discovery), ...suggestions.filter((entry) => !entry.is_discovery)],
             existingForDedupe,
             dismissedAutoQueueKeys
           );
@@ -4019,7 +4023,13 @@ export default function App() {
               queueIndex: lastIdx,
               currentUid: appended.queue[lastIdx]?.uid || null,
             };
-            if (commitQueueMutationLocally(nextState, { persistNow: true }).ok) {
+            if (commitQueueMutationLocally(
+              finishedUid ? applyRemoveQueueEntry(nextState, finishedUid) : nextState,
+              { persistNow: true }
+            ).ok) {
+              if (activeTrackRef.current) {
+                setPlayHistory((prev) => [...prev, activeTrackRef.current].slice(-50));
+              }
               resolveAndPlay(nextSuggestion, undefined, true, { keepOccurrence: false });
               return;
             }
@@ -4035,15 +4045,14 @@ export default function App() {
     if (delta > 0 && activeTrackRef.current) {
       setPlayHistory((prev) => [...prev, activeTrackRef.current].slice(-50));
     }
-    commitQueueMutationLocally(
-      {
-        queue: target.queue,
-        baseQueue: target.baseQueue,
-        currentUid: target.currentUid,
-        queueIndex: target.queueIndex,
-      },
-      { persistNow: true }
-    );
+    const nextState = {
+      queue: target.queue,
+      baseQueue: target.baseQueue,
+      currentUid: target.currentUid,
+      queueIndex: target.queueIndex,
+    };
+    const committed = commitQueueMutationLocally(nextState, { persistNow: true });
+    if (!committed.ok) return;
     resolveAndPlay(target.track, undefined, autoplay, { keepOccurrence: false });
   }
 
@@ -5237,6 +5246,11 @@ export default function App() {
         initialMode={syncInitialMode}
         initialPlatform={syncInitialPlatform}
         initialExportPlaylistId={syncExportPlaylistId}
+        checkImportDurations={activeView === 'home' && !syncWelcome && syncInitialMode === 'import'}
+        onDurationsRepaired={() => {
+          loadLibrary();
+          loadPlaylists();
+        }}
         onSynced={(result) => {
           if (!captureMilestones(result)) return;
           loadLibrary();

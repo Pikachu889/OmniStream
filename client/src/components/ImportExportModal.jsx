@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  applyImportDurationRepairs,
   exportProviderPlaylist,
   fetchMyConnections,
   fetchProviderPlaylists,
   fetchProviderStatus,
   fetchImportJobs,
+  fetchImportDurationRepairs,
   importProviderPlaylistPage,
   previewProviderPlaylist,
   resolveApiUrl,
@@ -91,6 +93,8 @@ export default function ImportExportModal({
   initialMode = 'import',
   initialPlatform = '',
   initialExportPlaylistId = '',
+  checkImportDurations = false,
+  onDurationsRepaired,
   onSynced,
   onRequestSignIn,
 }) {
@@ -124,6 +128,55 @@ export default function ImportExportModal({
   const [error, setError] = useState('');
   const [authRecovery, setAuthRecovery] = useState(null);
   const oauthPopupRef = useRef(null);
+  const repairRequestRef = useRef(null);
+  const [repairBatch, setRepairBatch] = useState(null);
+  const [repairCursor, setRepairCursor] = useState(0);
+  const [repairBusy, setRepairBusy] = useState(false);
+  const [repairNotice, setRepairNotice] = useState('');
+  const [repairDismissed, setRepairDismissed] = useState(false);
+
+  useEffect(() => {
+    setRepairCursor(0);
+    setRepairNotice('');
+    setRepairDismissed(false);
+    setRepairBusy(false);
+  }, [open, authToken, checkImportDurations]);
+
+  useEffect(() => {
+    setRepairBatch(null);
+    if (!open || !authToken || !checkImportDurations) return undefined;
+    const controller = new AbortController();
+    repairRequestRef.current = controller;
+    fetchImportDurationRepairs(repairCursor, authToken, controller.signal)
+      .then((batch) => {
+        if (!controller.signal.aborted) setRepairBatch(batch);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setRepairNotice('Could not check imported track lengths.');
+      });
+    return () => controller.abort();
+  }, [open, authToken, checkImportDurations, repairCursor]);
+
+  async function confirmDurationRepair() {
+    const ids = repairBatch?.tracks?.map((track) => track.master_track_id);
+    const signal = repairRequestRef.current?.signal;
+    if (!ids?.length || !signal || signal.aborted || repairBusy) return;
+    setRepairBusy(true);
+    setRepairNotice('');
+    try {
+      const response = await applyImportDurationRepairs(ids, authToken, signal);
+      if (signal.aborted) return;
+      setRepairNotice(`Updated ${response.updated} track lengths. ${response.skipped} left unchanged.`);
+      if (response.updated) onDurationsRepaired?.();
+      const nextCursor = repairBatch.next_after_id;
+      setRepairBatch(null);
+      if (nextCursor) setRepairCursor(nextCursor);
+    } catch (error) {
+      if (!signal.aborted) setRepairNotice(apiErrorText(error));
+    } finally {
+      if (!signal.aborted) setRepairBusy(false);
+    }
+  }
 
   function captureAuthRecovery(err) {
     if (err?.code && AUTH_RECOVERY_CODES.has(err.code)) {
@@ -464,6 +517,25 @@ export default function ImportExportModal({
           </button>
         </div>
       </div>
+
+      {!repairDismissed && repairBatch?.tracks?.length > 0 && (
+        <section className="dialog-aside mb-4" aria-labelledby="import-duration-repair-title">
+          <h3 id="import-duration-repair-title" className="dialog-aside-title">Fix imported track lengths?</h3>
+          <p className="dialog-aside-text">
+            {repairBatch.tracks.length} tracks in your imported playlists show 0:01{repairBatch.next_after_id ? ' in this batch' : ''}.
+            Check with their providers and update the lengths they report.
+          </p>
+          <div className="flex flex-wrap gap-2 mt-3">
+            <button type="button" className="btn btn-primary btn-sm" onClick={confirmDurationRepair} disabled={repairBusy}>
+              {repairBusy ? 'Checking providers…' : 'Fix track lengths'}
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setRepairDismissed(true)} disabled={repairBusy}>
+              Not now
+            </button>
+          </div>
+        </section>
+      )}
+      {repairNotice && <p className="field-hint mb-3" role="status">{repairNotice}</p>}
 
       <div className="dialog-grid">
         <aside className="dialog-aside">
