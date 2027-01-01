@@ -715,6 +715,10 @@ test('Spotify artist catalog collects release tracks, removes provider duplicate
       }), { status: 200 });
     }
     if (parsed.pathname === `/v1/artists/${artistId}/albums`) {
+      const limit = Number(parsed.searchParams.get('limit'));
+      if (limit < 1 || limit > 10) {
+        return new Response(JSON.stringify({ error: { status: 400, message: 'Invalid limit' } }), { status: 400 });
+      }
       return new Response(JSON.stringify({
         items: albumIds.map((id, idx) => ({
           id,

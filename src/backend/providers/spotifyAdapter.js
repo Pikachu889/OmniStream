@@ -495,7 +495,7 @@ async function getArtistCatalog(artistId, options = {}) {
   const parsedOffset = rawCursor && /^\d{1,4}$/.test(rawCursor) ? Math.min(Number(rawCursor), 500) : 0;
   const isFirstPage = parsedOffset === 0;
   const albumsBatchSize = 4;
-  const albumsFetchLimit = 20;
+  const albumsFetchLimit = 10;
 
   const artistData = await requestProviderJson(
     `https://api.spotify.com/v1/artists/${cleanId}`,
