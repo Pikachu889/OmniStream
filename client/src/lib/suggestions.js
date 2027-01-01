@@ -300,6 +300,12 @@ export function normalizeSuggestionItem(entry) {
   if (!entry || !entry.track) return null;
   const raw = entry.track;
   const isLive = raw._kind === 'live' || (raw.master_track_id == null && Boolean(raw.provider && raw.external_id));
+  const origin = typeof entry.origin === 'string' && entry.origin ? entry.origin : null;
+  const relation = typeof entry.relation === 'string' && entry.relation ? entry.relation : null;
+  const isFamiliarFallback =
+    entry.is_familiar_fallback === true ||
+    origin === 'familiar_fallback' ||
+    relation === 'familiar_fallback';
   const track = {
     ...raw,
     _kind: isLive ? 'live' : 'local',
@@ -310,7 +316,226 @@ export function normalizeSuggestionItem(entry) {
     track,
     reasons: Array.isArray(entry.reasons) ? entry.reasons : [],
     is_discovery: entry.is_discovery === true,
+    origin,
+    relation,
+    is_familiar_fallback: isFamiliarFallback,
     ...(entry.context_grant ? { context_grant: entry.context_grant } : {}),
+  };
+}
+
+export function buildRecentBatchScopeKey(viewerScope = 'guest', surface = 'home', contextKey = '') {
+  const viewer = String(viewerScope || 'guest').trim() || 'guest';
+  const surf = String(surface || 'home').trim() || 'home';
+  const ctx = String(contextKey || '').trim();
+  return `${viewer}::${surf}::${ctx}`;
+}
+
+export function createRecentBatchRing({ maxEntriesPerScope = 48, maxScopes = 24 } = {}) {
+  const safeMaxEntries = Math.max(1, Math.min(Number(maxEntriesPerScope) || 48, 200));
+  const safeMaxScopes = Math.max(1, Math.min(Number(maxScopes) || 24, 100));
+  const scopes = new Map();
+
+  function touchScope(scopeKey, entries) {
+    if (scopes.has(scopeKey)) {
+      scopes.delete(scopeKey);
+    }
+    scopes.set(scopeKey, entries);
+    while (scopes.size > safeMaxScopes) {
+      const oldestKey = scopes.keys().next().value;
+      scopes.delete(oldestKey);
+    }
+  }
+
+  return {
+    record(scopeKey, items = []) {
+      const key = String(scopeKey || '').trim();
+      if (!key) return [];
+      const current = scopes.get(key) ? [...scopes.get(key)] : [];
+      for (const item of Array.isArray(items) ? items : []) {
+        const track = item?.track || item;
+        if (!track || typeof track !== 'object') continue;
+        // Move/dedupe aliases to the front (most recent)
+        const existingIdx = current.findIndex((prev) => areTracksAliases(prev, track));
+        if (existingIdx >= 0) {
+          current.splice(existingIdx, 1);
+        }
+        const descriptor = buildExcludeDescriptor(track);
+        if (!descriptor) continue;
+        current.unshift(descriptor);
+      }
+      const trimmed = current.slice(0, safeMaxEntries);
+      touchScope(key, trimmed);
+      return trimmed.map((entry) => ({ ...entry }));
+    },
+    getTracks(scopeKey) {
+      const key = String(scopeKey || '').trim();
+      if (!key || !scopes.has(key)) return [];
+      return scopes.get(key).map((entry) => ({ ...entry }));
+    },
+    clearScope(scopeKey) {
+      const key = String(scopeKey || '').trim();
+      if (!key) return;
+      scopes.delete(key);
+    },
+    clearViewer(viewerScope) {
+      const viewer = String(viewerScope || 'guest').trim() || 'guest';
+      const prefix = `${viewer}::`;
+      for (const key of Array.from(scopes.keys())) {
+        if (key === viewer || key.startsWith(prefix)) {
+          scopes.delete(key);
+        }
+      }
+    },
+    clearAll() {
+      scopes.clear();
+    },
+  };
+}
+
+export function mergePrioritizedExcludes({
+  seedTracks = [],
+  queueTracks = [],
+  viewTracks = [],
+  recentTracks = [],
+  max = 100,
+} = {}) {
+  const safeMax = Math.min(Math.max(Number(max) || 100, 1), 100);
+  const out = [];
+  const acceptedTracks = [];
+  const buckets = [seedTracks, queueTracks, viewTracks, recentTracks];
+
+  for (const bucket of buckets) {
+    if (!Array.isArray(bucket)) continue;
+    for (const item of bucket) {
+      const track = item?.track || item;
+      if (!track || typeof track !== 'object') continue;
+      if (acceptedTracks.some((existing) => areTracksAliases(existing, track))) {
+        continue;
+      }
+      const descriptor = buildExcludeDescriptor(track);
+      if (!descriptor) continue;
+      acceptedTracks.push(track);
+      out.push(descriptor);
+      if (out.length >= safeMax) return out;
+    }
+  }
+  return out;
+}
+
+export function diffAliasUniqueSuggestions(nextItems = [], previousItems = []) {
+  const priorTracks = (Array.isArray(previousItems) ? previousItems : [])
+    .map((item) => item?.track || item)
+    .filter(Boolean);
+  const newItems = [];
+  const seenTracks = [...priorTracks];
+
+  for (const item of Array.isArray(nextItems) ? nextItems : []) {
+    const track = item?.track || item;
+    if (!track || typeof track !== 'object') continue;
+    if (seenTracks.some((existing) => areTracksAliases(existing, track))) {
+      continue;
+    }
+    seenTracks.push(track);
+    newItems.push(item);
+  }
+  return {
+    newItems,
+    newCount: newItems.length,
+    hasNewItems: newItems.length > 0,
+  };
+}
+
+export function classifySuggestionMix(items = [], seedArtistName = '') {
+  const valid = (Array.isArray(items) ? items : []).filter((item) => item && (item.track || item.title));
+  if (valid.length === 0) {
+    return {
+      mode: 'empty',
+      similarCount: 0,
+      sameArtistCount: 0,
+      familiarFallbackCount: 0,
+    };
+  }
+
+  let similarCount = 0;
+  let sameArtistCount = 0;
+  let familiarFallbackCount = 0;
+  const trimmedSeedArtist = typeof seedArtistName === 'string' ? seedArtistName.trim() : '';
+
+  for (const item of valid) {
+    const track = item?.track || item;
+    const origin = typeof item?.origin === 'string' ? item.origin : '';
+    const relation = typeof item?.relation === 'string' ? item.relation : '';
+    const isFallback =
+      item?.is_familiar_fallback === true ||
+      origin === 'familiar_fallback' ||
+      relation === 'familiar_fallback';
+
+    if (isFallback) {
+      familiarFallbackCount += 1;
+      continue;
+    }
+
+    if (
+      relation === 'same_artist' ||
+      origin === 'external_artist_catalog' ||
+      origin === 'catalog_artist'
+    ) {
+      sameArtistCount += 1;
+      continue;
+    }
+
+    if (
+      relation === 'similar_artist' ||
+      origin === 'external_similar' ||
+      origin === 'catalog_similar' ||
+      relation === 'similar_track' ||
+      relation === 'co_occurrence' ||
+      relation === 'genre_match' ||
+      relation === 'profile_match'
+    ) {
+      similarCount += 1;
+      continue;
+    }
+
+    if (trimmedSeedArtist) {
+      const artists = track?.artists ?? track?.artist_name ?? '';
+      if (areArtistsCompatible(artists, trimmedSeedArtist)) {
+        sameArtistCount += 1;
+      } else {
+        similarCount += 1;
+      }
+    } else {
+      similarCount += 1;
+    }
+  }
+
+  let mode = 'similar';
+  if (familiarFallbackCount === valid.length) {
+    mode = 'familiar_fallback';
+  } else if (sameArtistCount > 0 && similarCount === 0) {
+    mode = 'same_artist';
+  } else if (similarCount > 0 && sameArtistCount > 0) {
+    mode = 'mixed';
+  } else if (similarCount === 0 && sameArtistCount === 0 && familiarFallbackCount > 0) {
+    mode = 'familiar_fallback';
+  }
+
+  return {
+    mode,
+    similarCount,
+    sameArtistCount,
+    familiarFallbackCount,
+  };
+}
+
+function normalizeFenceScope(scope) {
+  if (!scope || typeof scope !== 'object') {
+    return { seedKey: '', mode: '', accountScope: '' };
+  }
+  return {
+    seedKey: scope.seedKey != null ? String(scope.seedKey) : '',
+    mode: scope.mode != null ? String(scope.mode) : '',
+    accountScope: scope.accountScope != null ? String(scope.accountScope) : '',
   };
 }
 
@@ -318,21 +543,32 @@ export function createSuggestionRaceFence() {
   let seq = 0;
   let activeTicket = null;
   return {
-    next(contextKey, queueRevision = 0) {
+    next(contextKey, queueRevision = 0, scope = undefined) {
       seq += 1;
+      const normScope = normalizeFenceScope(scope);
       const ticket = {
         seq,
         contextKey: String(contextKey || ''),
         queueRevision: Number(queueRevision) || 0,
+        seedKey: normScope.seedKey,
+        mode: normScope.mode,
+        accountScope: normScope.accountScope,
+        hasScope: Boolean(scope && typeof scope === 'object'),
       };
       activeTicket = ticket;
       return ticket;
     },
-    isCurrent(ticket, contextKey, queueRevision = 0) {
+    isCurrent(ticket, contextKey, queueRevision = 0, scope = undefined) {
       if (!ticket || !activeTicket) return false;
       if (ticket.seq !== activeTicket.seq) return false;
       if (ticket.contextKey !== String(contextKey || '')) return false;
       if (ticket.queueRevision !== (Number(queueRevision) || 0)) return false;
+      if (ticket.hasScope || (scope && typeof scope === 'object')) {
+        const normScope = normalizeFenceScope(scope);
+        if (ticket.seedKey !== normScope.seedKey) return false;
+        if (ticket.mode !== normScope.mode) return false;
+        if (ticket.accountScope !== normScope.accountScope) return false;
+      }
       return true;
     },
     invalidate() {

@@ -24,9 +24,46 @@ const DEFAULT_LIMIT = 12;
 const MIN_LIMIT = 1;
 const MAX_LIMIT = 24;
 const MAX_ROTATION = 9999;
+const MAX_PAGE = 50;
 const MAX_QUERY_LENGTH = 120;
 const MAX_EXCLUDE_ITEMS = 100;
 const CLOSE_CANDIDATE_BAND_WIDTH = 4.0;
+
+const VALID_ORIGINS = new Set([
+  'external_similar',
+  'external_artist_catalog',
+  'catalog_similar',
+  'catalog_artist',
+  'co_occurrence',
+  'profile_discovery',
+  'familiar_fallback',
+]);
+
+const VALID_RELATIONS = new Set([
+  'similar_artist',
+  'same_artist',
+  'similar_track',
+  'co_occurrence',
+  'genre_match',
+  'profile_match',
+  'familiar_fallback',
+]);
+
+const VALID_PROVIDER_STATUSES = new Set([
+  'ok',
+  'cached',
+  'stale_cache',
+  'rate_limited',
+  'quota_exceeded',
+  'unsupported',
+  'auth_error',
+  'timeout',
+  'unavailable',
+  'unconfigured',
+  'skipped_budget',
+  'skipped_private_seed',
+  'skipped_not_needed',
+]);
 
 function badRequest(message) {
   const err = new Error(message);
@@ -139,6 +176,108 @@ function parseOptionalProvider(raw, fieldName) {
   return raw.trim();
 }
 
+function parseOptionalLimit(raw) {
+  if (raw === undefined) return DEFAULT_LIMIT;
+  if (
+    raw === null
+    || typeof raw === 'boolean'
+    || typeof raw === 'object'
+    || (typeof raw === 'string' && raw.trim() === '')
+  ) {
+    throw badRequest('limit must be a positive finite number');
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw badRequest('limit must be a positive finite number');
+  }
+  return Math.min(Math.max(Math.floor(parsed), MIN_LIMIT), MAX_LIMIT);
+}
+
+function parseOptionalRotation(raw) {
+  if (raw === undefined) return 0;
+  if (
+    raw === null
+    || typeof raw === 'boolean'
+    || typeof raw === 'object'
+    || (typeof raw === 'string' && raw.trim() === '')
+  ) {
+    throw badRequest(`rotation must be an integer between 0 and ${MAX_ROTATION}`);
+  }
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > MAX_ROTATION) {
+    throw badRequest(`rotation must be an integer between 0 and ${MAX_ROTATION}`);
+  }
+  return parsed;
+}
+
+function parseOptionalPage(raw) {
+  if (raw === undefined) return 0;
+  if (
+    raw === null
+    || typeof raw === 'boolean'
+    || typeof raw === 'object'
+    || (typeof raw === 'string' && raw.trim() === '')
+  ) {
+    throw badRequest(`page must be an integer between 0 and ${MAX_PAGE}`);
+  }
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > MAX_PAGE) {
+    throw badRequest(`page must be an integer between 0 and ${MAX_PAGE}`);
+  }
+  return parsed;
+}
+
+function parseOptionalBoolean(raw, fieldName, defaultValue = false) {
+  if (raw === undefined) return defaultValue;
+  if (typeof raw !== 'boolean') {
+    throw badRequest(`${fieldName} must be a boolean`);
+  }
+  return raw;
+}
+
+function parseOptionalExclude(raw) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw badRequest('exclude must be an array');
+  }
+  if (raw.length > MAX_EXCLUDE_ITEMS) {
+    throw badRequest(`exclude may contain at most ${MAX_EXCLUDE_ITEMS} entries`);
+  }
+  return raw.map((entry, idx) => {
+    if (!isPlainObject(entry)) {
+      throw badRequest(`exclude[${idx}] must be an object`);
+    }
+    const masterTrackId = parseOptionalPositiveInt(entry.master_track_id, `exclude[${idx}].master_track_id`);
+    const provider = parseOptionalProvider(entry.provider, `exclude[${idx}].provider`);
+    const externalId = parseOptionalString(entry.external_id, `exclude[${idx}].external_id`, 255);
+    const isrc = parseOptionalString(entry.isrc, `exclude[${idx}].isrc`, 40);
+    const title = parseOptionalString(entry.title, `exclude[${idx}].title`, 300);
+    const artists = parseOptionalArtists(entry.artists, `exclude[${idx}].artists`);
+    const durationMs = parseOptionalDurationMs(entry, `exclude[${idx}]`);
+    return {
+      master_track_id: masterTrackId,
+      provider,
+      external_id: externalId,
+      isrc: normalizeIsrc(isrc) || null,
+      title,
+      artists,
+      duration_ms: durationMs,
+    };
+  });
+}
+
+function validateHomeRefreshRequest(body) {
+  if (!isPlainObject(body)) {
+    throw badRequest('Request body must be a JSON object');
+  }
+  return {
+    limit: parseOptionalLimit(body.limit),
+    rotation: parseOptionalRotation(body.rotation),
+    page: parseOptionalPage(body.page),
+    exclude: parseOptionalExclude(body.exclude),
+  };
+}
+
 function validateSuggestionsRequest(body) {
   if (!isPlainObject(body)) {
     throw badRequest('Request body must be a JSON object');
@@ -149,39 +288,10 @@ function validateSuggestionsRequest(body) {
     throw badRequest('surface must be one of home, search, library, playlist, blend, artist, track, queue');
   }
 
-  let limit = DEFAULT_LIMIT;
-  if (body.limit !== undefined) {
-    if (
-      body.limit === null
-      || typeof body.limit === 'boolean'
-      || typeof body.limit === 'object'
-      || (typeof body.limit === 'string' && body.limit.trim() === '')
-    ) {
-      throw badRequest('limit must be a positive finite number');
-    }
-    const parsed = Number(body.limit);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      throw badRequest('limit must be a positive finite number');
-    }
-    limit = Math.min(Math.max(Math.floor(parsed), MIN_LIMIT), MAX_LIMIT);
-  }
-
-  let rotation = 0;
-  if (body.rotation !== undefined) {
-    if (
-      body.rotation === null
-      || typeof body.rotation === 'boolean'
-      || typeof body.rotation === 'object'
-      || (typeof body.rotation === 'string' && body.rotation.trim() === '')
-    ) {
-      throw badRequest(`rotation must be an integer between 0 and ${MAX_ROTATION}`);
-    }
-    const parsed = Number(body.rotation);
-    if (!Number.isInteger(parsed) || parsed < 0 || parsed > MAX_ROTATION) {
-      throw badRequest(`rotation must be an integer between 0 and ${MAX_ROTATION}`);
-    }
-    rotation = parsed;
-  }
+  const limit = parseOptionalLimit(body.limit);
+  const rotation = parseOptionalRotation(body.rotation);
+  const forceRefresh = parseOptionalBoolean(body.forceRefresh, 'forceRefresh', false);
+  const page = parseOptionalPage(body.page);
 
   let query = '';
   if (body.query !== undefined && body.query !== null) {
@@ -195,37 +305,7 @@ function validateSuggestionsRequest(body) {
   }
 
   const playlistId = parseOptionalPositiveInt(body.playlist_id, 'playlist_id');
-
-  let exclude = [];
-  if (body.exclude !== undefined) {
-    if (!Array.isArray(body.exclude)) {
-      throw badRequest('exclude must be an array');
-    }
-    if (body.exclude.length > MAX_EXCLUDE_ITEMS) {
-      throw badRequest(`exclude may contain at most ${MAX_EXCLUDE_ITEMS} entries`);
-    }
-    exclude = body.exclude.map((entry, idx) => {
-      if (!isPlainObject(entry)) {
-        throw badRequest(`exclude[${idx}] must be an object`);
-      }
-      const masterTrackId = parseOptionalPositiveInt(entry.master_track_id, `exclude[${idx}].master_track_id`);
-      const provider = parseOptionalProvider(entry.provider, `exclude[${idx}].provider`);
-      const externalId = parseOptionalString(entry.external_id, `exclude[${idx}].external_id`, 255);
-      const isrc = parseOptionalString(entry.isrc, `exclude[${idx}].isrc`, 40);
-      const title = parseOptionalString(entry.title, `exclude[${idx}].title`, 300);
-      const artists = parseOptionalArtists(entry.artists, `exclude[${idx}].artists`);
-      const durationMs = parseOptionalDurationMs(entry, `exclude[${idx}]`);
-      return {
-        master_track_id: masterTrackId,
-        provider,
-        external_id: externalId,
-        isrc: normalizeIsrc(isrc) || null,
-        title,
-        artists,
-        duration_ms: durationMs,
-      };
-    });
-  }
+  const exclude = parseOptionalExclude(body.exclude);
 
   let seed = null;
   if (body.seed !== undefined && body.seed !== null) {
@@ -263,6 +343,46 @@ function validateSuggestionsRequest(body) {
     exclude,
     limit,
     rotation,
+    forceRefresh,
+    page,
+  };
+}
+
+function buildResultMix(items) {
+  const list = Array.isArray(items) ? items : [];
+  let similar_artist_count = 0;
+  let same_artist_count = 0;
+  let similar_track_count = 0;
+  let external_count = 0;
+  let unseen_count = 0;
+  let familiar_fallback_count = 0;
+
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.relation === 'similar_artist') similar_artist_count += 1;
+    if (item.relation === 'same_artist') same_artist_count += 1;
+    if (item.relation === 'similar_track') similar_track_count += 1;
+    if (
+      item.track?._kind === 'live'
+      || item.origin === 'external_similar'
+      || item.origin === 'external_artist_catalog'
+    ) {
+      external_count += 1;
+    }
+    if (item.is_familiar_fallback) {
+      familiar_fallback_count += 1;
+    } else if (item.is_discovery) {
+      unseen_count += 1;
+    }
+  }
+
+  return {
+    similar_artist_count,
+    same_artist_count,
+    similar_track_count,
+    external_count,
+    unseen_count,
+    familiar_fallback_count,
   };
 }
 
@@ -710,15 +830,23 @@ function selectDiverseSuggestions(candidates, {
 module.exports = {
   VALID_SURFACES,
   VALID_PROVIDERS,
+  VALID_ORIGINS,
+  VALID_RELATIONS,
+  VALID_PROVIDER_STATUSES,
   DEFAULT_LIMIT,
   MIN_LIMIT,
   MAX_LIMIT,
   MAX_ROTATION,
+  MAX_PAGE,
   MAX_QUERY_LENGTH,
   MAX_EXCLUDE_ITEMS,
   normalizeIsrc,
   validateSuggestionsRequest,
+  validateHomeRefreshRequest,
   buildContextKey,
+  buildResultMix,
+  splitArtistTokens,
+  stripFeatFromTitle,
   normalizeTrackDescriptor,
   areTracksAliases,
   isAliasedToAny,

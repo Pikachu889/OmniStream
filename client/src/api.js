@@ -734,6 +734,27 @@ export function fetchRecommendations(limit = 12, token = '', signal) {
   });
 }
 
+export function refreshRecommendations(payload = {}, token = '', signal) {
+  const safeLimit = Math.min(Math.max(Math.round(Number(payload.limit) || 12), 1), 30);
+  const safeRotation = Math.max(0, Math.round(Number(payload.rotation) || 0));
+  const rawPage = Number(payload.page);
+  const safePage = Number.isFinite(rawPage) ? Math.min(Math.max(Math.round(rawPage), 0), 50) : 0;
+  const body = {
+    limit: safeLimit,
+    rotation: safeRotation,
+    page: safePage,
+  };
+  if (Array.isArray(payload.exclude) && payload.exclude.length > 0) {
+    body.exclude = payload.exclude.slice(0, 100);
+  }
+  return request('/api/recommendations/refresh', {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+  });
+}
+
 export function fetchContextualSuggestions(payload = {}, token = '', signal) {
   const safeLimit = Math.min(Math.max(Math.round(Number(payload.limit) || 12), 1), 24);
   const body = {
@@ -741,6 +762,12 @@ export function fetchContextualSuggestions(payload = {}, token = '', signal) {
     limit: safeLimit,
     rotation: Math.max(0, Math.round(Number(payload.rotation) || 0)),
   };
+  if (payload.forceRefresh === true) {
+    body.forceRefresh = true;
+  }
+  if (payload.page != null && Number.isFinite(Number(payload.page))) {
+    body.page = Math.min(Math.max(Math.round(Number(payload.page)), 0), 50);
+  }
   if (payload.seed && typeof payload.seed === 'object') {
     body.seed = payload.seed;
   }

@@ -28,6 +28,7 @@ const HOME_TABS = [
 export default function HomeView({
   auth,
   token,
+  accountScope = '',
   userArtistInterests = [],
   onMergeGuestArtists,
   onCatalogSearch,
@@ -50,6 +51,7 @@ export default function HomeView({
   recommendations = null,
   recommendationsLoading = false,
   recommendationsError = '',
+  recommendationsRefreshNotice = null,
   onRefreshRecommendations,
   onSelectPlaylist,
   onSelectArtist,
@@ -321,6 +323,43 @@ export default function HomeView({
             </div>
           )}
 
+          {recommendationsLoading && (recommendations?.shelves?.length > 0) && (
+            <div className="mb-2" role="status" aria-live="polite">
+              <span className="suggestion-refresh-pill">Refreshing…</span>
+            </div>
+          )}
+
+          {!recommendationsLoading && recommendationsRefreshNotice && (
+            <div
+              className={`suggestion-refresh-notice is-${recommendationsRefreshNotice.tone || 'updated'} mb-2`}
+              role="status"
+              aria-live="polite"
+            >
+              <span className="text-xs">{recommendationsRefreshNotice.message}</span>
+              {recommendationsRefreshNotice.canRetry && onRefreshRecommendations && (
+                <button
+                  type="button"
+                  onClick={onRefreshRecommendations}
+                  disabled={recommendationsLoading}
+                  className="btn btn-secondary btn-sm"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
+
+          {!recommendationsLoading && recommendationsError && !recommendationsRefreshNotice && (recommendations?.shelves?.length > 0) && (
+            <div className="alert alert-info flex flex-wrap items-center justify-between gap-2 mb-2" role="status" aria-live="polite">
+              <span className="text-xs">{recommendationsError}</span>
+              {onRefreshRecommendations && (
+                <button type="button" onClick={onRefreshRecommendations} className="btn btn-secondary btn-sm">
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
+
           {!recommendationsLoading && recommendationsError && !(recommendations?.shelves?.length > 0) && (
             <div className="alert alert-info flex flex-wrap items-center justify-between gap-2" role="status">
               <span>{recommendationsError}</span>
@@ -444,8 +483,11 @@ export default function HomeView({
                             />
                           </div>
                         </div>
-                        {reasons.length > 0 && (
+                        {(reasons.length > 0 || entry.is_familiar_fallback || entry.origin === 'familiar_fallback') && (
                           <div className="rec-reason-row">
+                            {(entry.is_familiar_fallback || entry.origin === 'familiar_fallback') && (
+                              <span className="badge badge-demo">Familiar pick</span>
+                            )}
                             {reasons.slice(0, 2).map((reason, rIdx) => (
                               <span key={`${reason.kind || 'reason'}:${rIdx}`} className="badge badge-muted">
                                 {reason.label}
@@ -826,11 +868,13 @@ export default function HomeView({
         <SuggestionShelf
           surface="home"
           excludeTracks={[...tracks.slice(0, 20), ...queueTracks]}
+          queueTracks={queueTracks}
           limit={12}
           variant="grid"
           title="Fresh picks for your room"
           subtitle="Contextual suggestions excluding what is already visible or queued"
           token={token}
+          accountScope={accountScope}
           queueRevision={queueRevision}
           statsByKey={statsByKey}
           onRegisterVisibleTracks={onRegisterVisibleTracks}

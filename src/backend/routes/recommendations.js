@@ -1,6 +1,10 @@
 const express = require('express');
 const { optionalAuth } = require('../middleware/auth');
-const { getRecommendations, getContextualSuggestions } = require('../services/recommendationService');
+const {
+  getRecommendations,
+  refreshHomeRecommendations,
+  getContextualSuggestions,
+} = require('../services/recommendationService');
 const { signContextGrant } = require('../services/milestoneEvidenceService');
 
 const router = express.Router();
@@ -60,6 +64,7 @@ function createSuggestionsRateLimiter({ windowMs = 60_000, max = 60, maxKeys = 5
 }
 
 const suggestionsRateLimiter = createSuggestionsRateLimiter({ windowMs: 60_000, max: 60 });
+const refreshRateLimiter = createSuggestionsRateLimiter({ windowMs: 60_000, max: 30 });
 
 function setPrivateNoStoreHeaders(req, res, next) {
   res.setHeader('Cache-Control', 'private, no-store');
@@ -116,6 +121,25 @@ router.get('/', setPrivateNoStoreHeaders, optionalAuth, async (req, res, next) =
     return res.json(body);
   } catch (err) {
     next(err);
+  }
+});
+
+router.post('/refresh', setPrivateNoStoreHeaders, refreshRateLimiter, optionalAuth, async (req, res, next) => {
+  try {
+    const data = await refreshHomeRecommendations({
+      userId: req.user?.user_id || null,
+      body: req.body,
+    });
+    const body = req.user?.user_id ? attachRecommendationGrants(data, req.user.user_id) : data;
+    return res.json(body);
+  } catch (err) {
+    if (err?.statusCode) {
+      return res.status(err.statusCode).json({
+        error: err.message,
+        ...(err.code ? { code: err.code } : {}),
+      });
+    }
+    return next(err);
   }
 });
 

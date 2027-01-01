@@ -10,6 +10,7 @@ import {
   fetchPlaylistDrift,
   fetchPlaylists,
   fetchRecommendations,
+  refreshRecommendations,
   fetchSmartShuffle,
   fetchSavedTracks,
   fetchTrackSources,
@@ -117,7 +118,16 @@ import {
   restoreQueueEntries,
 } from './lib/queue';
 import { createStatsPoller } from './lib/statsPoller';
-import { buildExcludeDescriptors, buildSuggestionSeed, normalizeSuggestionItem } from './lib/suggestions';
+import {
+  buildExcludeDescriptors,
+  buildRecentBatchScopeKey,
+  buildSuggestionSeed,
+  createRecentBatchRing,
+  diffAliasUniqueSuggestions,
+  getSuggestionTrackKey,
+  mergePrioritizedExcludes,
+  normalizeSuggestionItem,
+} from './lib/suggestions';
 import {
   createAdapterFence,
   createPlaybackMachineState,
@@ -480,6 +490,7 @@ export default function App() {
   const [queueAnnouncement, setQueueAnnouncement] = useState('');
   const playerRef = useRef(null);
   const stageAnchorRef = useRef(null);
+  const [measuredStageHeight, setMeasuredStageHeight] = useState(0);
   const takeoverReqSeqRef = useRef(0);
   const [localRetryNonce, setLocalRetryNonce] = useState(0);
   const [adapterRetryGeneration, setAdapterRetryGeneration] = useState(0);
@@ -497,12 +508,22 @@ export default function App() {
   const [recommendations, setRecommendations] = useState(null);
   const [recommendationsLoading, setRecommendationsLoading] = useState(false);
   const [recommendationsError, setRecommendationsError] = useState('');
+  const [recommendationsRefreshNotice, setRecommendationsRefreshNotice] = useState(null);
   const [dismissedAutoQueueKeys, setDismissedAutoQueueKeys] = useState(() => new Set());
   const [autoContinue, setAutoContinue] = useState(false);
   const autoContinueRef = useRef(autoContinue);
   autoContinueRef.current = autoContinue;
   const recommendationsAbortRef = useRef(null);
   const recommendationsSeqRef = useRef(0);
+  const recommendationsInFlightRef = useRef(false);
+  const recommendationsRotationRef = useRef(0);
+  const recommendationsPageRef = useRef(0);
+  const recommendationsRef = useRef(null);
+  recommendationsRef.current = recommendations;
+  const homeRecentRingRef = useRef(null);
+  if (!homeRecentRingRef.current) {
+    homeRecentRingRef.current = createRecentBatchRing({ maxEntriesPerScope: 48, maxScopes: 24 });
+  }
 
   // Selected playlist detail state
   const [playlistDetail, setPlaylistDetail] = useState(null);
@@ -1613,10 +1634,16 @@ export default function App() {
     recommendationsAbortRef.current?.abort();
     const controller = new AbortController();
     recommendationsAbortRef.current = controller;
+    recommendationsInFlightRef.current = true;
     const seq = ++recommendationsSeqRef.current;
     const capturedEpoch = accountEpochRef.current;
+    const viewerScope = currentUserIdRef.current ? String(currentUserIdRef.current) : 'guest';
+    const homeRingKey = buildRecentBatchScopeKey(viewerScope, 'home', 'for-you');
     setRecommendationsLoading(true);
     setRecommendationsError('');
+    setRecommendationsRefreshNotice(null);
+    recommendationsRotationRef.current = 0;
+    recommendationsPageRef.current = 0;
     try {
       const data = await fetchRecommendations(12, authTokenRef.current, controller.signal);
       if (controller.signal.aborted || seq !== recommendationsSeqRef.current || capturedEpoch !== accountEpochRef.current) {
@@ -1627,6 +1654,9 @@ export default function App() {
         ...((data?.shelves || []).flatMap((s) => (s.items || []).map((i) => i.track))),
         ...((data?.autoQueue || []).map((i) => i.track)),
       ].filter(Boolean);
+      if (tracksToHydrate.length > 0) {
+        homeRecentRingRef.current?.record(homeRingKey, tracksToHydrate);
+      }
       if (authTokenRef.current && tracksToHydrate.length > 0) {
         likesStore.hydrateFromTracks(tracksToHydrate.slice(0, 50), authTokenRef.current);
       }
@@ -1637,6 +1667,150 @@ export default function App() {
       setRecommendationsError(err?.message || 'Recommendations are unavailable right now.');
     } finally {
       if (seq === recommendationsSeqRef.current && capturedEpoch === accountEpochRef.current) {
+        recommendationsInFlightRef.current = false;
+        setRecommendationsLoading(false);
+      }
+    }
+  }, []);
+
+  const handleRefreshRecommendations = useCallback(async () => {
+    if (recommendationsInFlightRef.current) return;
+    recommendationsAbortRef.current?.abort();
+    const controller = new AbortController();
+    recommendationsAbortRef.current = controller;
+    recommendationsInFlightRef.current = true;
+    const seq = ++recommendationsSeqRef.current;
+    const capturedEpoch = accountEpochRef.current;
+    const viewerScope = currentUserIdRef.current ? String(currentUserIdRef.current) : 'guest';
+    const homeRingKey = buildRecentBatchScopeKey(viewerScope, 'home', 'for-you');
+    const prevRecs = recommendationsRef.current;
+    const prevShelfTracks = (prevRecs?.shelves || [])
+      .flatMap((shelf) => (Array.isArray(shelf?.items) ? shelf.items : []))
+      .map((entry) => entry?.track || entry)
+      .filter(Boolean);
+    const nextRotation = recommendationsRotationRef.current + 1;
+    const requestPage = Math.min(Math.max(Math.round(recommendationsPageRef.current), 0), 50);
+    const exclude = mergePrioritizedExcludes({
+      seedTracks: activeTrackRef.current ? [activeTrackRef.current] : [],
+      queueTracks: (queueStateRef.current?.queue || []).map((entry) => entry.track).filter(Boolean),
+      viewTracks: prevShelfTracks,
+      recentTracks: homeRecentRingRef.current?.getTracks(homeRingKey) || [],
+      max: 100,
+    });
+
+    setRecommendationsLoading(true);
+    setRecommendationsError('');
+    setRecommendationsRefreshNotice(null);
+    try {
+      const data = await refreshRecommendations(
+        { limit: 12, rotation: nextRotation, page: requestPage, exclude },
+        authTokenRef.current,
+        controller.signal
+      );
+      if (controller.signal.aborted || seq !== recommendationsSeqRef.current || capturedEpoch !== accountEpochRef.current) {
+        return;
+      }
+
+      const refreshMeta = data?.refresh && typeof data.refresh === 'object' ? data.refresh : null;
+      const retryAfter = Number.isFinite(Number(refreshMeta?.retry_after_seconds)) && Number(refreshMeta.retry_after_seconds) > 0
+        ? Math.ceil(Number(refreshMeta.retry_after_seconds))
+        : null;
+
+      // Truthful error response: preserve previous visible shelves and NEVER disguise as exhausted
+      if (refreshMeta?.status === 'error') {
+        const baseMsg = refreshMeta.reason || 'Recommendations could not be refreshed right now.';
+        const message = retryAfter ? `${baseMsg} Retry in ${retryAfter}s.` : baseMsg;
+        setRecommendationsError(message);
+        setRecommendationsRefreshNotice({
+          tone: 'error',
+          message,
+          retryAfterSeconds: retryAfter,
+          canRetry: true,
+        });
+        return;
+      }
+
+      recommendationsRotationRef.current = nextRotation;
+      if (refreshMeta?.next_page != null && Number.isFinite(Number(refreshMeta.next_page))) {
+        recommendationsPageRef.current = Math.min(Math.max(Math.round(Number(refreshMeta.next_page)), 0), 50);
+      } else {
+        recommendationsPageRef.current = (requestPage + 1) % 51;
+      }
+
+      const nextShelfTracks = (data?.shelves || [])
+        .flatMap((shelf) => (Array.isArray(shelf?.items) ? shelf.items : []))
+        .map((entry) => entry?.track || entry)
+        .filter(Boolean);
+      const diff = diffAliasUniqueSuggestions(nextShelfTracks, prevShelfTracks);
+
+      if (refreshMeta?.status === 'exhausted' && prevShelfTracks.length > 0 && !diff.hasNewItems) {
+        setRecommendationsRefreshNotice({
+          tone: 'exhausted',
+          message: refreshMeta.reason || 'No more fresh recommendations are available right now.',
+          retryAfterSeconds: null,
+          canRetry: false,
+        });
+        return;
+      }
+
+      if (prevShelfTracks.length > 0 && !diff.hasNewItems) {
+        setRecommendationsRefreshNotice({
+          tone: 'exhausted',
+          message: refreshMeta?.reason || 'All matching picks are already shown.',
+          retryAfterSeconds: null,
+          canRetry: false,
+        });
+        return;
+      }
+
+      setRecommendations(data || null);
+      const tracksToHydrate = [
+        ...nextShelfTracks,
+        ...((data?.autoQueue || []).map((i) => i.track)),
+      ].filter(Boolean);
+      if (tracksToHydrate.length > 0) {
+        homeRecentRingRef.current?.record(homeRingKey, tracksToHydrate);
+      }
+      if (authTokenRef.current && tracksToHydrate.length > 0) {
+        likesStore.hydrateFromTracks(tracksToHydrate.slice(0, 50), authTokenRef.current);
+      }
+
+      const newCount = diff.newCount || Number(refreshMeta?.new_count) || 0;
+      const parts = [`Updated with ${newCount} fresh pick${newCount === 1 ? '' : 's'}.`];
+      if (refreshMeta?.fallback_used && refreshMeta?.fallback_label) {
+        parts.push(refreshMeta.fallback_label);
+      } else if (refreshMeta?.partial) {
+        parts.push('Some providers were unavailable.');
+      }
+      setRecommendationsRefreshNotice({
+        tone: 'updated',
+        message: parts.join(' '),
+        retryAfterSeconds: null,
+        canRetry: false,
+      });
+    } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted || seq !== recommendationsSeqRef.current || capturedEpoch !== accountEpochRef.current) {
+        return;
+      }
+      const retryAfterRaw =
+        err?.payload?.refresh?.retry_after_seconds ??
+        err?.payload?.retry_after_seconds ??
+        null;
+      const retryAfter = Number.isFinite(Number(retryAfterRaw)) && Number(retryAfterRaw) > 0
+        ? Math.ceil(Number(retryAfterRaw))
+        : null;
+      const baseMsg = err?.message || 'Recommendations could not be refreshed right now.';
+      const message = retryAfter ? `${baseMsg} Retry in ${retryAfter}s.` : baseMsg;
+      setRecommendationsError(message);
+      setRecommendationsRefreshNotice({
+        tone: 'error',
+        message,
+        retryAfterSeconds: retryAfter,
+        canRetry: true,
+      });
+    } finally {
+      if (seq === recommendationsSeqRef.current && capturedEpoch === accountEpochRef.current) {
+        recommendationsInFlightRef.current = false;
         setRecommendationsLoading(false);
       }
     }
@@ -2536,7 +2710,12 @@ export default function App() {
     setPlaylists([]);
     setRecommendations(null);
     setRecommendationsError('');
+    setRecommendationsRefreshNotice(null);
     setRecommendationsLoading(false);
+    recommendationsInFlightRef.current = false;
+    recommendationsRotationRef.current = 0;
+    recommendationsPageRef.current = 0;
+    homeRecentRingRef.current?.clearViewer(prevAccountIdRef.current ?? 'guest');
     setDismissedAutoQueueKeys(new Set());
     setPlaylistDetail(null);
     setPlaylistDetailError('');
@@ -3903,21 +4082,34 @@ export default function App() {
 
   useEffect(() => {
     backgroundQueueSuggestionsRef.current = [];
-    if (!activeTrack || !autoContinue || (rightPanelMode === 'queue' && !stageExpanded)) return undefined;
+    const queueTailTrack = queueState.queue.length > 0 ? queueState.queue[queueState.queue.length - 1]?.track : null;
+    const seedTrack = activeTrack || queueTailTrack;
+    if (!seedTrack || !autoContinue || (rightPanelMode === 'queue' && !stageExpanded)) return undefined;
     const controller = new AbortController();
     const capturedEpoch = accountEpochRef.current;
     const capturedRevision = queueRevisionRef.current;
+    const capturedSeedKey = getSuggestionTrackKey(seedTrack) || getTrackKey(seedTrack) || '';
     const request = {
       surface: 'queue',
-      seed: buildSuggestionSeed(activeTrack),
-      exclude: buildExcludeDescriptors([activeTrack, ...queueState.queue.map((item) => item.track)], 100),
+      seed: buildSuggestionSeed(seedTrack),
+      exclude: mergePrioritizedExcludes({
+        seedTracks: [seedTrack],
+        queueTracks: queueState.queue.map((item) => item.track).filter(Boolean),
+        max: 100,
+      }),
       limit: 8,
     };
     const timeout = window.setTimeout(async () => {
       try {
         const response = await fetchContextualSuggestions(request, authToken, controller.signal);
+        const liveTail = queueStateRef.current.queue.length > 0
+          ? queueStateRef.current.queue[queueStateRef.current.queue.length - 1]?.track
+          : null;
+        const liveSeedKey = getSuggestionTrackKey(activeTrackRef.current || liveTail)
+          || getTrackKey(activeTrackRef.current || liveTail) || '';
         if (controller.signal.aborted || capturedEpoch !== accountEpochRef.current
-          || capturedRevision !== queueRevisionRef.current) return;
+          || capturedRevision !== queueRevisionRef.current
+          || capturedSeedKey !== liveSeedKey) return;
         backgroundQueueSuggestionsRef.current = (response?.items || []).map(normalizeSuggestionItem).filter(Boolean);
       } catch {
         // A cached account recommendation remains eligible when this contextual request fails.
@@ -4630,6 +4822,8 @@ export default function App() {
     ? 'Audio is playing in another tab.'
     : (seekCapability.reason || '');
   const isStageVisible = rightPanelMode === 'now-playing' || stageExpanded;
+  const hasBlockingOverlay = Boolean(anyOtherModalOpen || driftOpen || tabletDrawerOpen || mobileMenuOpen);
+  const currentAccountScope = currentUserId ? String(currentUserId) : 'guest';
 
   const canNavBack = navIndex > 0;
   const canNavForward = navIndex < navHistory.length - 1;
@@ -4718,6 +4912,7 @@ export default function App() {
             <HomeView
               auth={auth}
               token={authToken}
+              accountScope={currentAccountScope}
               onCatalogSearch={handleCatalogSearch}
               tracks={tracks}
               tracksLoading={tracksLoading}
@@ -4738,7 +4933,8 @@ export default function App() {
               recommendations={recommendations}
               recommendationsLoading={recommendationsLoading}
               recommendationsError={recommendationsError}
-              onRefreshRecommendations={loadRecommendations}
+              recommendationsRefreshNotice={recommendationsRefreshNotice}
+              onRefreshRecommendations={handleRefreshRecommendations}
               onSelectPlaylist={loadPlaylistDetail}
               onSelectArtist={(name, hint) => handleSelectArtist(name, hint)}
               onNavigateLibrary={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
@@ -4834,6 +5030,7 @@ export default function App() {
               onSearchFocus={focusSearch}
               onSelectArtist={(name, hint) => handleSelectArtist(name, hint)}
               authToken={authToken}
+              accountScope={currentAccountScope}
               onRequireAuth={() => setAuthOpen(true)}
               onLikeError={showNotice}
               statsByKey={statsByKey}
@@ -4870,6 +5067,7 @@ export default function App() {
               onSelectArtist={(name, hint) => handleSelectArtist(name, hint)}
               onBackToLibrary={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
               authToken={authToken}
+              accountScope={currentAccountScope}
               onRequireAuth={() => setAuthOpen(true)}
               onLikeError={showNotice}
               statsByKey={statsByKey}
@@ -4904,6 +5102,7 @@ export default function App() {
                   : navigateTo({ view: 'home', playlistId: null, artistName: '', entity: null })
               }
               authToken={authToken}
+              accountScope={currentAccountScope}
               onRequireAuth={() => setAuthOpen(true)}
               onLikeError={showNotice}
               statsByKey={statsByKey}
@@ -4936,6 +5135,7 @@ export default function App() {
               onFocusSearch={focusSearch}
               token={authToken}
               userId={currentUserId}
+              accountScope={currentAccountScope}
               onRequireAuth={() => setAuthOpen(true)}
               onLikeError={showNotice}
               statsByKey={statsByKey}
@@ -5001,6 +5201,7 @@ export default function App() {
 
         <NowPlayingPanel
           stageAnchorRef={stageAnchorRef}
+          measuredStageHeight={measuredStageHeight}
           mode={rightPanelMode}
           expanded={stageExpanded}
           onChangeMode={(mode) => setRightPanelMode(mode)}
@@ -5009,12 +5210,15 @@ export default function App() {
           track={activeTrack}
           stream={stream}
           loading={streamLoading}
+          fallbackLoading={fallbackLoading}
           error={streamError}
+          fallbackExhausted={fallbackExhausted}
           preferredPlatform={preferredPlatform}
           sources={trackSources}
           sourceDiscovery={sourceDiscovery}
           onChangePlatform={handleChangePlatform}
           onUseAutoSource={() => handleChangePlatform('')}
+          onRetryPlayback={handleRetryPlayback}
           onOpenCredits={openCreditsForTrack}
           onMilestonesUnlocked={captureMilestonesSafe}
           queue={queueState.queue}
@@ -5049,6 +5253,7 @@ export default function App() {
           statsByKey={statsByKey}
           onRegisterVisibleTracks={handleRegisterSuggestionTracks}
           authToken={authToken}
+          accountScope={currentAccountScope}
           onRequireAuth={() => setAuthOpen(true)}
           onLikeError={showNotice}
         />
@@ -5059,6 +5264,10 @@ export default function App() {
         ref={playerRef}
         anchorRef={stageAnchorRef}
         isStageVisible={isStageVisible}
+        expanded={stageExpanded}
+        isNarrowOverlayPanel={!isDesktopViewport}
+        hasBlockingOverlay={hasBlockingOverlay}
+        onMeasuredStageHeight={setMeasuredStageHeight}
         track={activeTrack}
         stream={stream}
         loading={streamLoading}

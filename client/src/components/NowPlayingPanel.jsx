@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import LyricsPanel from './LyricsPanel';
 import SuggestionShelf from './SuggestionShelf';
@@ -18,6 +18,7 @@ import { getTrackKey } from '../lib/queue';
 import { deriveSourceDropdownOptions } from '../lib/sourceDiscovery';
 import { resolveUnifiedPlaybackStatus } from '../lib/playbackStateMachine';
 import { computeQueueDragTilt } from '../lib/queueDragTilt';
+import { getProviderStageDimensions } from '../lib/embedBounds';
 
 const SOURCE_PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload'];
 const ROW_TRANSITION = {
@@ -57,6 +58,7 @@ function CreditsMiniIcon() {
 
 export default function NowPlayingPanel({
   stageAnchorRef = null,
+  measuredStageHeight = 0,
   mode,
   expanded,
   onChangeMode,
@@ -65,12 +67,15 @@ export default function NowPlayingPanel({
   track,
   stream,
   loading,
+  fallbackLoading = false,
   error,
+  fallbackExhausted = null,
   preferredPlatform,
   sources = [],
   sourceDiscovery = null,
   onChangePlatform,
   onUseAutoSource,
+  onRetryPlayback,
   onOpenCredits,
   onMilestonesUnlocked,
   queue,
@@ -105,10 +110,12 @@ export default function NowPlayingPanel({
   statsByKey = {},
   onRegisterVisibleTracks,
   authToken = '',
+  accountScope = '',
   onRequireAuth,
   onLikeError,
 }) {
   const [notesOpen, setNotesOpen] = useState(false);
+  const [similarFallbackLabel, setSimilarFallbackLabel] = useState('');
   const [dragState, setDragState] = useState(null); // { fromIdx, overIdx, pointerId, offsetY, startY, pointerType }
   const [dragTiltDeg, setDragTiltDeg] = useState(0);
   const [keyboardGrabIdx, setKeyboardGrabIdx] = useState(-1);
@@ -374,6 +381,28 @@ export default function NowPlayingPanel({
     () => [...(track ? [track] : []), ...queue.map((e) => e.track).filter(Boolean)],
     [track, queue]
   );
+  const queueTracksOnly = useMemo(
+    () => queue.map((e) => e.track).filter(Boolean),
+    [queue]
+  );
+  const trackContextKey = useMemo(
+    () => (track ? `track|${getTrackKey(track)}` : 'track|none'),
+    [track]
+  );
+  const handleTrackSuggestionsChange = useCallback((items, meta) => {
+    const refreshFallback = meta?.refresh?.fallback_used ? (meta?.refresh?.fallback_label || 'Showing familiar picks while similar tracks are unavailable.') : '';
+    const hasFamiliarItem = Array.isArray(items) && items.length > 0 && items.every((item) => item?.is_familiar_fallback);
+    if (refreshFallback) {
+      setSimilarFallbackLabel(refreshFallback);
+    } else if (hasFamiliarItem) {
+      setSimilarFallbackLabel('Showing familiar picks from your listening profile.');
+    } else {
+      setSimilarFallbackLabel('');
+    }
+  }, []);
+  useEffect(() => {
+    setSimilarFallbackLabel('');
+  }, [trackContextKey]);
   const queueTailTrack = queue.length > 0 ? queue[queue.length - 1]?.track : null;
   const { text: statusLabel, tone: statusTone } = resolveUnifiedPlaybackStatus({
     track,
@@ -391,17 +420,14 @@ export default function NowPlayingPanel({
     sourceDiscoveryError,
     platformLabel: platform ? providerLabel(platform) : '',
   });
-  const stageAnchorHeight = !track
-    ? 96
-    : platform === 'YouTube'
-      ? (expanded ? 420 : 196)
-      : platform === 'Spotify'
-        ? (expanded ? 352 : 160)
-        : platform === 'SoundCloud'
-          ? (expanded ? 220 : 172)
-          : platform === 'Local_Upload'
-            ? 84
-            : 124;
+  const computedStageDims = getProviderStageDimensions({
+    platform: track ? platform : '',
+    expanded,
+    containerWidth: expanded ? 896 : 320,
+  });
+  const stageAnchorHeight = measuredStageHeight >= 40 && track
+    ? measuredStageHeight
+    : computedStageDims.height;
 
   return (
     <aside
@@ -486,7 +512,62 @@ export default function NowPlayingPanel({
           />
         )}
 
-        {showNowPlaying && autoplayBlocked && track && (
+        {/* Single normal-flow status & action region directly below anchor so alerts are never clipped or duplicated */}
+        {showNowPlaying && track && !fallbackLoading && fallbackExhausted && (
+          <div className="np-status-stack" role="alert">
+            <div className="alert alert-error">
+              <p className="font-semibold">No playable alternate source found</p>
+              <p className="mt-1">{fallbackExhausted.message}</p>
+              {fallbackExhausted.triedPlatforms?.length > 0 && (
+                <p className="mt-1 text-xs opacity-90">
+                  Tried: {fallbackExhausted.triedPlatforms.map((p) => providerLabel(p) || p).join(', ')}.
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {onRetryPlayback && (
+                <button type="button" onClick={onRetryPlayback} className="btn btn-secondary btn-sm">
+                  Retry
+                </button>
+              )}
+              {preferredPlatform && onUseAutoSource && (
+                <button type="button" onClick={onUseAutoSource} className="btn btn-secondary btn-sm">
+                  Use Auto source
+                </button>
+              )}
+              {fallbackExhausted.openUrl && (
+                <a
+                  href={fallbackExhausted.openUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-secondary btn-sm"
+                >
+                  Open on {providerLabel(fallbackExhausted.openPlatform) || 'provider'}
+                </a>
+              )}
+            </div>
+          </div>
+        )}
+
+        {showNowPlaying && track && !fallbackLoading && !fallbackExhausted && error && (
+          <div className="np-status-stack" role="alert">
+            <div className="alert alert-error">{error}</div>
+            <div className="flex flex-wrap gap-2">
+              {onRetryPlayback && (
+                <button type="button" onClick={onRetryPlayback} className="btn btn-secondary btn-sm">
+                  Retry
+                </button>
+              )}
+              {preferredPlatform && onUseAutoSource && (
+                <button type="button" onClick={onUseAutoSource} className="btn btn-secondary btn-sm">
+                  Use Auto source
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {showNowPlaying && track && !error && !fallbackExhausted && autoplayBlocked && (
           <div className="alert alert-warn flex flex-wrap items-center justify-between gap-2" role="status">
             <span>Browser blocked automatic playback. Press resume to continue listening.</span>
             {onResumeAutoplay && (
@@ -497,7 +578,18 @@ export default function NowPlayingPanel({
           </div>
         )}
 
-        {showNowPlaying && unexpectedMute === true && track && (
+        {showNowPlaying && track && !error && !fallbackExhausted && ['stalled', 'recovering', 'error'].includes(observedState) && (
+          <div className="alert alert-warn flex flex-wrap items-center justify-between gap-2" role="status">
+            <span>{observedReason || (observedState === 'recovering' ? 'Recovering playback…' : 'Playback stalled without forward progress.')}</span>
+            {onRetryPlayback && (
+              <button type="button" className="btn btn-secondary btn-sm" onClick={onRetryPlayback}>
+                Retry
+              </button>
+            )}
+          </div>
+        )}
+
+        {showNowPlaying && track && unexpectedMute === true && (
           <div className="alert alert-info flex flex-wrap items-center justify-between gap-2" role="status">
             <span>Player audio appears muted unexpectedly.</span>
             {onToggleMute && (
@@ -624,7 +716,7 @@ export default function NowPlayingPanel({
                   <ExternalIcon />
                 </a>
               )}
-              {preferredPlatform && (error || unavailablePreferred) && onUseAutoSource && (
+              {preferredPlatform && unavailablePreferred && !error && !fallbackExhausted && onUseAutoSource && (
                 <button type="button" onClick={onUseAutoSource} className="btn btn-secondary btn-sm">
                   Use Auto source
                 </button>
@@ -657,15 +749,19 @@ export default function NowPlayingPanel({
           <SuggestionShelf
             surface="track"
             seed={track}
+            contextKey={trackContextKey}
             excludeTracks={queueExcludeTracks}
+            queueTracks={queueTracksOnly}
             limit={6}
             variant="compact"
             title="Similar tracks"
-            subtitle="Seeded by what is playing now"
+            subtitle={similarFallbackLabel || 'Seeded by what is playing now'}
             token={authToken}
+            accountScope={accountScope}
             queueRevision={queueRevision}
             statsByKey={statsByKey}
             onRegisterVisibleTracks={onRegisterVisibleTracks}
+            onSuggestionsChange={handleTrackSuggestionsChange}
             onPlayTrack={onPlayTrack}
             onPlayNext={onPlayNext}
             onAddToQueue={onAddToQueue}
@@ -914,11 +1010,13 @@ export default function NowPlayingPanel({
                 surface="queue"
                 seed={track || queueTailTrack}
                 excludeTracks={queueExcludeTracks}
+                queueTracks={queueTracksOnly}
                 limit={8}
                 variant="compact"
                 title="Auto-queue suggestions"
                 subtitle="Refresh anytime without touching the current track"
                 token={authToken}
+                accountScope={accountScope}
                 queueRevision={queueRevision}
                 statsByKey={statsByKey}
                 onRegisterVisibleTracks={onRegisterVisibleTracks}

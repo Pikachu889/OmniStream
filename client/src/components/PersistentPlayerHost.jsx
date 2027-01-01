@@ -3,6 +3,8 @@ import { providerLabel } from './ui/ProviderMark';
 import SignalLoader from './ui/SignalLoader';
 import { AlertIcon, MusicIcon } from './ui/Icons';
 import { createAdapterFence } from '../lib/playbackStateMachine';
+import { computeEmbedHostBounds, getProviderStageDimensions } from '../lib/embedBounds';
+import { getOverlayStackSize, subscribeOverlayStack } from '../lib/overlayStack';
 
 let spotifyApiPromise;
 let youtubeApiPromise;
@@ -804,23 +806,18 @@ const YouTubePlayer = forwardRef(function YouTubePlayer({
   }, [isPlaying]);
 
   return (
-    <>
-      <div className="embed-frame video-frame">
-        {apiFailed ? (
-          <iframe
-            title={`YouTube player for ${title}`}
-            src={fallbackSrc}
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-            allowFullScreen
-          />
-        ) : (
-          <div ref={targetRef} className="video-player-target" />
-        )}
-      </div>
-      <p className="video-narrow-note">
-        Video embed hidden at narrow viewport width. Use “Open on YouTube” below to watch there.
-      </p>
-    </>
+    <div className="embed-frame video-frame">
+      {apiFailed ? (
+        <iframe
+          title={`YouTube player for ${title}`}
+          src={fallbackSrc}
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+          allowFullScreen
+        />
+      ) : (
+        <div ref={targetRef} className="video-player-target" />
+      )}
+    </div>
   );
 });
 
@@ -1754,6 +1751,10 @@ function UnavailableEmbed({ track, openUrl, platform }) {
 const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
   anchorRef = null,
   isStageVisible = true,
+  expanded = false,
+  isNarrowOverlayPanel = false,
+  hasBlockingOverlay = false,
+  onMeasuredStageHeight = null,
   track,
   stream,
   loading,
@@ -1794,10 +1795,32 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
   const [stopSignal, setStopSignal] = useState(0);
   const [resyncToken, setResyncToken] = useState(0);
   const [volumeSyncToken, setVolumeSyncToken] = useState(0);
-  const [anchorRect, setAnchorRect] = useState(null);
+  const [overlayStackSize, setOverlayStackSize] = useState(() => getOverlayStackSize());
+  const [hostBounds, setHostBounds] = useState(() => ({
+    parked: true,
+    reason: 'init',
+    top: 0,
+    left: -9999,
+    width: 340,
+    height: 192,
+    clipPath: 'none',
+    zIndex: 0,
+  }));
   const hostContainerRef = useRef(null);
+  const mediaLayerRef = useRef(null);
   const retainedMediaRef = useRef(null);
   const activeAdapterRef = useRef(null);
+  const lastReportedHeightRef = useRef(0);
+
+  // Keep live overlayStack membership synced so any menu/dialog/sheet immediately parks & inerts the iframe host
+  useEffect(() => {
+    setOverlayStackSize(getOverlayStackSize());
+    return subscribeOverlayStack((size) => {
+      setOverlayStackSize(size);
+    });
+  }, []);
+
+  const effectivelyBlocked = Boolean(hasBlockingOverlay || overlayStackSize > 0);
 
   const fence = useMemo(
     () => createAdapterFence({ playbackIdentity, sourceGeneration, ownerEpoch }),
@@ -1843,40 +1866,147 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
     return () => window.clearInterval(id);
   }, [isPlaying, track, stream, error, fallbackExhausted, autoplayBlocked, unexpectedMute, observedState, fence, onStallTick, onStatusChange]);
 
-  // Keep track of anchor bounding rect for seamless root-mounted overlay positioning
+  // Track anchor, scroll container, visual viewport, and occluders so host clips cleanly without stretching or bleeding over UI
   useLayoutEffect(() => {
     if (!isStageVisible || !anchorRef?.current) {
-      setAnchorRect(null);
+      setHostBounds((prev) => (prev.parked ? prev : {
+        parked: true,
+        reason: 'hidden',
+        top: 0,
+        left: -9999,
+        width: 340,
+        height: 192,
+        clipPath: 'none',
+        zIndex: 0,
+      }));
       return undefined;
     }
     const el = anchorRef.current;
+    const scrollContainer = typeof el.closest === 'function' ? el.closest('.right-panel-scroll') : null;
     let rafId = 0;
+
+    const getViewportRect = () => {
+      const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+      if (vv && vv.width > 0 && vv.height > 0) {
+        return {
+          top: vv.offsetTop || 0,
+          left: vv.offsetLeft || 0,
+          width: vv.width,
+          height: vv.height,
+        };
+      }
+      return {
+        top: 0,
+        left: 0,
+        width: typeof window !== 'undefined' ? window.innerWidth : 1280,
+        height: typeof window !== 'undefined' ? window.innerHeight : 800,
+      };
+    };
+
+    const getOccluderRects = () => {
+      if (expanded || typeof document === 'undefined') return [];
+      const rects = [];
+      const selectors = ['.shell-header', '.player-dock', '.mobile-nav', '.library-sidebar.is-drawer-open'];
+      for (const selector of selectors) {
+        const node = document.querySelector(selector);
+        if (!node) continue;
+        // Skip occluders on the same panel overlay layer when narrow panel sits above them
+        if (isNarrowOverlayPanel && (selector === '.shell-header' || selector === '.player-dock')) {
+          continue;
+        }
+        const rect = node.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          rects.push(rect);
+        }
+      }
+      return rects;
+    };
+
     const measure = () => {
       if (rafId) window.cancelAnimationFrame(rafId);
       rafId = window.requestAnimationFrame(() => {
-        const rect = el.getBoundingClientRect();
-        if (rect.width > 0) {
-          setAnchorRect({
-            top: Math.round(rect.top),
-            left: Math.round(rect.left),
-            width: Math.round(rect.width),
-            height: Math.round(rect.height),
-          });
+        const anchorRect = el.getBoundingClientRect();
+        const scrollContainerRect = scrollContainer ? scrollContainer.getBoundingClientRect() : null;
+        const viewportRect = getViewportRect();
+        const occluderRects = getOccluderRects();
+
+        // Sync reserved stage height to NowPlayingPanel so anchor never overlaps metadata below
+        const activePlatform = track ? (stream?.platform || '') : '';
+        const stageDims = getProviderStageDimensions({
+          platform: activePlatform,
+          expanded,
+          containerWidth: anchorRect.width || 320,
+        });
+        const mediaRect = !effectivelyBlocked
+          ? mediaLayerRef.current?.getBoundingClientRect?.()
+          : null;
+        const desiredHeight = mediaRect && mediaRect.height >= 40 && track && stream
+          ? Math.round(mediaRect.height)
+          : stageDims.height;
+        if (onMeasuredStageHeight && desiredHeight > 0 && desiredHeight !== lastReportedHeightRef.current) {
+          lastReportedHeightRef.current = desiredHeight;
+          onMeasuredStageHeight(desiredHeight);
         }
+
+        const nextBounds = computeEmbedHostBounds({
+          anchorRect,
+          scrollContainerRect,
+          viewportRect,
+          occluderRects,
+          hasBlockingOverlay: effectivelyBlocked,
+          expanded,
+          isNarrowOverlayPanel,
+        });
+
+        setHostBounds((prev) => {
+          if (
+            prev.parked === nextBounds.parked &&
+            prev.top === nextBounds.top &&
+            prev.left === nextBounds.left &&
+            prev.width === nextBounds.width &&
+            prev.height === nextBounds.height &&
+            prev.clipPath === nextBounds.clipPath &&
+            prev.zIndex === nextBounds.zIndex
+          ) {
+            return prev;
+          }
+          return nextBounds;
+        });
       });
     };
+
     measure();
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
     ro?.observe(el);
+    if (scrollContainer) ro?.observe(scrollContainer);
+    if (mediaLayerRef.current) ro?.observe(mediaLayerRef.current);
+    scrollContainer?.addEventListener('scroll', measure, { passive: true });
     window.addEventListener('resize', measure, { passive: true });
     window.addEventListener('scroll', measure, { passive: true, capture: true });
+    window.visualViewport?.addEventListener('resize', measure, { passive: true });
+    window.visualViewport?.addEventListener('scroll', measure, { passive: true });
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
       ro?.disconnect();
+      scrollContainer?.removeEventListener('scroll', measure);
       window.removeEventListener('resize', measure);
       window.removeEventListener('scroll', measure, { capture: true });
+      window.visualViewport?.removeEventListener('resize', measure);
+      window.visualViewport?.removeEventListener('scroll', measure);
     };
-  }, [isStageVisible, anchorRef, track, stream?.platform, loading, fallbackLoading, error]);
+  }, [
+    isStageVisible,
+    anchorRef,
+    track,
+    stream?.platform,
+    loading,
+    fallbackLoading,
+    error,
+    expanded,
+    isNarrowOverlayPanel,
+    effectivelyBlocked,
+    onMeasuredStageHeight,
+  ]);
 
   useImperativeHandle(ref, () => ({
     stopPlaybackNow() {
@@ -1929,7 +2059,7 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
   const stableAdapterKey = retainedMedia?.key || currentKey;
 
   // Position cleanly over NowPlayingPanel anchor when visible; otherwise park offscreen with nonzero geometry!
-  const parkedOffscreen = !isStageVisible || !anchorRect;
+  const parkedOffscreen = !isStageVisible || hostBounds.parked;
   const wrapperStyle = parkedOffscreen
     ? {
         position: 'fixed',
@@ -1944,40 +2074,39 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
       }
     : {
         position: 'fixed',
-        top: `${anchorRect.top}px`,
-        left: `${anchorRect.left}px`,
-        width: `${anchorRect.width}px`,
+        top: `${hostBounds.top}px`,
+        left: `${hostBounds.left}px`,
+        width: `${hostBounds.width}px`,
         visibility: 'visible',
         pointerEvents: 'auto',
-        zIndex: 66,
+        ...(hostBounds.clipPath && hostBounds.clipPath !== 'none' ? { clipPath: hostBounds.clipPath } : {}),
+        zIndex: hostBounds.zIndex,
       };
 
+  // Overlay layer strictly handles in-stage non-iframe states (no duplicate autoplay/mute/retry/error alerts!)
   const showOverlay = Boolean(
     !track ||
     fallbackLoading ||
     (loading && !stream) ||
-    fallbackExhausted ||
-    error ||
-    !stream ||
+    (!fallbackLoading && !loading && !error && !fallbackExhausted && !stream) ||
     (isLocal && !localAudioSrc) ||
-    (!isLocal && !hasEmbed) ||
-    autoplayBlocked ||
-    observedState === 'stalled' ||
-    observedState === 'recovering' ||
-    observedState === 'error' ||
-    unexpectedMute === true
+    (!isLocal && !hasEmbed && !error && !fallbackExhausted)
   );
+
+  // Keep reference to onUnmute prop so playback unmute wiring stays explicit across components
+  void onUnmute;
 
   return (
     <div
       ref={hostContainerRef}
-      className={`persistent-root-host ${parkedOffscreen ? 'is-parked' : 'is-anchored'}`.trim()}
+      className={`persistent-root-host ${parkedOffscreen ? 'is-parked' : 'is-anchored'} ${expanded ? 'is-expanded' : ''}`.trim()}
       style={wrapperStyle}
       aria-hidden={parkedOffscreen || undefined}
+      inert={parkedOffscreen || undefined}
       data-adapter-key={stableAdapterKey}
     >
       {/* Persistent media layer: NEVER unmounted during transient loading, error, fallback-loading, or recovery */}
-      <div className="persistent-media-layer">
+      <div ref={mediaLayerRef} className="persistent-media-layer">
         {track && mediaStream && isLocal && mediaAudioSrc && (
           <LocalAudio
             ref={activeAdapterRef}
@@ -2077,7 +2206,7 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
         )}
       </div>
 
-      {/* Sibling controls/status overlay: renders loading, errors, fallback, stall, and autoplay states without touching adapter DOM */}
+      {/* Sibling in-stage overlay strictly for empty/resolving/unavailable states; alerts live in normal flow below .np-stage-anchor */}
       {showOverlay && !parkedOffscreen && (
         <div className="persistent-overlay-layer">
           {!track && (
@@ -2103,62 +2232,6 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
             </div>
           )}
 
-          {track && !fallbackLoading && fallbackExhausted && (
-            <div className="persistent-host">
-              <div role="alert" className="alert alert-error">
-                <p className="font-semibold">No playable alternate source found</p>
-                <p className="mt-1">{fallbackExhausted.message}</p>
-                {fallbackExhausted.triedPlatforms?.length > 0 && (
-                  <p className="mt-1 text-xs opacity-90">
-                    Tried: {fallbackExhausted.triedPlatforms.map((p) => providerLabel(p) || p).join(', ')}.
-                  </p>
-                )}
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {onRetryPlayback && (
-                  <button type="button" onClick={onRetryPlayback} className="btn btn-secondary btn-sm">
-                    Retry
-                  </button>
-                )}
-                {preferredPlatform && onUseAutoSource && (
-                  <button type="button" onClick={onUseAutoSource} className="btn btn-secondary btn-sm">
-                    Use Auto source
-                  </button>
-                )}
-                {fallbackExhausted.openUrl && (
-                  <a
-                    href={fallbackExhausted.openUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn btn-secondary btn-sm"
-                  >
-                    Open on {providerLabel(fallbackExhausted.openPlatform) || 'provider'}
-                  </a>
-                )}
-              </div>
-            </div>
-          )}
-
-          {track && !fallbackLoading && !fallbackExhausted && error && (
-            <div className="persistent-host">
-              <div role="alert" className="alert alert-error">
-                {error}
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {onRetryPlayback && (
-                  <button type="button" onClick={onRetryPlayback} className="btn btn-secondary btn-sm">
-                    Retry
-                  </button>
-                )}
-                {preferredPlatform && onUseAutoSource && (
-                  <button type="button" onClick={onUseAutoSource} className="btn btn-secondary btn-sm">
-                    Use Auto source
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-
           {track && !fallbackLoading && !loading && !error && !fallbackExhausted && !stream && (
             <p className="text-xs text-muted">No source has been resolved for this track yet.</p>
           )}
@@ -2169,41 +2242,8 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
             </div>
           )}
 
-          {track && stream && !isLocal && !hasEmbed && (
+          {track && stream && !isLocal && !hasEmbed && !error && !fallbackExhausted && (
             <UnavailableEmbed track={track} openUrl={openUrl} platform={platform} />
-          )}
-
-          {track && stream && !error && !fallbackExhausted && autoplayBlocked && (
-            <div className="alert alert-warn flex flex-wrap items-center justify-between gap-2" role="status">
-              <span>Playback needs your click to start in this browser.</span>
-              {onResumeAutoplay && (
-                <button type="button" className="btn btn-primary btn-sm" onClick={onResumeAutoplay}>
-                  Resume playback
-                </button>
-              )}
-            </div>
-          )}
-
-          {track && stream && !error && !fallbackExhausted && ['stalled', 'recovering', 'error'].includes(observedState) && (
-            <div className="alert alert-warn flex flex-wrap items-center justify-between gap-2" role="status">
-              <span>{observedReason || (observedState === 'recovering' ? 'Recovering playback…' : 'Playback stalled without forward progress.')}</span>
-              {onRetryPlayback && (
-                <button type="button" className="btn btn-secondary btn-sm" onClick={onRetryPlayback}>
-                  Retry
-                </button>
-              )}
-            </div>
-          )}
-
-          {track && stream && unexpectedMute === true && (
-            <div className="alert alert-info flex flex-wrap items-center justify-between gap-2" role="status">
-              <span>Audio is muted unexpectedly in the player.</span>
-              {onUnmute && (
-                <button type="button" className="btn btn-secondary btn-sm" onClick={onUnmute}>
-                  Unmute
-                </button>
-              )}
-            </div>
           )}
         </div>
       )}

@@ -79,6 +79,7 @@ export default function TrackList({
   onSearchFocus,
   onSelectArtist,
   authToken = '',
+  accountScope = '',
   onRequireAuth,
   onLikeError,
   statsByKey = {},
@@ -276,11 +277,13 @@ export default function TrackList({
           <SuggestionShelf
             surface="library"
             excludeTracks={queueTracks}
+            queueTracks={queueTracks}
             limit={12}
             variant="grid"
             title="Suggested tracks to start your library"
             subtitle="Play directly or add to your queue"
             token={authToken}
+            accountScope={accountScope}
             queueRevision={queueRevision}
             statsByKey={statsByKey}
             onRegisterVisibleTracks={onRegisterVisibleTracks}
@@ -574,11 +577,13 @@ export default function TrackList({
             surface="library"
             seed={tracks[0] || null}
             excludeTracks={[...tracks, ...queueTracks]}
+            queueTracks={queueTracks}
             limit={10}
             variant="grid"
             title="Expand your library"
             subtitle="Fresh picks excluding tracks already in your library"
             token={authToken}
+            accountScope={accountScope}
             queueRevision={queueRevision}
             statsByKey={statsByKey}
             onRegisterVisibleTracks={onRegisterVisibleTracks}

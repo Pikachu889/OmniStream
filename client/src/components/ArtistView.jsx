@@ -21,6 +21,7 @@ import {
 import { displayArtists, formatCatalogDuration, formatCatalogMilliseconds, formatCount, isDbTrue } from '../lib/format';
 import { getTrackKey } from '../lib/queue';
 import { buildStatsKey } from '../lib/listeningOccurrence';
+import { classifySuggestionMix } from '../lib/suggestions';
 import { likesStore } from '../lib/likes';
 
 const RELEASE_GROUP_LABELS = {
@@ -94,6 +95,7 @@ export default function ArtistView({
   onTracksLoaded,
   onBack,
   authToken = '',
+  accountScope = '',
   onRequireAuth,
   onLikeError,
   statsByKey = {},
@@ -112,8 +114,28 @@ export default function ArtistView({
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const [sortOrder, setSortOrder] = useState('release'); // 'release' | 'played' | 'unplayed'
+  const [suggestionMix, setSuggestionMix] = useState({ mode: 'empty', similarCount: 0, sameArtistCount: 0, familiarFallbackCount: 0 });
   const abortRef = useRef(null);
   const hadLoadingByKeyRef = useRef(new Map());
+  const activeArtistNameRef = useRef('');
+
+  const handleArtistSuggestionsChange = useCallback((items, meta) => {
+    const artistLabel = activeArtistNameRef.current || '';
+    const rawMix = meta?.resultMix;
+    if (Array.isArray(items) && items.length > 0) {
+      setSuggestionMix(classifySuggestionMix(items, artistLabel));
+      return;
+    }
+    if (rawMix && typeof rawMix === 'object') {
+      const similarCount = Number(rawMix.similarCount ?? rawMix.similar_count ?? rawMix.similar_artist_count ?? 0) || 0;
+      const sameArtistCount = Number(rawMix.sameArtistCount ?? rawMix.same_artist_count ?? 0) || 0;
+      const familiarFallbackCount = Number(rawMix.familiarFallbackCount ?? rawMix.familiar_fallback_count ?? 0) || 0;
+      const mode = rawMix.mode || 'empty';
+      setSuggestionMix({ mode, similarCount, sameArtistCount, familiarFallbackCount });
+      return;
+    }
+    setSuggestionMix({ mode: 'empty', similarCount: 0, sameArtistCount: 0, familiarFallbackCount: 0 });
+  }, []);
 
   const entityKey = entity
     ? `${entity.provider || 'Local'}:${entity.kind || 'artist'}:${entity.external_id || entity.id || entity.name || entity.title || ''}`
@@ -188,6 +210,10 @@ export default function ArtistView({
   }, [hasRemoteEntity, entity, authToken, onTracksLoaded]);
 
   useEffect(() => {
+    setSuggestionMix({ mode: 'empty', similarCount: 0, sameArtistCount: 0, familiarFallbackCount: 0 });
+  }, [entityKey, artist?.name]);
+
+  useEffect(() => {
     if (!hasRemoteEntity) {
       setEntityData(null);
       setEntityTracks([]);
@@ -245,6 +271,7 @@ export default function ArtistView({
   const displayName = resolvedEntity
     ? (resolvedEntity.name || resolvedEntity.title || 'Unknown')
     : artist.name;
+  activeArtistNameRef.current = displayName;
   const displayArtwork = resolvedEntity ? resolvedEntity.artwork_url : artist.artwork_url;
   const displayTracks = sortedTracks;
   const displaySubtitle = resolvedEntity
@@ -728,16 +755,38 @@ export default function ArtistView({
               artist_name: displayName,
               provider: resolvedEntity?.provider || '',
               external_id: resolvedEntity?.external_id || resolvedEntity?.id || '',
+              genre_name: rawDisplayTracks[0]?.genre_name || (!resolvedEntity ? artist?.genres?.[0] : '') || '',
             }}
             excludeTracks={[...rawDisplayTracks, ...queueTracks]}
+            queueTracks={queueTracks}
             limit={10}
             variant="grid"
-            title={`More like ${displayName}`}
-            subtitle="Contextual tracks inspired by this artist"
+            title={
+              suggestionMix.similarCount > 0
+                ? `More like ${displayName}`
+                : suggestionMix.sameArtistCount > 0
+                  ? `More from ${displayName}`
+                  : suggestionMix.familiarFallbackCount > 0
+                    ? 'Familiar picks'
+                    : `More like ${displayName}`
+            }
+            subtitle={
+              suggestionMix.similarCount > 0
+                ? (suggestionMix.sameArtistCount > 0
+                    ? 'Similar artists and more from this artist'
+                    : 'Contextual tracks inspired by this artist')
+                : suggestionMix.sameArtistCount > 0
+                  ? 'Additional tracks from this artist'
+                  : suggestionMix.familiarFallbackCount > 0
+                    ? 'Fallback picks from your listening profile'
+                    : 'Contextual tracks inspired by this artist'
+            }
             token={authToken}
+            accountScope={accountScope}
             queueRevision={queueRevision}
             statsByKey={statsByKey}
             onRegisterVisibleTracks={onRegisterVisibleTracks}
+            onSuggestionsChange={handleArtistSuggestionsChange}
             onPlayTrack={onPlayTrack}
             onPlayNext={onPlayNext}
             onAddToQueue={onAddToQueue}

@@ -16,9 +16,14 @@ import { buildStatsKey } from '../lib/listeningOccurrence';
 import { filterUniqueSuggestions, getTrackKey } from '../lib/queue';
 import {
   buildExcludeDescriptors,
+  buildRecentBatchScopeKey,
   buildSuggestionSeed,
+  classifySuggestionMix,
+  createRecentBatchRing,
   createSuggestionRaceFence,
+  diffAliasUniqueSuggestions,
   getSuggestionTrackKey,
+  mergePrioritizedExcludes,
   normalizeSuggestionItem,
 } from '../lib/suggestions';
 import { likesStore } from '../lib/likes';
@@ -47,6 +52,94 @@ function formatStatusLabel(status) {
   return String(status || '').replace(/_/g, ' ');
 }
 
+function clampPage(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 0;
+  return Math.min(Math.max(Math.round(num), 0), 50);
+}
+
+function buildRefreshNotice(refresh, diff, isForceRefresh) {
+  if (!refresh || typeof refresh !== 'object') {
+    if (isForceRefresh && diff?.hasNewItems) {
+      return {
+        tone: 'updated',
+        message: `Updated with ${diff.newCount} fresh pick${diff.newCount === 1 ? '' : 's'}.`,
+        retryAfterSeconds: null,
+        canRetry: false,
+      };
+    }
+    if (isForceRefresh && diff && !diff.hasNewItems) {
+      return {
+        tone: 'exhausted',
+        message: 'No more fresh picks match right now.',
+        retryAfterSeconds: null,
+        canRetry: false,
+      };
+    }
+    return null;
+  }
+
+  const retryAfter = Number.isFinite(Number(refresh.retry_after_seconds)) && Number(refresh.retry_after_seconds) > 0
+    ? Math.ceil(Number(refresh.retry_after_seconds))
+    : null;
+
+  if (refresh.status === 'error') {
+    const baseMsg = refresh.reason || 'Could not refresh suggestions right now.';
+    return {
+      tone: 'error',
+      message: retryAfter ? `${baseMsg} Retry in ${retryAfter}s.` : baseMsg,
+      retryAfterSeconds: retryAfter,
+      canRetry: true,
+    };
+  }
+
+  if (refresh.status === 'exhausted') {
+    return {
+      tone: 'exhausted',
+      message: refresh.reason || 'No more fresh picks are available for this context right now.',
+      retryAfterSeconds: null,
+      canRetry: false,
+    };
+  }
+
+  if (isForceRefresh) {
+    if (diff && !diff.hasNewItems) {
+      return {
+        tone: 'exhausted',
+        message: refresh.reason || 'No more fresh picks are available for this context right now.',
+        retryAfterSeconds: null,
+        canRetry: false,
+      };
+    }
+    const count = Number.isFinite(Number(diff?.newCount))
+      ? diff.newCount
+      : Math.max(0, Number(refresh.new_count) || 0);
+    const parts = [`Updated with ${count} fresh pick${count === 1 ? '' : 's'}.`];
+    if (refresh.fallback_used && refresh.fallback_label) {
+      parts.push(refresh.fallback_label);
+    } else if (refresh.partial) {
+      parts.push('Some providers were unavailable.');
+    }
+    return {
+      tone: 'updated',
+      message: parts.join(' '),
+      retryAfterSeconds: null,
+      canRetry: false,
+    };
+  }
+
+  if (refresh.fallback_used && refresh.fallback_label) {
+    return {
+      tone: 'exhausted',
+      message: refresh.fallback_label,
+      retryAfterSeconds: null,
+      canRetry: false,
+    };
+  }
+
+  return null;
+}
+
 export default function SuggestionShelf({
   surface = 'home',
   seed = null,
@@ -54,11 +147,13 @@ export default function SuggestionShelf({
   query = '',
   playlistId = null,
   excludeTracks = [],
+  queueTracks = [],
   limit = 12,
   variant = 'grid',
   title = 'Recommended next',
   subtitle = '',
   token = '',
+  accountScope = '',
   queueRevision = 0,
   contextKey: externalContextKey = '',
   statsByKey = {},
@@ -80,14 +175,33 @@ export default function SuggestionShelf({
   const [rotation, setRotation] = useState(0);
   const [rawItems, setRawItems] = useState([]);
   const [sourceStatus, setSourceStatus] = useState(null);
+  const [resultMix, setResultMix] = useState(null);
+  const [refreshMeta, setRefreshMeta] = useState(null);
+  const [refreshNotice, setRefreshNotice] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [dismissedKeys, setDismissedKeys] = useState(() => new Set());
   const abortRef = useRef(null);
+  const inFlightRef = useRef(false);
+  const pendingForceRefreshRef = useRef(false);
+  const refreshPageRef = useRef(0);
   const fenceRef = useRef(null);
   if (!fenceRef.current) fenceRef.current = createSuggestionRaceFence();
+  const recentRingRef = useRef(null);
+  if (!recentRingRef.current) {
+    recentRingRef.current = createRecentBatchRing({ maxEntriesPerScope: 48, maxScopes: 24 });
+  }
   const queueRevisionRef = useRef(queueRevision);
   queueRevisionRef.current = queueRevision;
+  const rawItemsRef = useRef(rawItems);
+  rawItemsRef.current = rawItems;
+
+  const effectiveAccountScope = accountScope
+    ? String(accountScope)
+    : (token ? `token:${token.slice(-12)}` : 'guest');
+  const accountScopeRef = useRef(effectiveAccountScope);
+  const prevAccountScopeRef = useRef(effectiveAccountScope);
+  accountScopeRef.current = effectiveAccountScope;
 
   const builtSeed = useMemo(() => buildSuggestionSeed(seed, seedExtra), [
     seed?.master_track_id,
@@ -109,6 +223,8 @@ export default function SuggestionShelf({
   );
   const builtSeedRef = useRef(builtSeed);
   builtSeedRef.current = builtSeed;
+  const builtSeedKeyRef = useRef(builtSeedKey);
+  builtSeedKeyRef.current = builtSeedKey;
 
   const excludePayload = useMemo(
     () => buildExcludeDescriptors(excludeTracks, 100),
@@ -116,6 +232,10 @@ export default function SuggestionShelf({
   );
   const excludePayloadRef = useRef(excludePayload);
   excludePayloadRef.current = excludePayload;
+  const excludeTracksRef = useRef(excludeTracks);
+  excludeTracksRef.current = excludeTracks;
+  const queueTracksRef = useRef(queueTracks);
+  queueTracksRef.current = queueTracks;
 
   const computedContextKey = useMemo(() => {
     if (externalContextKey) return String(externalContextKey);
@@ -126,24 +246,68 @@ export default function SuggestionShelf({
   const contextKeyRef = useRef(computedContextKey);
   contextKeyRef.current = computedContextKey;
 
+  const recentScopeKey = useMemo(
+    () => buildRecentBatchScopeKey(effectiveAccountScope, surface, computedContextKey),
+    [effectiveAccountScope, surface, computedContextKey]
+  );
+  const recentScopeKeyRef = useRef(recentScopeKey);
+  recentScopeKeyRef.current = recentScopeKey;
+
   useEffect(() => {
+    if (prevAccountScopeRef.current !== effectiveAccountScope) {
+      recentRingRef.current?.clearViewer(prevAccountScopeRef.current);
+      prevAccountScopeRef.current = effectiveAccountScope;
+    }
     setRotation(0);
     setDismissedKeys(new Set());
     setRawItems([]);
     setSourceStatus(null);
-  }, [computedContextKey, token]);
+    setResultMix(null);
+    setRefreshMeta(null);
+    setRefreshNotice(null);
+    setError('');
+    pendingForceRefreshRef.current = false;
+    refreshPageRef.current = 0;
+  }, [computedContextKey, token, effectiveAccountScope]);
 
   const loadSuggestions = useCallback(async (targetRotation) => {
+    const isForceRefresh = pendingForceRefreshRef.current === true;
+    pendingForceRefreshRef.current = false;
+
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    inFlightRef.current = true;
 
     const capturedContext = computedContextKey;
     const capturedQueueRev = queueRevisionRef.current;
-    const ticket = fenceRef.current.next(capturedContext, capturedQueueRev);
+    const capturedScope = {
+      seedKey: builtSeedKeyRef.current,
+      mode: surface,
+      accountScope: accountScopeRef.current,
+    };
+    const ticket = fenceRef.current.next(capturedContext, capturedQueueRev, capturedScope);
+
+    // Refresh prioritized excludes right before dispatch: seed -> manual queue -> visible view -> scoped recent ring
+    const recentTracks = recentRingRef.current?.getTracks(recentScopeKeyRef.current) || [];
+    const mergedExcludes = mergePrioritizedExcludes({
+      seedTracks: builtSeedRef.current ? [builtSeedRef.current] : [],
+      queueTracks: queueTracksRef.current,
+      viewTracks: excludeTracksRef.current,
+      recentTracks,
+      max: 100,
+    });
+    if (mergedExcludes.length > 0) {
+      excludePayloadRef.current = mergedExcludes;
+    }
+
+    const requestPage = isForceRefresh ? clampPage(refreshPageRef.current) : undefined;
 
     setLoading(true);
     setError('');
+    if (isForceRefresh) {
+      setRefreshNotice(null);
+    }
 
     try {
       const data = await fetchContextualSuggestions(
@@ -155,6 +319,7 @@ export default function SuggestionShelf({
           exclude: excludePayloadRef.current,
           limit,
           rotation: targetRotation,
+          ...(isForceRefresh ? { forceRefresh: true, page: requestPage } : {}),
         },
         token,
         controller.signal
@@ -162,17 +327,66 @@ export default function SuggestionShelf({
 
       if (
         controller.signal.aborted ||
-        !fenceRef.current.isCurrent(ticket, contextKeyRef.current, queueRevisionRef.current)
+        !fenceRef.current.isCurrent(ticket, contextKeyRef.current, queueRevisionRef.current, {
+          seedKey: builtSeedKeyRef.current,
+          mode: surface,
+          accountScope: accountScopeRef.current,
+        })
       ) {
         return;
       }
 
+      const incomingRefresh = data?.refresh && typeof data.refresh === 'object' ? data.refresh : null;
       const normalized = (Array.isArray(data?.items) ? data.items : [])
         .map(normalizeSuggestionItem)
         .filter(Boolean);
 
-      setRawItems(normalized);
       setSourceStatus(data?.source_status && typeof data.source_status === 'object' ? data.source_status : null);
+      setRefreshMeta(incomingRefresh);
+      if (data?.result_mix && typeof data.result_mix === 'object') {
+        setResultMix(data.result_mix);
+      }
+
+      // Truthful error or exhausted handling: ALWAYS preserve previous visible items!
+      if (incomingRefresh?.status === 'error') {
+        const notice = buildRefreshNotice(incomingRefresh, null, isForceRefresh);
+        setRefreshNotice(notice);
+        setError(notice?.message || 'Suggestions could not be refreshed right now.');
+        return;
+      }
+
+      if (incomingRefresh?.next_page != null && Number.isFinite(Number(incomingRefresh.next_page))) {
+        refreshPageRef.current = clampPage(incomingRefresh.next_page);
+      } else if (isForceRefresh) {
+        refreshPageRef.current = clampPage(requestPage + 1);
+      }
+
+      const previousItems = rawItemsRef.current;
+      const diff = diffAliasUniqueSuggestions(normalized, previousItems);
+
+      if (incomingRefresh?.status === 'exhausted' && previousItems.length > 0 && !diff.hasNewItems) {
+        setRefreshNotice(buildRefreshNotice(incomingRefresh, diff, isForceRefresh));
+        return;
+      }
+
+      if (isForceRefresh && previousItems.length > 0 && !diff.hasNewItems) {
+        setRefreshNotice(buildRefreshNotice(incomingRefresh, diff, true));
+        return;
+      }
+
+      if (normalized.length === 0 && previousItems.length > 0) {
+        setRefreshNotice(buildRefreshNotice(incomingRefresh, diff, isForceRefresh));
+        return;
+      }
+
+      setRawItems(normalized);
+      if (normalized.length > 0) {
+        recentRingRef.current?.record(
+          recentScopeKeyRef.current,
+          normalized.map((i) => i.track).filter(Boolean)
+        );
+      }
+      setRefreshNotice(buildRefreshNotice(incomingRefresh, diff, isForceRefresh));
 
       const tracks = normalized.map((i) => i.track).filter(Boolean);
       if (token && tracks.length > 0) {
@@ -182,14 +396,36 @@ export default function SuggestionShelf({
       if (
         err?.name === 'AbortError' ||
         controller.signal.aborted ||
-        !fenceRef.current.isCurrent(ticket, contextKeyRef.current, queueRevisionRef.current)
+        !fenceRef.current.isCurrent(ticket, contextKeyRef.current, queueRevisionRef.current, {
+          seedKey: builtSeedKeyRef.current,
+          mode: surface,
+          accountScope: accountScopeRef.current,
+        })
       ) {
         return;
       }
-      setError(err?.message || 'Suggestions are unavailable right now.');
+      const retryAfterRaw =
+        err?.payload?.refresh?.retry_after_seconds ??
+        err?.payload?.retry_after_seconds ??
+        null;
+      const retryAfter = Number.isFinite(Number(retryAfterRaw)) && Number(retryAfterRaw) > 0
+        ? Math.ceil(Number(retryAfterRaw))
+        : null;
+      const baseMessage = err?.message || 'Suggestions are unavailable right now.';
+      const message = retryAfter ? `${baseMessage} Retry in ${retryAfter}s.` : baseMessage;
+      setError(message);
+      setRefreshNotice({
+        tone: 'error',
+        message,
+        retryAfterSeconds: retryAfter,
+        canRetry: true,
+      });
     } finally {
-      if (abortRef.current === controller && !controller.signal.aborted) {
-        setLoading(false);
+      if (abortRef.current === controller) {
+        inFlightRef.current = false;
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
       }
     }
   }, [surface, builtSeedKey, query, playlistId, limit, token, computedContextKey]);
@@ -206,6 +442,13 @@ export default function SuggestionShelf({
     return filterUniqueSuggestions(rawItems, excludeList, dismissedKeys);
   }, [rawItems, seed, excludeTracks, dismissedKeys]);
 
+  const effectiveMix = useMemo(() => {
+    if (resultMix && typeof resultMix === 'object' && resultMix.mode) {
+      return resultMix;
+    }
+    return classifySuggestionMix(visibleItems, seedExtra?.artist_name || '');
+  }, [resultMix, visibleItems, seedExtra?.artist_name]);
+
   const visibleItemsSignature = useMemo(() => {
     const itemKeys = visibleItems
       .map((item) => getSuggestionTrackKey(item?.track) || getTrackKey(item?.track) || '')
@@ -214,8 +457,8 @@ export default function SuggestionShelf({
   }, [visibleItems, computedContextKey]);
 
   const metaSignature = useMemo(
-    () => `${visibleItemsSignature}::${loading ? 1 : 0}::${error || ''}::${sourceStatus ? JSON.stringify(sourceStatus) : ''}`,
-    [visibleItemsSignature, loading, error, sourceStatus]
+    () => `${visibleItemsSignature}::${loading ? 1 : 0}::${error || ''}::${sourceStatus ? JSON.stringify(sourceStatus) : ''}::${refreshMeta ? JSON.stringify(refreshMeta) : ''}::${effectiveMix ? JSON.stringify(effectiveMix) : ''}`,
+    [visibleItemsSignature, loading, error, sourceStatus, refreshMeta, effectiveMix]
   );
 
   const statsScopeId = useId();
@@ -239,8 +482,15 @@ export default function SuggestionShelf({
     if (!onSuggestionsChange) return;
     if (lastNotifiedSigRef.current === metaSignature) return;
     lastNotifiedSigRef.current = metaSignature;
-    onSuggestionsChange(visibleItems, { sourceStatus, loading, error, contextKey: computedContextKey });
-  }, [visibleItems, sourceStatus, loading, error, computedContextKey, metaSignature, onSuggestionsChange]);
+    onSuggestionsChange(visibleItems, {
+      sourceStatus,
+      loading,
+      error,
+      contextKey: computedContextKey,
+      refresh: refreshMeta,
+      resultMix: effectiveMix,
+    });
+  }, [visibleItems, sourceStatus, loading, error, computedContextKey, refreshMeta, effectiveMix, metaSignature, onSuggestionsChange]);
 
   const handleDismiss = useCallback((track) => {
     const tKey = getTrackKey(track);
@@ -254,6 +504,8 @@ export default function SuggestionShelf({
   }, []);
 
   const handleRotate = useCallback(() => {
+    if (inFlightRef.current) return;
+    pendingForceRefreshRef.current = true;
     setRotation((prev) => prev + 1);
   }, []);
 
@@ -267,6 +519,7 @@ export default function SuggestionShelf({
   const isCompact = variant === 'compact';
   const headingId = `suggestion-shelf-${surface}-${isCompact ? 'compact' : 'grid'}`;
   const firstUpcomingEntry = upcomingQueueEntries.length > 0 ? upcomingQueueEntries[0] : null;
+  const seedArtistName = seedExtra?.artist_name || '';
 
   return (
     <section
@@ -314,6 +567,26 @@ export default function SuggestionShelf({
         </div>
       </div>
 
+      {refreshNotice && !loading && (
+        <div
+          className={`suggestion-refresh-notice is-${refreshNotice.tone}`}
+          role="status"
+          aria-live="polite"
+        >
+          <span className="text-xs">{refreshNotice.message}</span>
+          {refreshNotice.canRetry && (
+            <button
+              type="button"
+              onClick={handleRotate}
+              disabled={loading}
+              className="btn btn-secondary btn-sm"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
       {statusIssues.length > 0 && (
         <div className="suggestion-status-row" role="status" aria-label="Suggestion source status">
           {statusIssues.map(([name, info]) => (
@@ -340,7 +613,7 @@ export default function SuggestionShelf({
         </div>
       )}
 
-      {!loading && error && visibleItems.length === 0 && (
+      {!loading && error && visibleItems.length === 0 && !refreshNotice && (
         <div className="alert alert-info flex flex-wrap items-center justify-between gap-2" role="status">
           <span className="text-xs">{error}</span>
           <button type="button" onClick={handleRotate} className="btn btn-secondary btn-sm">
@@ -441,6 +714,16 @@ export default function SuggestionShelf({
                     {artists}
                     {firstReason ? ` · ${firstReason}` : ''}
                   </p>
+                  {item.is_familiar_fallback && (
+                    <div className="mt-1">
+                      <span className="badge badge-demo">Familiar pick</span>
+                    </div>
+                  )}
+                  {!item.is_familiar_fallback && surface === 'artist' && item.relation === 'same_artist' && seedArtistName && (
+                    <div className="mt-1">
+                      <span className="badge badge-muted">More from {seedArtistName}</span>
+                    </div>
+                  )}
                   {stats && (
                     <div className="mt-1">
                       <TrackStatsBadge stats={stats} compact />
@@ -583,8 +866,14 @@ export default function SuggestionShelf({
                     <ContextMenu label={`More actions for ${track.title}`} items={menuItems} />
                   </div>
                 </div>
-                {reasons.length > 0 && (
+                {(reasons.length > 0 || item.is_familiar_fallback || (surface === 'artist' && item.relation === 'same_artist' && seedArtistName)) && (
                   <div className="rec-reason-row">
+                    {item.is_familiar_fallback && (
+                      <span className="badge badge-demo">Familiar pick</span>
+                    )}
+                    {!item.is_familiar_fallback && surface === 'artist' && item.relation === 'same_artist' && seedArtistName && (
+                      <span className="badge badge-muted">More from {seedArtistName}</span>
+                    )}
                     {reasons.slice(0, 2).map((reason, rIdx) => (
                       <span key={`${reason.kind || 'reason'}:${rIdx}`} className="badge badge-muted">
                         {reason.label}

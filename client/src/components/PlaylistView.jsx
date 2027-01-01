@@ -62,6 +62,7 @@ export default function PlaylistView({
   onSelectArtist,
   onBackToLibrary,
   authToken = '',
+  accountScope = '',
   onRequireAuth,
   onLikeError,
   statsByKey = {},
@@ -570,11 +571,13 @@ export default function PlaylistView({
             playlistId={playlist.playlist_id}
             seed={tracks[tracks.length - 1] || tracks[0] || null}
             excludeTracks={[...tracks, ...queueTracks]}
+            queueTracks={queueTracks}
             limit={10}
             variant="grid"
             title={playlist.playlist_type === 'Blend' ? 'Blend additions' : 'Recommended for this playlist'}
             subtitle="Excludes tracks already in this playlist and your queue"
             token={authToken}
+            accountScope={accountScope}
             queueRevision={queueRevision}
             statsByKey={statsByKey}
             onRegisterVisibleTracks={onRegisterVisibleTracks}

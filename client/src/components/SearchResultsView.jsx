@@ -33,6 +33,7 @@ export default function SearchResultsView({
   onFocusSearch,
   token = '',
   userId = null,
+  accountScope = '',
   onRequireAuth,
   onLikeError,
   statsByKey = {},
@@ -134,11 +135,13 @@ export default function SearchResultsView({
           <SuggestionShelf
             surface="search"
             excludeTracks={queueTracks}
+            queueTracks={queueTracks}
             limit={12}
             variant="grid"
             title="Discover something new"
             subtitle="Jump into fresh tracks across providers before you even type"
             token={token}
+            accountScope={accountScope}
             queueRevision={queueRevision}
             statsByKey={statsByKey}
             onRegisterVisibleTracks={onRegisterVisibleTracks}
@@ -381,11 +384,13 @@ export default function SearchResultsView({
                     surface="search"
                     query={query}
                     excludeTracks={queueTracks}
+                    queueTracks={queueTracks}
                     limit={12}
                     variant="grid"
                     title="Related suggestions"
                     subtitle="Alternatives inspired by your query"
                     token={token}
+                    accountScope={accountScope}
                     queueRevision={queueRevision}
                     statsByKey={statsByKey}
                     onRegisterVisibleTracks={onRegisterVisibleTracks}
@@ -568,11 +573,13 @@ export default function SearchResultsView({
                   surface="search"
                   query={query}
                   excludeTracks={[...local_results, ...provider_results, ...queueTracks]}
+                  queueTracks={queueTracks}
                   limit={8}
                   variant="grid"
                   title="More like this search"
                   subtitle="Distinct suggestions excluding current results and queue"
                   token={token}
+                  accountScope={accountScope}
                   queueRevision={queueRevision}
                   statsByKey={statsByKey}
                   onRegisterVisibleTracks={onRegisterVisibleTracks}
