@@ -95,6 +95,7 @@ export default function SearchBar({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [open, setOpen] = useState(false);
+  const [focused, setFocused] = useState(false);
   const [activeIdx, setActiveIdx] = useState(-1);
   const [hoverIdx, setHoverIdx] = useState(-1);
   const isComposingRef = useRef(false);
@@ -310,9 +311,19 @@ export default function SearchBar({
 
   const resultsId = `${inputId}-results`;
   const optionId = (index) => `${inputId}-option-${index}`;
+  const isExpanded = focused || open || Boolean(trimmedQuery);
 
   return (
-    <div ref={containerRef} className="search-root">
+    <div
+      ref={containerRef}
+      className={`search-root${focused ? ' is-focused' : ''}${isExpanded ? ' is-expanded' : ''}${inSearchView ? ' is-in-search-view' : ''}`}
+      onFocus={() => setFocused(true)}
+      onBlur={(e) => {
+        if (!containerRef.current?.contains(e.relatedTarget)) {
+          setFocused(false);
+        }
+      }}
+    >
       <label htmlFor={inputId} className="visually-hidden">
         Search tracks, artists and services
       </label>

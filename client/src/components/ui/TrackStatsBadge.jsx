@@ -1,4 +1,5 @@
 import { formatCount } from '../../lib/format';
+import AnimatedCounter from './AnimatedCounter';
 import { providerLabel } from './ProviderMark';
 
 function formatDecimalCount(value) {
@@ -240,7 +241,7 @@ export default function TrackStatsBadge({
           title={`Qualified listens recorded in OmniStream${localAsOf}`}
         >
           <span className="stat-chip-source">OmniStream</span>
-          <span className="stat-chip-value tabular">{formatCount(stats.local_listens)}</span>
+          <AnimatedCounter value={stats.local_listens} className="stat-chip-value" />
           <span className="stat-chip-unit">{stats.local_listens === 1 ? 'listen' : 'listens'}</span>
         </span>
       )}

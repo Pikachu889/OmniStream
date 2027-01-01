@@ -16,6 +16,7 @@ import {
 import { displayArtists, formatDuration } from '../lib/format';
 import { resolveUnifiedPlaybackStatus } from '../lib/playbackStateMachine';
 import { useEffect, useRef, useState } from 'react';
+import { useReducedMotion } from 'motion/react';
 
 export default function AudioPlayer({
   track,
@@ -75,10 +76,20 @@ export default function AudioPlayer({
   volumeStateRef.current = { effectiveVolume, supportsVolume, onVolumeChange };
 
   // Transient local scrubber drag state: confirmed display position ONLY moves from adapter samples!
+  const reduceMotion = useReducedMotion();
+  const [shufflePulse, setShufflePulse] = useState(0);
+  const [repeatPulse, setRepeatPulse] = useState(0);
   const [scrubValue, setScrubValue] = useState(null);
   const isScrubbingRef = useRef(false);
   const trackIdentityRef = useRef('');
   const currentTrackIdentity = `${track?.master_track_id || track?.external_id || ''}|${platform}|${stream?.external_track_id || ''}`;
+
+  useEffect(() => {
+    if (reduceMotion) {
+      setShufflePulse(0);
+      setRepeatPulse(0);
+    }
+  }, [reduceMotion]);
 
   useEffect(() => {
     if (trackIdentityRef.current !== currentTrackIdentity) {
@@ -222,13 +233,23 @@ export default function AudioPlayer({
             {onToggleShuffle && (
               <button
                 type="button"
-                onClick={onToggleShuffle}
+                onClick={() => {
+                  if (!reduceMotion) setShufflePulse((n) => n + 1);
+                  onToggleShuffle();
+                }}
                 aria-pressed={shuffle}
                 className="icon-btn icon-btn-sm dock-mode-btn"
                 aria-label={shuffle ? 'Disable shuffle' : 'Enable shuffle'}
                 title={shuffle ? 'Shuffle on' : 'Shuffle off'}
               >
-                <ShuffleIcon />
+                <span
+                  key={`shuffle-icon-${shufflePulse}`}
+                  className={`toggle-squash-icon${shufflePulse > 0 && !reduceMotion ? ' is-squashing' : ''}`}
+                  aria-hidden="true"
+                  onAnimationEnd={() => setShufflePulse(0)}
+                >
+                  <ShuffleIcon />
+                </span>
               </button>
             )}
 
@@ -268,13 +289,23 @@ export default function AudioPlayer({
             {onCycleRepeat && (
               <button
                 type="button"
-                onClick={onCycleRepeat}
+                onClick={() => {
+                  if (!reduceMotion) setRepeatPulse((n) => n + 1);
+                  onCycleRepeat();
+                }}
                 aria-pressed={repeatMode !== 'off'}
                 className="icon-btn icon-btn-sm dock-mode-btn"
                 aria-label={repeatLabel}
                 title={repeatLabel}
               >
-                <RepeatIcon mode={repeatMode} />
+                <span
+                  key={`repeat-icon-${repeatPulse}`}
+                  className={`toggle-squash-icon${repeatPulse > 0 && !reduceMotion ? ' is-squashing' : ''}`}
+                  aria-hidden="true"
+                  onAnimationEnd={() => setRepeatPulse(0)}
+                >
+                  <RepeatIcon mode={repeatMode} />
+                </span>
               </button>
             )}
 

@@ -526,7 +526,7 @@ export default function ImportExportModal({
             Check with their providers and update the lengths they report.
           </p>
           <div className="flex flex-wrap gap-2 mt-3">
-            <button type="button" className="btn btn-primary btn-sm" onClick={confirmDurationRepair} disabled={repairBusy}>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={confirmDurationRepair} disabled={repairBusy}>
               {repairBusy ? 'Checking providers…' : 'Fix track lengths'}
             </button>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => setRepairDismissed(true)} disabled={repairBusy}>
@@ -824,12 +824,32 @@ export default function ImportExportModal({
                 !isConnected ||
                 !isConfigured
               }
+              aria-busy={loading || undefined}
               className="btn btn-primary"
             >
-              {loading && <span className="spinner" aria-hidden="true" />}
-              {loading ? 'Exporting…' : 'Export approved playlist'}
+              <span className="cta-stable-label">
+                <span className={`cta-stable-slot ${loading ? 'is-hidden' : ''}`.trim()} aria-hidden={loading}>
+                  Export approved playlist
+                </span>
+                <span className={`cta-stable-slot ${loading ? '' : 'is-hidden'}`.trim()} aria-hidden={!loading}>
+                  {loading && <span className="spinner" aria-hidden="true" />}
+                  <span>Exporting…</span>
+                </span>
+              </span>
             </button>
           </div>
+
+          {mode === 'export' && loading && (
+            <div className="export-progress-wrap" role="status" aria-live="polite">
+              <progress
+                className="export-progress-indeterminate"
+                aria-label={`Exporting playlist to ${platform}`}
+              />
+              <p className="field-hint">
+                Exporting playlist to {platform}… Waiting for {platform} to finish.
+              </p>
+            </div>
+          )}
             </form>
           )}
 

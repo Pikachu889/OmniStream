@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import TrackArtwork from './ui/TrackArtwork';
 import ContextMenu from './ui/ContextMenu';
 import LikeButton from './ui/LikeButton';
@@ -17,6 +17,7 @@ import {
 } from './ui/Icons';
 import { formatCatalogDuration, formatCount, isDbTrue } from '../lib/format';
 import { buildStatsKey } from '../lib/listeningOccurrence';
+import { filterAndRankTracks } from '../lib/trackFilter';
 
 function SourceChain({ count }) {
   const safe = Math.max(Number(count) || 0, 0);
@@ -91,6 +92,62 @@ export default function TrackList({
   const [sortMode, setSortMode] = useState('title');
   const [selectedIds, setSelectedIds] = useState([]);
   const [bulkPlaylistId, setBulkPlaylistId] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const checkboxRefs = useRef({});
+  const lastToggledIdRef = useRef(null);
+  const filterInputRef = useRef(null);
+
+  useEffect(() => {
+    const validIds = new Set(tracks.map((track) => Number(track.master_track_id)));
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => validIds.has(Number(id)));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [tracks]);
+
+  function restoreSelectionFocus(preferredId = lastToggledIdRef.current) {
+    window.requestAnimationFrame(() => {
+      const target = preferredId != null ? checkboxRefs.current[preferredId] : null;
+      if (target && document.contains(target)) {
+        target.focus();
+        return;
+      }
+      const fallback = filterInputRef.current || document.getElementById('library-filter-text');
+      fallback?.focus?.();
+    });
+  }
+
+  function clearSelectionAndFocus() {
+    const lastId = lastToggledIdRef.current;
+    setSelectedIds([]);
+    restoreSelectionFocus(lastId);
+  }
+
+  async function handleBulkRemoveSaved() {
+    if (bulkBusy || selectedIds.length === 0) return;
+    const lastId = lastToggledIdRef.current;
+    setBulkBusy(true);
+    try {
+      await onRemoveSaved?.(selectedIds);
+      setSelectedIds([]);
+    } finally {
+      setBulkBusy(false);
+      restoreSelectionFocus(lastId);
+    }
+  }
+
+  async function handleBulkAddToPlaylist() {
+    if (bulkBusy || !bulkPlaylistId || selectedIds.length === 0) return;
+    const lastId = lastToggledIdRef.current;
+    setBulkBusy(true);
+    try {
+      await onBatchAddToPlaylist?.(selectedIds, Number(bulkPlaylistId));
+      setSelectedIds([]);
+    } finally {
+      setBulkBusy(false);
+      restoreSelectionFocus(lastId);
+    }
+  }
 
   const sourceTotal = tracks.reduce(
     (total, track) => total + (Number(track.available_sources) || 0),
@@ -100,22 +157,27 @@ export default function TrackList({
 
   const genres = useMemo(() => [...new Set(tracks.map((track) => track.genre_name).filter(Boolean))].sort(), [tracks]);
   const filteredTracks = useMemo(() => {
-    const q = filterText.trim().toLowerCase();
-    const result = tracks.filter((track) => {
-      if (filterMode === 'playable' && (Number(track.available_sources) || 0) <= 0) return false;
-      if (filterMode === 'non-demo' && isDbTrue(track.is_demo)) return false;
-      if (filterMode === 'demo' && !isDbTrue(track.is_demo)) return false;
-      if (genreFilter && track.genre_name !== genreFilter) return false;
-      if (!q) return true;
-      const hay = `${track.title || ''} ${track.artists || ''} ${track.album_title || ''} ${track.genre_name || ''}`.toLowerCase();
-      return hay.includes(q);
-    });
-    return result.sort((a, b) => {
+    const compareBySortMode = (a, b) => {
       if (sortMode === 'artist') return String(a.artists || '').localeCompare(String(b.artists || ''));
       if (sortMode === 'duration') return Number(a.duration_seconds || 0) - Number(b.duration_seconds || 0);
       if (sortMode === 'recent') return Number(b.master_track_id) - Number(a.master_track_id);
       return String(a.title || '').localeCompare(String(b.title || ''));
+    };
+
+    const base = tracks.filter((track) => {
+      if (filterMode === 'playable' && (Number(track.available_sources) || 0) <= 0) return false;
+      if (filterMode === 'non-demo' && isDbTrue(track.is_demo)) return false;
+      if (filterMode === 'demo' && !isDbTrue(track.is_demo)) return false;
+      if (genreFilter && track.genre_name !== genreFilter) return false;
+      return true;
     });
+
+    const trimmedQuery = filterText.trim();
+    if (!trimmedQuery) {
+      return [...base].sort(compareBySortMode);
+    }
+
+    return filterAndRankTracks(trimmedQuery, base, compareBySortMode);
   }, [tracks, filterMode, filterText, genreFilter, sortMode]);
 
   return (
@@ -261,21 +323,49 @@ export default function TrackList({
                 <option value="title">Title</option><option value="artist">Artist</option><option value="duration">Duration</option><option value="recent">Recently added</option>
               </select>
               <label className="visually-hidden" htmlFor="library-filter-text">Filter tracks in library</label>
-              <input id="library-filter-text" type="search" value={filterText} onChange={(e) => setFilterText(e.target.value)} placeholder="Filter library…" className="library-filter-input" />
+              <input ref={filterInputRef} id="library-filter-text" type="search" value={filterText} onChange={(e) => setFilterText(e.target.value)} placeholder="Filter library…" className="library-filter-input" />
             </div>
-            {selectedIds.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2 w-full">
-                <span className="field-hint">{selectedIds.length} selected</span>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => onRemoveSaved?.(selectedIds)} disabled={!tracks.some((track) => selectedIds.includes(Number(track.master_track_id)) && isDbTrue(track.is_saved))}>Remove saved</button>
-                <select className="field" aria-label="Choose playlist for selected tracks" value={bulkPlaylistId} onChange={(event) => setBulkPlaylistId(event.target.value)}>
-                  <option value="">Choose playlist…</option>
-                  {playlists.map((playlist) => <option key={playlist.playlist_id} value={playlist.playlist_id}>{playlist.title}</option>)}
-                </select>
-                <button type="button" className="btn btn-primary btn-sm" disabled={!bulkPlaylistId} onClick={async () => { await onBatchAddToPlaylist?.(selectedIds, Number(bulkPlaylistId)); setSelectedIds([]); }}>Add selected</button>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedIds([])}>Clear selection</button>
-              </div>
-            )}
           </div>
+
+          {selectedIds.length > 0 && (
+            <div className="library-selection-bar" role="region" aria-label="Selected track actions">
+              <span className="field-hint library-selection-count">{selectedIds.length} selected</span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleBulkRemoveSaved}
+                disabled={bulkBusy || !tracks.some((track) => selectedIds.includes(Number(track.master_track_id)) && isDbTrue(track.is_saved))}
+              >
+                Remove saved
+              </button>
+              <select
+                className="field library-selection-select"
+                aria-label="Choose playlist for selected tracks"
+                value={bulkPlaylistId}
+                disabled={bulkBusy}
+                onChange={(event) => setBulkPlaylistId(event.target.value)}
+              >
+                <option value="">Choose playlist…</option>
+                {playlists.map((playlist) => <option key={playlist.playlist_id} value={playlist.playlist_id}>{playlist.title}</option>)}
+              </select>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={bulkBusy || !bulkPlaylistId}
+                onClick={handleBulkAddToPlaylist}
+              >
+                Add selected
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={bulkBusy}
+                onClick={clearSelectionAndFocus}
+              >
+                Clear selection
+              </button>
+            </div>
+          )}
 
           {fixtureCatalog && (
             <p className="fixture-note">
@@ -293,6 +383,7 @@ export default function TrackList({
                   onClick={() => {
                     setFilterMode('all');
                     setFilterText('');
+                    setGenreFilter('');
                   }}
                   className="btn btn-secondary btn-sm"
                 >
@@ -326,12 +417,21 @@ export default function TrackList({
                       <div className={`track-row ${isActive ? 'is-active' : ''}`}>
                         <div className="track-index-cell">
                           <input
+                            ref={(el) => {
+                              const id = Number(track.master_track_id);
+                              if (el) checkboxRefs.current[id] = el;
+                              else delete checkboxRefs.current[id];
+                            }}
                             type="checkbox"
                             aria-label={`Select ${track.title}`}
                             checked={selectedIds.includes(Number(track.master_track_id))}
-                            onChange={(event) => setSelectedIds((previous) => event.target.checked
-                              ? [...new Set([...previous, Number(track.master_track_id)])]
-                              : previous.filter((id) => id !== Number(track.master_track_id)))}
+                            onChange={(event) => {
+                              const id = Number(track.master_track_id);
+                              lastToggledIdRef.current = id;
+                              setSelectedIds((previous) => event.target.checked
+                                ? [...new Set([...previous, id])]
+                                : previous.filter((item) => item !== id));
+                            }}
                           />
                           {isActive ? (
                             <SignalBars />

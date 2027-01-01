@@ -1,21 +1,28 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useReducedMotion } from 'motion/react';
 import { MoreIcon } from './Icons';
 import { isTopOverlay, registerOverlay } from '../../lib/overlayStack';
+import { computeContextMenuPlacement } from '../../lib/contextMenuPosition';
 
 const VIEWPORT_MARGIN = 8;
 
 export default function ContextMenu({ label, items, align = 'right' }) {
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState(null);
+  const [entering, setEntering] = useState(false);
   const rootRef = useRef(null);
   const triggerRef = useRef(null);
   const menuRef = useRef(null);
+  const hasEnteredRef = useRef(false);
   const overlayId = useId();
+  const reduceMotion = useReducedMotion();
 
   useLayoutEffect(() => {
     if (!open) {
       setCoords(null);
+      setEntering(false);
+      hasEnteredRef.current = false;
       return undefined;
     }
 
@@ -25,44 +32,49 @@ export default function ContextMenu({ label, items, align = 'right' }) {
       if (!trigger || !menu) return;
 
       const tRect = trigger.getBoundingClientRect();
-      const vw = document.documentElement.clientWidth;
-      const vh = document.documentElement.clientHeight;
-      const maxWidth = Math.max(160, vw - VIEWPORT_MARGIN * 2);
-
+      const vw = window.visualViewport?.width || document.documentElement.clientWidth;
+      const vh = window.visualViewport?.height || document.documentElement.clientHeight;
       const mRect = menu.getBoundingClientRect();
-      const menuWidth = Math.min(Math.max(mRect.width || 200, 176), maxWidth);
-      const naturalHeight = mRect.height || 200;
 
-      const roomBelow = Math.max(vh - tRect.bottom - VIEWPORT_MARGIN - 4, 0);
-      const roomAbove = Math.max(tRect.top - VIEWPORT_MARGIN - 4, 0);
-      const openUp = naturalHeight > roomBelow && roomAbove > roomBelow;
-      const availableHeight = Math.max(88, openUp ? roomAbove : roomBelow);
-      const clampedHeight = Math.min(naturalHeight, availableHeight);
-
-      let left = align === 'left' ? tRect.left : tRect.right - menuWidth;
-      left = Math.min(Math.max(VIEWPORT_MARGIN, left), Math.max(VIEWPORT_MARGIN, vw - menuWidth - VIEWPORT_MARGIN));
-
-      let top = openUp ? tRect.top - clampedHeight - 4 : tRect.bottom + 4;
-      top = Math.min(Math.max(VIEWPORT_MARGIN, top), Math.max(VIEWPORT_MARGIN, vh - clampedHeight - VIEWPORT_MARGIN));
-
-      setCoords({
-        top: Math.round(top),
-        left: Math.round(left),
-        maxHeight: naturalHeight > availableHeight ? Math.round(availableHeight) : null,
-        maxWidth: Math.round(maxWidth),
+      const placement = computeContextMenuPlacement({
+        triggerRect: tRect,
+        menuWidth: menu.offsetWidth || mRect.width || 200,
+        menuHeight: menu.offsetHeight || mRect.height || 200,
+        viewportWidth: vw,
+        viewportHeight: vh,
+        align,
+        margin: VIEWPORT_MARGIN,
+        gap: 4,
       });
+
+      setCoords(placement);
+      if (!hasEnteredRef.current) {
+        hasEnteredRef.current = true;
+        if (!reduceMotion) {
+          setEntering(true);
+        }
+      }
     }
 
     updatePlacement();
     const rafId = window.requestAnimationFrame(updatePlacement);
+    const visualViewport = window.visualViewport;
     window.addEventListener('resize', updatePlacement);
+    visualViewport?.addEventListener('resize', updatePlacement);
     document.addEventListener('scroll', updatePlacement, true);
     return () => {
       window.cancelAnimationFrame(rafId);
       window.removeEventListener('resize', updatePlacement);
+      visualViewport?.removeEventListener('resize', updatePlacement);
       document.removeEventListener('scroll', updatePlacement, true);
     };
-  }, [open, align, items.length]);
+  }, [open, align, items.length, reduceMotion]);
+
+  useEffect(() => {
+    if (!entering) return undefined;
+    const timer = window.setTimeout(() => setEntering(false), 110);
+    return () => window.clearTimeout(timer);
+  }, [entering]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -116,10 +128,12 @@ export default function ContextMenu({ label, items, align = 'right' }) {
       }
     }
 
+    document.addEventListener('pointerdown', handleOutside);
     document.addEventListener('mousedown', handleOutside);
     document.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.cancelAnimationFrame(focusTimer);
+      document.removeEventListener('pointerdown', handleOutside);
       document.removeEventListener('mousedown', handleOutside);
       document.removeEventListener('keydown', handleKeyDown, true);
       unregister();
@@ -151,16 +165,18 @@ export default function ContextMenu({ label, items, align = 'right' }) {
           ref={menuRef}
           role="menu"
           aria-label={label}
-          className="context-menu is-portaled"
+          className={`context-menu is-portaled ${entering && !reduceMotion ? 'is-entering' : ''}`.trim()}
           style={{
             position: 'fixed',
             top: coords ? `${coords.top}px` : '-9999px',
             left: coords ? `${coords.left}px` : '-9999px',
             zIndex: 120,
             visibility: coords ? 'visible' : 'hidden',
+            transformOrigin: coords ? coords.transformOrigin : undefined,
             maxWidth: coords ? `${coords.maxWidth}px` : undefined,
             ...(coords?.maxHeight ? { maxHeight: `${coords.maxHeight}px`, overflowY: 'auto' } : {}),
           }}
+          onPointerDown={(event) => event.stopPropagation()}
           onMouseDown={(event) => event.stopPropagation()}
           onClick={(event) => event.stopPropagation()}
         >

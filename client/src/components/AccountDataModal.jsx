@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { deleteAccount, deleteImportedAccountData, deleteImportedListeningHistory, disconnectProvider, fetchMyConnections } from '../api';
 import { formatCount } from '../lib/format';
+import HoldToConfirm from './ui/HoldToConfirm';
 
 export function RemoveListeningHistory({ token, fixedScope, disabled, onRemoved, onBusyChange }) {
   const [scope, setScope] = useState('all');
@@ -74,18 +75,25 @@ export default function AccountDataPanel({ token, onDeleted }) {
   const [connections, setConnections] = useState([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState('');
+  const [confirmingPlatform, setConfirmingPlatform] = useState('');
   const [clearPrompt, setClearPrompt] = useState(false);
   const [clearConfirmed, setClearConfirmed] = useState(false);
   const [deletePhrase, setDeletePhrase] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const disconnectTriggerRefs = useRef({});
+  const pendingFocusPlatformRef = useRef('');
 
   async function loadConnections() {
     if (!token) return;
     setLoading(true);
     try {
       const data = await fetchMyConnections(token);
-      setConnections(data.connections || []);
+      const next = data.connections || [];
+      setConnections(next);
+      setConfirmingPlatform((prev) => (
+        prev && next.some((connection) => connection.platform_name === prev) ? prev : ''
+      ));
     } catch (err) {
       setError(err.message || 'Connected accounts could not be loaded.');
     } finally {
@@ -96,17 +104,33 @@ export default function AccountDataPanel({ token, onDeleted }) {
   useEffect(() => {
     setError('');
     setNotice('');
+    setConfirmingPlatform('');
     setClearPrompt(false);
     setClearConfirmed(false);
     setDeletePhrase('');
     loadConnections();
   }, [token]);
 
+  useEffect(() => {
+    if (confirmingPlatform || !pendingFocusPlatformRef.current) return;
+    const platform = pendingFocusPlatformRef.current;
+    pendingFocusPlatformRef.current = '';
+    window.requestAnimationFrame(() => {
+      disconnectTriggerRefs.current[platform]?.focus?.();
+    });
+  }, [confirmingPlatform]);
+
+  function dismissDisconnectConfirm(platform) {
+    pendingFocusPlatformRef.current = platform;
+    setConfirmingPlatform('');
+  }
+
   async function handleDisconnect(platform) {
     setBusy(platform);
     setError('');
     try {
       await disconnectProvider(platform, token);
+      setConfirmingPlatform('');
       setNotice(`${platform} disconnected. Imported tracks remain in your OmniStream library.`);
       await loadConnections();
     } catch (err) {
@@ -151,14 +175,51 @@ export default function AccountDataPanel({ token, onDeleted }) {
           <p className="field-hint">Disconnecting removes the saved provider credentials from OmniStream. It does not remove imported tracks.</p>
           {loading && <p className="field-hint">Loading connections…</p>}
           {!loading && connections.length === 0 && <p className="field-hint">No providers are connected.</p>}
-          {connections.map((connection) => (
-            <div key={connection.platform_name} className="flex items-center justify-between gap-2 py-2">
-              <span>{connection.platform_name}</span>
-              <button type="button" className="btn btn-secondary btn-sm" disabled={Boolean(busy)} onClick={() => handleDisconnect(connection.platform_name)}>
-                {busy === connection.platform_name ? 'Disconnecting…' : 'Disconnect'}
-              </button>
-            </div>
-          ))}
+          {connections.map((connection) => {
+            const platform = connection.platform_name;
+            const isConfirming = confirmingPlatform === platform;
+            return (
+              <div key={platform} className="provider-connection-row py-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span>{platform}</span>
+                  {!isConfirming && (
+                    <button
+                      ref={(el) => {
+                        if (el) disconnectTriggerRefs.current[platform] = el;
+                        else delete disconnectTriggerRefs.current[platform];
+                      }}
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={Boolean(busy)}
+                      onClick={() => {
+                        setError('');
+                        setConfirmingPlatform(platform);
+                      }}
+                    >
+                      Disconnect
+                    </button>
+                  )}
+                </div>
+                {isConfirming && (
+                  <div className="mt-2">
+                    <HoldToConfirm
+                      holdLabel={`Hold to disconnect ${platform}`}
+                      holdingLabel={`Keep holding to disconnect ${platform}…`}
+                      confirmingLabel="Disconnecting…"
+                      explicitLabel="Confirm without holding"
+                      cancelLabel="Cancel"
+                      disabled={Boolean(busy && busy !== platform)}
+                      confirming={busy === platform}
+                      resetKey={`${token || ''}:${platform}`}
+                      autoFocusHold
+                      onConfirm={() => handleDisconnect(platform)}
+                      onDismiss={() => dismissDisconnectConfirm(platform)}
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </section>
 
         <section className="result-panel">

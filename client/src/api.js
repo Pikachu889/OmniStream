@@ -1,3 +1,5 @@
+import { isSpotifyHistoryImportResult } from './lib/formValidation';
+
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
 export function resolveApiUrl(path) {
@@ -891,7 +893,18 @@ export async function importSpotifyExtendedHistory(file, token, { signal, onProg
       const total = event.lengthComputable && event.total > 0 ? event.total : file.size || 0;
       const loaded = Math.max(0, event.loaded || 0);
       const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
-      onProgress({ loaded, total, percent, lengthComputable: event.lengthComputable });
+      onProgress({ loaded, total, percent, lengthComputable: event.lengthComputable, phase: 'uploading' });
+    };
+
+    xhr.upload.onload = () => {
+      if (typeof onProgress !== 'function') return;
+      onProgress({
+        loaded: file.size || 0,
+        total: file.size || 0,
+        percent: 100,
+        lengthComputable: true,
+        phase: 'processing',
+      });
     };
 
     xhr.onload = () => {
@@ -902,16 +915,20 @@ export async function importSpotifyExtendedHistory(file, token, { signal, onProg
         data = {};
       }
       if (xhr.status >= 200 && xhr.status < 300) {
-        if (typeof onProgress === 'function') {
-          onProgress({ loaded: file.size || 0, total: file.size || 0, percent: 100, lengthComputable: true });
+        if (!isSpotifyHistoryImportResult(data)) {
+          const err = new Error('The server did not return a valid import summary. The import status could not be confirmed.');
+          err.status = xhr.status;
+          err.code = 'INVALID_IMPORT_RESPONSE';
+          fail(err);
+          return;
         }
         succeed(data);
         return;
       }
-      const err = new Error(data.error || data.error_message || `Import failed (${xhr.status})`);
+      const err = new Error(data?.error || data?.error_message || `Import failed (${xhr.status})`);
       err.status = xhr.status;
       err.payload = data;
-      err.code = data.code || '';
+      err.code = data?.code || '';
       fail(err);
     };
 

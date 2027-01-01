@@ -79,6 +79,8 @@
   white-space: nowrap;
 }
 .profile-tab {
+  position: relative;
+  z-index: 1;
   flex: 0 0 auto;
   min-height: 2.5rem;
   padding: 0.55rem 0.8rem;
@@ -88,6 +90,23 @@
   color: var(--color-muted);
   font-size: 0.8rem;
   font-weight: 700;
+}
+.profile-tabs.has-traveling-indicator .profile-tab[aria-current="page"] {
+  border-bottom-color: transparent;
+}
+.profile-tab-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 6px 6px 0 0;
+  background: color-mix(in srgb, var(--color-signal) 10%, transparent);
+  border-bottom: 2px solid var(--color-signal);
+  pointer-events: none;
+  will-change: transform, width;
+}
+.profile-tab-indicator.is-animating {
+  transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1), width 170ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .profile-tab:focus-visible {
   outline-offset: -2px;
@@ -186,8 +205,15 @@
   border-color: var(--color-signal);
   background: var(--color-raised);
 }
+.listening-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
 .listening-progress {
   width: min(100%, 27rem);
+  height: 0.45rem;
+  border-radius: 999px;
   accent-color: var(--color-signal);
 }
 .milestone-level-card,
@@ -328,6 +354,87 @@
 }
 .profile-tab[aria-current="page"] {
   border-bottom-color: var(--color-signal);
+}
+.spotify-switch-row {
+  align-items: center;
+  cursor: pointer;
+}
+.switch-control {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  width: 2.35rem;
+  height: 1.35rem;
+}
+.switch-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+  z-index: 2;
+}
+.switch-input:disabled {
+  cursor: not-allowed;
+}
+.switch-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 2.35rem;
+  height: 1.35rem;
+  padding: 0.15rem;
+  border-radius: 999px;
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-raised);
+  transition: background-color 145ms ease, border-color 145ms ease;
+}
+.switch-track.is-checked {
+  background: color-mix(in srgb, var(--color-signal) 26%, var(--color-ink-deep));
+  border-color: var(--color-signal);
+}
+.switch-track.is-disabled {
+  opacity: 0.5;
+}
+.switch-input:focus-visible + .switch-track {
+  outline: 2px solid var(--color-signal);
+  outline-offset: 2px;
+}
+.switch-thumb {
+  display: block;
+  width: 0.95rem;
+  height: 0.95rem;
+  border-radius: 999px;
+  background: var(--color-secondary);
+  transform: translateX(0);
+  transition: transform 145ms cubic-bezier(0.22, 1, 0.36, 1), background-color 145ms ease;
+}
+.switch-track.is-checked .switch-thumb {
+  background: var(--color-signal);
+  transform: translateX(1rem);
+}
+.switch-thumb.is-squashing {
+  animation: switch-thumb-squash 145ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes switch-thumb-squash {
+  0% {
+    transform: translateX(var(--switch-x, 0)) scaleX(1) scaleY(1);
+  }
+  45% {
+    transform: translateX(0.5rem) scaleX(1.18) scaleY(0.88);
+  }
+  100% {
+    transform: translateX(var(--switch-x, 0)) scaleX(1) scaleY(1);
+  }
+}
+.switch-track.is-checked .switch-thumb {
+  --switch-x: 1rem;
+}
+.switch-track:not(.is-checked) .switch-thumb {
+  --switch-x: 0;
 }
 .profile-section {
   display: flex;

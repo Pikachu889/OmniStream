@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useReducedMotion } from 'motion/react';
 import { fetchCharts } from '../api';
 import { isSafeHttpsUrl } from './SongCreditsDialog';
 import ProviderMark, { providerLabel } from './ui/ProviderMark';
 import TrackArtwork from './ui/TrackArtwork';
 import ContextMenu from './ui/ContextMenu';
 import LikeButton from './ui/LikeButton';
-import SignalLoader from './ui/SignalLoader';
 import TrackStatsBadge from './ui/TrackStatsBadge';
 import {
   AlertIcon,
@@ -132,6 +132,38 @@ function adaptChartTrack(track, provider, contextGrant = '') {
   };
 }
 
+function ChartsSkeleton() {
+  return (
+    <div className="charts-grid" aria-hidden="true">
+      {[0, 1].map((panelIdx) => (
+        <div key={panelIdx} className="chart-panel chart-panel-skeleton">
+          <div className="chart-panel-head">
+            <div className="min-w-0 flex-1 flex flex-col gap-2">
+              <span className="skeleton skeleton-line" style={{ width: '40%', height: '0.7rem' }} />
+              <span className="skeleton skeleton-line" style={{ width: '68%', height: '1rem' }} />
+              <span className="skeleton skeleton-line" style={{ width: '52%' }} />
+            </div>
+            <span className="skeleton" style={{ width: '4.25rem', height: '1.9rem', borderRadius: '999px' }} />
+          </div>
+          <div className="chart-list">
+            {[0, 1, 2, 3, 4, 5].map((rowIdx) => (
+              <div key={rowIdx} className="chart-row">
+                <span className="skeleton" style={{ width: '1.4rem', height: '0.85rem', justifySelf: 'center' }} />
+                <span className="skeleton" style={{ width: '40px', height: '40px', borderRadius: '6px' }} />
+                <div className="min-w-0 flex flex-col gap-1.5">
+                  <span className="skeleton skeleton-line" style={{ width: `${58 + (rowIdx % 3) * 11}%`, height: '0.72rem' }} />
+                  <span className="skeleton skeleton-line" style={{ width: `${38 + (rowIdx % 2) * 14}%` }} />
+                </div>
+                <span className="skeleton" style={{ width: '2.5rem', height: '1.5rem', borderRadius: '999px' }} />
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export default function ChartsView({
   authToken = '',
   activeTrackKey = '',
@@ -144,6 +176,7 @@ export default function ChartsView({
   onRequireAuth,
   onLikeError,
 }) {
+  const reduceMotion = useReducedMotion();
   const [region, setRegion] = useState('US');
   const [timeframe, setTimeframe] = useState('current');
   const [data, setData] = useState(null);
@@ -151,6 +184,7 @@ export default function ChartsView({
   const [error, setError] = useState('');
   const abortRef = useRef(null);
   const reqSeqRef = useRef(0);
+  const hadLoadingRef = useRef(false);
 
   const loadCharts = useCallback(async (nextRegion, nextTimeframe) => {
     abortRef.current?.abort();
@@ -158,6 +192,7 @@ export default function ChartsView({
     abortRef.current = controller;
     const seq = ++reqSeqRef.current;
 
+    hadLoadingRef.current = true;
     setLoading(true);
     setError('');
     try {
@@ -277,9 +312,12 @@ export default function ChartsView({
       </header>
 
       {loading && (
-        <div className="state-block" role="status" aria-live="polite">
-          <SignalLoader label={`Loading ${REGION_LABELS[region] || region} charts…`} />
-        </div>
+        <>
+          <p className="visually-hidden" role="status" aria-live="polite">
+            Loading {REGION_LABELS[region] || region} charts…
+          </p>
+          <ChartsSkeleton />
+        </>
       )}
 
       {!loading && error && (
@@ -307,7 +345,10 @@ export default function ChartsView({
       )}
 
       {!loading && !error && panels.length > 0 && (
-        <div className="charts-grid">
+        <div
+          key={`${region}:${timeframe}`}
+          className={`charts-grid${hadLoadingRef.current && !reduceMotion ? ' is-ready-fade' : ''}`}
+        >
           {panels.map((panel, panelIdx) => {
             const meta = STATUS_META[panel.status] || { label: panel.status || 'Unknown', tone: 'badge-muted' };
             const items = Array.isArray(panel.items) ? panel.items : [];

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useReducedMotion } from 'motion/react';
 import {
   AlertIcon,
   CloseIcon,
@@ -10,8 +11,11 @@ import {
   SidebarIcon,
 } from './ui/Icons';
 import TrackArtwork from './ui/TrackArtwork';
+import BlendAvatarStack from './ui/BlendAvatarStack';
 import { FOCUSABLE, formatCount, playlistTypeLabel } from '../lib/format';
 import { useLikesCount } from '../lib/likes';
+import { normalizeBlendMembers } from '../lib/blendMembers';
+import { measureIndicatorRect, shouldAnimateIndicator } from '../lib/travelingIndicator';
 
 const TYPE_FILTERS = [
   { key: 'all', label: 'All' },
@@ -58,9 +62,17 @@ export default function LibrarySidebar({
   onImport,
 }) {
   const [typeFilter, setTypeFilter] = useState('all');
+  const [filterIndicator, setFilterIndicator] = useState(null);
+  const [animateFilterIndicator, setAnimateFilterIndicator] = useState(false);
+  const reduceMotion = useReducedMotion();
   const { count: likesCount, loaded: likesLoaded } = useLikesCount();
   const closeBtnRef = useRef(null);
   const sidebarRef = useRef(null);
+  const filtersContainerRef = useRef(null);
+  const filterBtnRefs = useRef({});
+  const lastFilterKeyRef = useRef(null);
+  const filterMeasuredRef = useRef(false);
+  const filterReasonRef = useRef('mount');
 
   const isDrawerMode = isTablet || isMobile;
   const isModalDrawer = isDrawerMode && drawerOpen;
@@ -104,6 +116,56 @@ export default function LibrarySidebar({
     if (typeFilter === 'all') return playlists;
     return playlists.filter((pl) => pl.playlist_type === typeFilter);
   }, [playlists, typeFilter]);
+
+  const showFilters = showExpandedContent && playlists.length > 0;
+
+  useLayoutEffect(() => {
+    if (!showFilters || reduceMotion) {
+      setFilterIndicator(null);
+      setAnimateFilterIndicator(false);
+      filterMeasuredRef.current = false;
+      lastFilterKeyRef.current = null;
+      return undefined;
+    }
+
+    const container = filtersContainerRef.current;
+    const measure = (reason) => {
+      const activeEl = filterBtnRefs.current[typeFilter];
+      const rect = measureIndicatorRect(container, activeEl);
+      if (!rect) {
+        setFilterIndicator(null);
+        setAnimateFilterIndicator(false);
+        return;
+      }
+      const shouldAnim = shouldAnimateIndicator({
+        prevKey: lastFilterKeyRef.current,
+        nextKey: typeFilter,
+        hasMeasured: filterMeasuredRef.current,
+        reduceMotion,
+        reason,
+      });
+      filterMeasuredRef.current = true;
+      lastFilterKeyRef.current = typeFilter;
+      setAnimateFilterIndicator(shouldAnim);
+      setFilterIndicator(rect);
+    };
+
+    const activeReason = filterReasonRef.current;
+    filterReasonRef.current = 'layout';
+    measure(activeReason);
+
+    const handleResize = () => measure('resize');
+    window.addEventListener('resize', handleResize);
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined' && container) {
+      ro = new ResizeObserver(() => measure('resize'));
+      ro.observe(container);
+    }
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      ro?.disconnect();
+    };
+  }, [showFilters, typeFilter, drawerOpen, reduceMotion]);
 
   return (
     <>
@@ -223,15 +285,36 @@ export default function LibrarySidebar({
           </div>
         )}
 
-        {showExpandedContent && playlists.length > 0 && (
-          <div className="sidebar-filters">
+        {showFilters && (
+          <div
+            ref={filtersContainerRef}
+            className={`sidebar-filters${filterIndicator && !reduceMotion ? ' has-traveling-indicator' : ''}`}
+          >
+            {filterIndicator && !reduceMotion && (
+              <span
+                className={`traveling-pill-bg${animateFilterIndicator ? ' is-animating' : ''}`}
+                aria-hidden="true"
+                style={{
+                  transform: `translate3d(${filterIndicator.left}px, ${filterIndicator.top}px, 0)`,
+                  width: `${filterIndicator.width}px`,
+                  height: `${filterIndicator.height}px`,
+                }}
+              />
+            )}
             {TYPE_FILTERS.map((f) => (
               <button
                 key={f.key}
+                ref={(el) => {
+                  if (el) filterBtnRefs.current[f.key] = el;
+                  else delete filterBtnRefs.current[f.key];
+                }}
                 type="button"
                 className="chip"
                 aria-pressed={typeFilter === f.key}
-                onClick={() => setTypeFilter(f.key)}
+                onClick={() => {
+                  filterReasonRef.current = 'selection';
+                  setTypeFilter(f.key);
+                }}
               >
                 {f.label}
               </button>
@@ -373,29 +456,45 @@ export default function LibrarySidebar({
               {filteredPlaylists.map((pl) => {
                 const isCurrent =
                   activeView === 'playlist' && String(selectedPlaylistId) === String(pl.playlist_id);
+                const isBlend = pl.playlist_type === 'Blend';
+                const blendInfo = isBlend ? normalizeBlendMembers(pl, { maxVisible: isRailMode ? 2 : 3 }) : null;
+                const hasBlendMembers = Boolean(blendInfo && blendInfo.members.length > 0);
+                const memberSuffix = hasBlendMembers ? ` · ${blendInfo.accessibleLabel}` : '';
+                const baseLabel = `${pl.title}, ${formatCount(pl.track_count)} track${Number(pl.track_count) === 1 ? '' : 's'}${memberSuffix}`;
+                const baseTitle = `${pl.title} · ${formatCount(pl.track_count)} tracks${memberSuffix}`;
                 return (
                   <button
                     key={pl.playlist_id}
                     type="button"
-                    className="sidebar-pl-row"
-                    aria-label={`${pl.title}, ${formatCount(pl.track_count)} track${Number(pl.track_count) === 1 ? '' : 's'}`}
+                    className={`sidebar-pl-row${hasBlendMembers ? ' is-blend-row' : ''}`}
+                    aria-label={baseLabel}
                     aria-current={isCurrent ? 'page' : undefined}
-                    title={`${pl.title} · ${formatCount(pl.track_count)} tracks`}
+                    title={baseTitle}
                     onClick={() => {
                       onSelectPlaylist(pl.playlist_id);
                       onCloseDrawer?.();
                     }}
                   >
-                    <TrackArtwork
-                      src={pl.cover_art_url}
-                      title={pl.title}
-                      artists={pl.owner_username || pl.playlist_type}
-                      size={42}
-                      active={isCurrent}
-                    />
+                    <span className="sidebar-pl-art-wrap">
+                      <TrackArtwork
+                        src={pl.cover_art_url}
+                        title={pl.title}
+                        artists={pl.owner_username || pl.playlist_type}
+                        size={42}
+                        active={isCurrent}
+                      />
+                      {hasBlendMembers && isRailMode && (
+                        <BlendAvatarStack playlist={pl} rail maxVisible={2} />
+                      )}
+                    </span>
                     {showExpandedContent && (
                       <span className="sidebar-pl-text min-w-0 flex-1">
-                        <span className="sidebar-pl-title">{pl.title}</span>
+                        <span className="sidebar-pl-title-row">
+                          <span className="sidebar-pl-title">{pl.title}</span>
+                          {hasBlendMembers && (
+                            <BlendAvatarStack playlist={pl} maxVisible={3} />
+                          )}
+                        </span>
                         <span className="sidebar-pl-meta">
                           {playlistTypeLabel(pl)} · {formatCount(pl.track_count)} track
                           {Number(pl.track_count) === 1 ? '' : 's'}

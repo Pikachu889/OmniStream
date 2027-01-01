@@ -17,6 +17,7 @@ import { displayArtists, formatDuration } from '../lib/format';
 import { getTrackKey } from '../lib/queue';
 import { deriveSourceDropdownOptions } from '../lib/sourceDiscovery';
 import { resolveUnifiedPlaybackStatus } from '../lib/playbackStateMachine';
+import { computeQueueDragTilt } from '../lib/queueDragTilt';
 
 const SOURCE_PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload'];
 const ROW_TRANSITION = {
@@ -108,13 +109,28 @@ export default function NowPlayingPanel({
   onLikeError,
 }) {
   const [notesOpen, setNotesOpen] = useState(false);
-  const [dragState, setDragState] = useState(null); // { fromIdx, overIdx, pointerId, offsetY, startY }
+  const [dragState, setDragState] = useState(null); // { fromIdx, overIdx, pointerId, offsetY, startY, pointerType }
+  const [dragTiltDeg, setDragTiltDeg] = useState(0);
   const [keyboardGrabIdx, setKeyboardGrabIdx] = useState(-1);
   const [localAnnouncement, setLocalAnnouncement] = useState('');
   const queueListRef = useRef(null);
+  const handleRefs = useRef({});
+  const reorderingFocusUidRef = useRef(null);
+  const lastDragSampleRef = useRef({ y: 0, t: 0 });
+  const dragTiltRef = useRef(0);
+  const tiltDecayTimerRef = useRef(0);
   const reduceMotion = useReducedMotion();
   const dragStateRef = useRef(null);
   dragStateRef.current = dragState;
+
+  const clearDragTilt = () => {
+    if (tiltDecayTimerRef.current) {
+      window.clearTimeout(tiltDecayTimerRef.current);
+      tiltDecayTimerRef.current = 0;
+    }
+    dragTiltRef.current = 0;
+    setDragTiltDeg(0);
+  };
 
   const isClosed = mode === 'closed' && !expanded;
   const showNowPlaying = mode === 'now-playing' || expanded;
@@ -127,11 +143,30 @@ export default function NowPlayingPanel({
   };
 
   useEffect(() => {
+    if (!showQueue || queue.length <= 1) {
+      setDragState(null);
+      clearDragTilt();
+      setKeyboardGrabIdx(-1);
+      reorderingFocusUidRef.current = null;
+    }
+  }, [showQueue, queue.length]);
+
+  useEffect(() => {
+    if (reduceMotion) clearDragTilt();
+  }, [reduceMotion]);
+
+  useEffect(() => () => {
+    clearDragTilt();
+    reorderingFocusUidRef.current = null;
+  }, []);
+
+  useEffect(() => {
     if (!dragState) return undefined;
     function onKeyDown(e) {
       if (e.key === 'Escape') {
         e.preventDefault();
         setDragState(null);
+        clearDragTilt();
         announce('Reorder cancelled.');
       }
     }
@@ -161,10 +196,13 @@ export default function NowPlayingPanel({
       event.currentTarget.setPointerCapture?.(event.pointerId);
     } catch {}
     setKeyboardGrabIdx(-1);
+    clearDragTilt();
+    lastDragSampleRef.current = { y: event.clientY, t: performance.now() };
     setDragState({
       fromIdx: idx,
       overIdx: idx,
       pointerId: event.pointerId,
+      pointerType: event.pointerType || '',
       startY: event.clientY,
       offsetY: 0,
     });
@@ -174,6 +212,26 @@ export default function NowPlayingPanel({
     const active = dragStateRef.current;
     if (!active || active.pointerId !== event.pointerId) return;
     event.preventDefault();
+    const now = performance.now();
+    const prevSample = lastDragSampleRef.current;
+    const nextTilt = computeQueueDragTilt({
+      deltaY: event.clientY - prevSample.y,
+      deltaTimeMs: now - prevSample.t,
+      pointerType: event.pointerType || active.pointerType || '',
+      reduceMotion,
+      prevTiltDeg: dragTiltRef.current,
+    });
+    lastDragSampleRef.current = { y: event.clientY, t: now };
+    dragTiltRef.current = nextTilt;
+    setDragTiltDeg(nextTilt);
+    if (tiltDecayTimerRef.current) window.clearTimeout(tiltDecayTimerRef.current);
+    if (nextTilt !== 0) {
+      tiltDecayTimerRef.current = window.setTimeout(() => {
+        dragTiltRef.current = 0;
+        setDragTiltDeg(0);
+        tiltDecayTimerRef.current = 0;
+      }, 90);
+    }
     const overIdx = findDropIndex(event.clientY);
     setDragState((prev) => {
       if (!prev || prev.pointerId !== event.pointerId) return prev;
@@ -192,6 +250,7 @@ export default function NowPlayingPanel({
       event.currentTarget.releasePointerCapture?.(event.pointerId);
     } catch {}
     setDragState(null);
+    clearDragTilt();
     if (active.overIdx >= 0 && active.overIdx !== active.fromIdx) {
       const movedTitle = queue[active.fromIdx]?.track?.title || 'Track';
       onReorderQueue?.(active.fromIdx, active.overIdx);
@@ -206,28 +265,50 @@ export default function NowPlayingPanel({
       event.currentTarget.releasePointerCapture?.(event.pointerId);
     } catch {}
     setDragState(null);
+    clearDragTilt();
     announce('Reorder cancelled.');
   }
 
-  function moveRowBy(idx, delta) {
+  function restoreMovedHandleFocus(entryUid) {
+    if (entryUid == null) return;
+    reorderingFocusUidRef.current = entryUid;
+    window.requestAnimationFrame(() => {
+      const target = handleRefs.current[entryUid];
+      target?.focus?.();
+      window.requestAnimationFrame(() => {
+        if (reorderingFocusUidRef.current === entryUid) {
+          reorderingFocusUidRef.current = null;
+        }
+      });
+    });
+  }
+
+  function moveRowBy(idx, delta, { restoreFocus = false } = {}) {
     if (!onReorderQueue) return;
     const toIdx = idx + delta;
     if (toIdx < 0 || toIdx >= queue.length) return;
-    const movedTitle = queue[idx]?.track?.title || 'Track';
+    const movedEntry = queue[idx];
+    const movedTitle = movedEntry?.track?.title || 'Track';
+    if (restoreFocus && movedEntry?.uid != null) {
+      reorderingFocusUidRef.current = movedEntry.uid;
+    }
     onReorderQueue(idx, toIdx);
     announce(`Moved ${movedTitle} to position ${toIdx + 1} of ${queue.length}.`);
+    if (restoreFocus && movedEntry?.uid != null) {
+      restoreMovedHandleFocus(movedEntry.uid);
+    }
   }
 
   function handleHandleKeyDown(event, idx) {
     if (!onReorderQueue || queue.length <= 1) return;
     if (event.altKey && event.key === 'ArrowUp') {
       event.preventDefault();
-      moveRowBy(idx, -1);
+      moveRowBy(idx, -1, { restoreFocus: true });
       return;
     }
     if (event.altKey && event.key === 'ArrowDown') {
       event.preventDefault();
-      moveRowBy(idx, 1);
+      moveRowBy(idx, 1, { restoreFocus: true });
       return;
     }
     if (event.key === ' ' || event.key === 'Enter') {
@@ -244,11 +325,11 @@ export default function NowPlayingPanel({
     if (keyboardGrabIdx === idx) {
       if (event.key === 'ArrowUp' && idx > 0) {
         event.preventDefault();
-        moveRowBy(idx, -1);
+        moveRowBy(idx, -1, { restoreFocus: true });
         setKeyboardGrabIdx(idx - 1);
       } else if (event.key === 'ArrowDown' && idx < queue.length - 1) {
         event.preventDefault();
-        moveRowBy(idx, 1);
+        moveRowBy(idx, 1, { restoreFocus: true });
         setKeyboardGrabIdx(idx + 1);
       } else if (event.key === 'Escape') {
         event.preventDefault();
@@ -684,6 +765,10 @@ export default function NowPlayingPanel({
                     dragState && dragState.fromIdx !== idx && dragState.overIdx === idx && dragState.overIdx > dragState.fromIdx;
                   const isGrabbed = keyboardGrabIdx === idx;
 
+                  const rowTiltStyle = isDragging && !reduceMotion
+                    ? { '--queue-drag-tilt': `${dragTiltDeg.toFixed(2)}deg` }
+                    : undefined;
+
                   return (
                     <motion.li
                       layout={reduceMotion || isDragging ? false : 'position'}
@@ -697,8 +782,13 @@ export default function NowPlayingPanel({
                       }
                       className={`queue-row has-reorder ${isCurrent ? 'is-current' : ''} ${isDragging ? 'is-dragging' : ''} ${isDropTargetBefore ? 'drop-before' : ''} ${isDropTargetAfter ? 'drop-after' : ''} ${isGrabbed ? 'is-grabbed' : ''}`.trim()}
                     >
+                      <div className="queue-row-inner" style={rowTiltStyle}>
                       {onReorderQueue && (
                         <button
+                          ref={(el) => {
+                            if (el) handleRefs.current[entry.uid] = el;
+                            else delete handleRefs.current[entry.uid];
+                          }}
                           type="button"
                           className="queue-drag-handle"
                           aria-label={`Reorder ${item.title} (position ${idx + 1} of ${queue.length})`}
@@ -709,6 +799,11 @@ export default function NowPlayingPanel({
                           onPointerMove={handleDragPointerMove}
                           onPointerUp={handleDragPointerUp}
                           onPointerCancel={handleDragPointerCancel}
+                          onLostPointerCapture={handleDragPointerCancel}
+                          onBlur={() => {
+                            if (reorderingFocusUidRef.current === entry.uid) return;
+                            setKeyboardGrabIdx((prev) => (prev === idx ? -1 : prev));
+                          }}
                           onKeyDown={(e) => handleHandleKeyDown(e, idx)}
                         >
                           <GripIcon />
@@ -787,6 +882,7 @@ export default function NowPlayingPanel({
                         >
                           <TrashIcon width={13} height={13} />
                         </button>
+                      </div>
                       </div>
                     </motion.li>
                   );

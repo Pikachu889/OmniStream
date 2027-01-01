@@ -87,7 +87,7 @@ export default function Dialog({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.16, ease: 'easeOut' }}
+          transition={reduceMotion ? { duration: 0 } : { duration: 0.16, ease: 'easeOut' }}
           onMouseDown={(event) => {
             if (event.target === event.currentTarget) onClose?.();
           }}
@@ -100,10 +100,10 @@ export default function Dialog({
             aria-describedby={describedBy}
             tabIndex={-1}
             className={`dialog-panel ${wide ? 'dialog-panel-wide' : ''} ${className}`.trim()}
-            initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 10 }}
+            initial={reduceMotion ? { opacity: 1 } : { opacity: 0, y: 10 }}
             animate={reduceMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
-            exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 8 }}
-            transition={{ duration: reduceMotion ? 0.12 : 0.2, ease: [0.22, 1, 0.36, 1] }}
+            exit={reduceMotion ? { opacity: 1 } : { opacity: 0, y: 8 }}
+            transition={reduceMotion ? { duration: 0 } : { duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
           >
             {children}
           </motion.div>

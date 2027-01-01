@@ -1,9 +1,9 @@
 const db = require('../config/db');
 const { getSearchTrie, getSearchCatalogRows } = require('./dsaRegistry');
 const {
-  stripDiacritics,
   normalizeText,
   tokenOverlapRatio,
+  extractVersionTags,
   hasVersionMismatch,
 } = require('./trackMatcher');
 
@@ -14,16 +14,91 @@ const PROVIDER_TIE_ORDER = {
   Local_Upload: 4,
 };
 
+const MAX_QUERY_LENGTH = 100;
+const MAX_QUERY_TOKENS = 8;
+const MAX_CANDIDATE_TOKENS = 24;
+const MAX_SCANNED_CANDIDATES = 500;
+
+const LATIN_FOLD_MAP = {
+  ø: 'o',
+  ł: 'l',
+  đ: 'd',
+  ß: 'ss',
+  æ: 'ae',
+  œ: 'oe',
+};
+const LATIN_FOLD_RE = /[øłđßæœ]/g;
+const INTRA_WORD_APOSTROPHE_RE = /(?<=[\p{L}\p{N}\p{M}])['’](?=[\p{L}\p{N}\p{M}])/gu;
+const STANDALONE_FEAT_RE = /(?<![\p{L}\p{N}\p{M}])(?:feat\.?|ft\.?|featuring)(?![\p{L}\p{N}\p{M}])/gu;
+const NON_WORD_UNICODE_RE = /[^\p{L}\p{N}\p{M}]+/gu;
+const TRAILING_VERSION_RE = /\s+(?:live|in\s+concert|unplugged|remix|rmx|rework|bootleg|club\s+mix|dub\s+mix|karaoke|instrumental|acoustic|cover|sped\s+up|speed\s+up|nightcore|slowed(?:\s+and\s+reverb|\s+reverb)?|tribute|original\s+mix|radio\s+edit|remastered|remaster|extended\s+mix|demo|version|edit)\s*$/i;
+const DASH_SUFFIX_HINT_RE = /\b(?:live|in\s+concert|unplugged|remix|rmx|rework|bootleg|club\s+mix|dub\s+mix|karaoke|instrumental|acoustic|cover|sped[\s-]*up|speed[\s-]*up|nightcore|slowed|tribute|remaster(?:ed)?|radio\s+edit|original\s+mix|extended|bonus\s+track|version|edit|feat\.?|ft\.?|featuring)\b/i;
+
 function escapeSqlLike(value) {
   return String(value || '').replace(/[\\%_]/g, '\\$&');
 }
 
 function foldSearchText(value) {
   if (!value || typeof value !== 'string') return '';
-  return stripDiacritics(value)
+  return value
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .normalize('NFC')
     .toLowerCase()
+    .replace(LATIN_FOLD_RE, (ch) => LATIN_FOLD_MAP[ch] || ch)
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function normalizeSearchText(value) {
+  const folded = foldSearchText(value);
+  if (!folded) return '';
+  return folded
+    .replace(INTRA_WORD_APOSTROPHE_RE, '')
+    .replace(STANDALONE_FEAT_RE, 'feat')
+    .replace(NON_WORD_UNICODE_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractCoreSearchTokens(value, maxTokens = MAX_CANDIDATE_TOKENS) {
+  const normalized = normalizeSearchText(value);
+  if (!normalized) return [];
+  const cap = Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0
+    ? Math.floor(Number(maxTokens))
+    : MAX_CANDIDATE_TOKENS;
+  const rawTokens = normalized.split(' ').filter(Boolean);
+  if (rawTokens.length === 0) return [];
+  const core = rawTokens.filter((token) => token !== 'feat');
+  return (core.length > 0 ? core : rawTokens).slice(0, cap);
+}
+
+function getTokenMaxDistance(token) {
+  const len = String(token || '').length;
+  if (len <= 2) return 0;
+  if (len <= 5) return 1;
+  return 2;
+}
+
+function computeBaseTitle(rawTitle) {
+  if (!rawTitle || typeof rawTitle !== 'string') return '';
+  let text = rawTitle.replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').trim();
+  const dashMatch = text.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+  if (dashMatch && DASH_SUFFIX_HINT_RE.test(dashMatch[2])) {
+    text = dashMatch[1].trim();
+  }
+  const inlineFeat = text.match(/\s+(?:feat\.?|ft\.?|featuring)\s+.+$/i);
+  if (inlineFeat) {
+    text = text.slice(0, inlineFeat.index).trim();
+  }
+  let norm = normalizeSearchText(text);
+  let prev;
+  do {
+    prev = norm;
+    const stripped = norm.replace(TRAILING_VERSION_RE, '').trim();
+    if (stripped) norm = stripped;
+  } while (norm !== prev);
+  return norm;
 }
 
 function normalizeIsrc(value) {
@@ -139,21 +214,365 @@ function providerRank(provider) {
   return PROVIDER_TIE_ORDER[provider] || 99;
 }
 
-function computeMatchTier(query, track) {
-  const q = foldSearchText(query);
-  if (!q) return 5;
-  const normTitle = foldSearchText(track?.title);
-  const cleanTitle = normalizeText(track?.title);
-  const cleanQ = normalizeText(query);
-  const normArtists = foldSearchText(artistsToString(track?.artists));
-  const normAlbum = foldSearchText(track?.album_title);
+function matchTokenList(queryTokens, candidateTokens, candidateTags = null) {
+  if (!queryTokens.length || !candidateTokens.length) {
+    return { matched: false, distance: Infinity, allExact: false, usedFuzzy: false };
+  }
+  const totalBudget = Math.min(3, queryTokens.length + 1);
+  let totalDistance = 0;
+  let allExact = true;
+  let usedFuzzy = false;
 
-  if (normTitle === q || (cleanQ && cleanTitle === cleanQ)) return 0;
-  if (normTitle.startsWith(q) || (cleanQ && cleanTitle.startsWith(cleanQ))) return 1;
-  if (normArtists && (normArtists === q || normArtists.startsWith(q) || normArtists.includes(q))) return 2;
-  if (normAlbum && (normAlbum === q || normAlbum.startsWith(q) || normAlbum.includes(q))) return 3;
-  if (normTitle.includes(q) || (cleanQ && cleanTitle.includes(cleanQ))) return 4;
-  return 5;
+  for (const qToken of queryTokens) {
+    const maxDist = getTokenMaxDistance(qToken);
+    let bestDist = Infinity;
+    let bestIsExact = false;
+    let bestIsPrefix = false;
+
+    for (const cToken of candidateTokens) {
+      if (cToken === qToken) {
+        bestDist = 0;
+        bestIsExact = true;
+        bestIsPrefix = false;
+        break;
+      }
+      if (cToken.startsWith(qToken)) {
+        if (bestDist > 0 || (!bestIsExact && !bestIsPrefix)) {
+          bestDist = 0;
+          bestIsPrefix = true;
+        }
+        continue;
+      }
+      if (maxDist > 0 && bestDist > 0) {
+        const d = damerauLevenshtein(qToken, cToken, maxDist);
+        if (d <= maxDist && d < bestDist) {
+          bestDist = d;
+        }
+      }
+    }
+
+    if (bestDist > maxDist && candidateTags && candidateTags.size > 0) {
+      const qTokenTags = extractVersionTags(qToken);
+      if (qTokenTags.size > 0 && [...qTokenTags].every((tag) => candidateTags.has(tag))) {
+        bestDist = 0;
+        bestIsPrefix = true;
+      }
+    }
+
+    if (bestDist > maxDist) {
+      return { matched: false, distance: Infinity, allExact: false, usedFuzzy: false };
+    }
+
+    if (!bestIsExact) allExact = false;
+    if (bestDist > 0) {
+      usedFuzzy = true;
+      totalDistance += bestDist;
+      if (totalDistance > totalBudget) {
+        return { matched: false, distance: Infinity, allExact: false, usedFuzzy: false };
+      }
+    }
+  }
+
+  return {
+    matched: true,
+    distance: totalDistance,
+    allExact,
+    usedFuzzy,
+  };
+}
+
+function scoreLocalTrackMatch(query, track) {
+  const rawQuery = typeof query === 'string' ? query.trim() : '';
+  if (!rawQuery || rawQuery.length > MAX_QUERY_LENGTH) {
+    return { matched: false, tier: 99, distance: Infinity, exactRaw: false, versionMatch: false };
+  }
+
+  const foldedQuery = foldSearchText(rawQuery);
+  const normQuery = normalizeSearchText(rawQuery);
+  const queryCoreTokens = extractCoreSearchTokens(rawQuery, MAX_QUERY_TOKENS);
+  if (!foldedQuery || !normQuery || queryCoreTokens.length === 0) {
+    return { matched: false, tier: 99, distance: Infinity, exactRaw: false, versionMatch: false };
+  }
+
+  const queryCoreJoined = queryCoreTokens.join(' ');
+  const queryTags = extractVersionTags(rawQuery);
+  const queryHasVersion = queryTags.size > 0;
+
+  const rawTitle = String(track?.title || '').trim();
+  const foldedTitle = foldSearchText(rawTitle);
+  const normTitle = normalizeSearchText(rawTitle);
+  const titleCoreTokens = extractCoreSearchTokens(rawTitle, MAX_CANDIDATE_TOKENS);
+  const titleCoreJoined = titleCoreTokens.join(' ');
+  const baseTitle = computeBaseTitle(rawTitle);
+  const baseCoreTokens = extractCoreSearchTokens(baseTitle, MAX_CANDIDATE_TOKENS);
+  const baseCoreJoined = baseCoreTokens.join(' ');
+
+  const trackTags = extractVersionTags(rawTitle);
+  const trackHasVersion = trackTags.size > 0;
+
+  const exactRaw = Boolean(foldedTitle && foldedTitle === foldedQuery);
+  const allQueryTagsMatched = queryHasVersion
+    ? [...queryTags].every((tag) => trackTags.has(tag))
+    : false;
+  const exactTagSetMatch = allQueryTagsMatched && trackTags.size === queryTags.size;
+
+  const rawArtists = artistsToString(track?.artists);
+  const normArtists = normalizeSearchText(rawArtists);
+  const artistCoreTokens = extractCoreSearchTokens(rawArtists, MAX_CANDIDATE_TOKENS);
+
+  const rawAlbum = String(track?.album_title || '').trim();
+  const normAlbum = normalizeSearchText(rawAlbum);
+  const albumCoreTokens = extractCoreSearchTokens(rawAlbum, MAX_CANDIDATE_TOKENS);
+
+  const rawFilename = String(track?.original_filename || '').trim();
+  const normFilename = normalizeSearchText(rawFilename);
+  const filenameCoreTokens = extractCoreSearchTokens(rawFilename, MAX_CANDIDATE_TOKENS);
+
+  const combinedTokens = [
+    ...titleCoreTokens,
+    ...artistCoreTokens,
+    ...albumCoreTokens,
+    ...filenameCoreTokens,
+  ].slice(0, MAX_CANDIDATE_TOKENS);
+
+  const wholePhraseMaxDist = normQuery.length < 4
+    ? 0
+    : (normQuery.length >= 6 || queryCoreTokens.length >= 2 ? 2 : 1);
+
+  function checkWholePhrase(candidateNorm) {
+    if (!candidateNorm || wholePhraseMaxDist <= 0) return Infinity;
+    const d = damerauLevenshtein(normQuery, candidateNorm, wholePhraseMaxDist);
+    return d <= wholePhraseMaxDist ? d : Infinity;
+  }
+
+  const titleTokenMatch = matchTokenList(queryCoreTokens, titleCoreTokens, trackTags);
+  const artistTokenMatch = matchTokenList(queryCoreTokens, artistCoreTokens);
+  const albumTokenMatch = matchTokenList(queryCoreTokens, albumCoreTokens);
+  const combinedTokenMatch = matchTokenList(queryCoreTokens, combinedTokens, trackTags);
+
+  const titleExactNorm = Boolean(
+    normTitle && (normTitle === normQuery || (titleCoreJoined && titleCoreJoined === queryCoreJoined))
+  );
+  const titleBaseExact = Boolean(
+    baseTitle && (baseTitle === normQuery || (baseCoreJoined && baseCoreJoined === queryCoreJoined))
+  );
+  const titlePrefix = Boolean(
+    (foldedTitle && foldedTitle.startsWith(foldedQuery)) ||
+    (normTitle && normTitle.startsWith(normQuery)) ||
+    (titleCoreJoined && titleCoreJoined.startsWith(queryCoreJoined))
+  );
+
+  // Explicit version query (e.g., "Midnight Remix", "Midnight (Acoustic)", "Midnight Live")
+  if (queryHasVersion) {
+    if (allQueryTagsMatched) {
+      if (exactRaw && exactTagSetMatch) {
+        return { matched: true, tier: 0, distance: 0, exactRaw: true, versionMatch: true };
+      }
+      if (titleExactNorm && exactTagSetMatch) {
+        return { matched: true, tier: 1, distance: 0, exactRaw, versionMatch: true };
+      }
+      if ((titlePrefix || (titleTokenMatch.matched && !titleTokenMatch.usedFuzzy)) && exactTagSetMatch) {
+        return { matched: true, tier: 2, distance: 0, exactRaw, versionMatch: true };
+      }
+      if (exactRaw || titleExactNorm || titlePrefix || (titleTokenMatch.matched && !titleTokenMatch.usedFuzzy)) {
+        return { matched: true, tier: 3, distance: 0, exactRaw, versionMatch: true };
+      }
+      if (combinedTokenMatch.matched && !combinedTokenMatch.usedFuzzy) {
+        return { matched: true, tier: exactTagSetMatch ? 4 : 5, distance: 0, exactRaw, versionMatch: true };
+      }
+      const titleTypoDist = Math.min(
+        titleTokenMatch.matched ? titleTokenMatch.distance : Infinity,
+        checkWholePhrase(normTitle)
+      );
+      if (Number.isFinite(titleTypoDist)) {
+        return {
+          matched: true,
+          tier: exactTagSetMatch ? 6 : 7,
+          distance: titleTypoDist,
+          exactRaw: false,
+          versionMatch: true,
+        };
+      }
+      if (combinedTokenMatch.matched) {
+        return {
+          matched: true,
+          tier: exactTagSetMatch ? 8 : 9,
+          distance: combinedTokenMatch.distance,
+          exactRaw: false,
+          versionMatch: true,
+        };
+      }
+    }
+
+    if (combinedTokenMatch.matched && !combinedTokenMatch.usedFuzzy) {
+      return {
+        matched: true,
+        tier: trackHasVersion ? 15 : 14,
+        distance: 0,
+        exactRaw,
+        versionMatch: false,
+      };
+    }
+    const fallbackTitleDist = Math.min(
+      titleTokenMatch.matched ? titleTokenMatch.distance : Infinity,
+      checkWholePhrase(normTitle)
+    );
+    if (Number.isFinite(fallbackTitleDist)) {
+      return {
+        matched: true,
+        tier: trackHasVersion ? 17 : 16,
+        distance: fallbackTitleDist,
+        exactRaw: false,
+        versionMatch: false,
+      };
+    }
+    if (combinedTokenMatch.matched) {
+      return {
+        matched: true,
+        tier: trackHasVersion ? 19 : 18,
+        distance: combinedTokenMatch.distance,
+        exactRaw: false,
+        versionMatch: false,
+      };
+    }
+    return { matched: false, tier: 99, distance: Infinity, exactRaw: false, versionMatch: false };
+  }
+
+  // Plain query (no version tag)
+  if (exactRaw && !trackHasVersion) {
+    return { matched: true, tier: 0, distance: 0, exactRaw: true, versionMatch: true };
+  }
+  if (titleExactNorm && !trackHasVersion) {
+    return { matched: true, tier: 1, distance: 0, exactRaw, versionMatch: true };
+  }
+  if (titleBaseExact && !trackHasVersion) {
+    return { matched: true, tier: 2, distance: 0, exactRaw, versionMatch: true };
+  }
+  if (trackHasVersion && (exactRaw || titleExactNorm || titleBaseExact)) {
+    return { matched: true, tier: 3, distance: 0, exactRaw, versionMatch: false };
+  }
+  if (titlePrefix) {
+    return { matched: true, tier: trackHasVersion ? 5 : 4, distance: 0, exactRaw: false, versionMatch: !trackHasVersion };
+  }
+  if (
+    normArtists &&
+    (normArtists === normQuery ||
+      normArtists.startsWith(normQuery) ||
+      normArtists.includes(normQuery) ||
+      (artistTokenMatch.matched && !artistTokenMatch.usedFuzzy))
+  ) {
+    return { matched: true, tier: trackHasVersion ? 7 : 6, distance: 0, exactRaw: false, versionMatch: !trackHasVersion };
+  }
+  if (
+    normAlbum &&
+    (normAlbum === normQuery ||
+      normAlbum.startsWith(normQuery) ||
+      normAlbum.includes(normQuery) ||
+      (albumTokenMatch.matched && !albumTokenMatch.usedFuzzy))
+  ) {
+    return { matched: true, tier: trackHasVersion ? 9 : 8, distance: 0, exactRaw: false, versionMatch: !trackHasVersion };
+  }
+  if (
+    (normTitle && normTitle.includes(normQuery)) ||
+    (foldedTitle && foldedTitle.includes(foldedQuery)) ||
+    (normFilename && (normFilename.includes(normQuery) || foldSearchText(rawFilename).includes(foldedQuery))) ||
+    (titleTokenMatch.matched && !titleTokenMatch.usedFuzzy) ||
+    (combinedTokenMatch.matched && !combinedTokenMatch.usedFuzzy)
+  ) {
+    return { matched: true, tier: trackHasVersion ? 11 : 10, distance: 0, exactRaw: false, versionMatch: !trackHasVersion };
+  }
+  const titleTypoDist = Math.min(
+    titleTokenMatch.matched ? titleTokenMatch.distance : Infinity,
+    checkWholePhrase(normTitle),
+    checkWholePhrase(baseTitle)
+  );
+  if (Number.isFinite(titleTypoDist)) {
+    return {
+      matched: true,
+      tier: trackHasVersion ? 13 : 12,
+      distance: titleTypoDist,
+      exactRaw: false,
+      versionMatch: !trackHasVersion,
+    };
+  }
+  const otherTypoDist = Math.min(
+    artistTokenMatch.matched ? artistTokenMatch.distance : Infinity,
+    albumTokenMatch.matched ? albumTokenMatch.distance : Infinity,
+    combinedTokenMatch.matched ? combinedTokenMatch.distance : Infinity,
+    checkWholePhrase(normArtists),
+    checkWholePhrase(normAlbum),
+    checkWholePhrase(normFilename)
+  );
+  if (Number.isFinite(otherTypoDist)) {
+    return {
+      matched: true,
+      tier: trackHasVersion ? 15 : 14,
+      distance: otherTypoDist,
+      exactRaw: false,
+      versionMatch: !trackHasVersion,
+    };
+  }
+
+  return { matched: false, tier: 99, distance: Infinity, exactRaw: false, versionMatch: false };
+}
+
+function filterAndRankLocalTracks(query, candidates = [], limit) {
+  const rawQuery = typeof query === 'string' ? query.trim() : '';
+  if (!rawQuery || rawQuery.length > MAX_QUERY_LENGTH) return [];
+  if (!Array.isArray(candidates) || candidates.length === 0) return [];
+
+  const bounded = candidates.slice(0, MAX_SCANNED_CANDIDATES);
+  const safeLimit = limit === undefined
+    ? bounded.length
+    : Math.max(0, Math.min(Number(limit) || 0, MAX_SCANNED_CANDIDATES));
+  if (safeLimit === 0) return [];
+
+  const matched = [];
+  for (const track of bounded) {
+    if (!track || typeof track !== 'object') continue;
+    const score = scoreLocalTrackMatch(rawQuery, track);
+    if (!score.matched) continue;
+    matched.push({
+      track,
+      score,
+      isLocalUpload: Boolean(Number(track.is_local_upload)),
+      totalPlays: Number(track.total_plays) || 0,
+      masterTrackId: Number(track.master_track_id) || 0,
+    });
+  }
+
+  matched.sort((a, b) => {
+    if (a.score.tier !== b.score.tier) return a.score.tier - b.score.tier;
+    if (a.score.distance !== b.score.distance) return a.score.distance - b.score.distance;
+    if (a.isLocalUpload !== b.isLocalUpload) return b.isLocalUpload ? 1 : -1;
+    if (b.totalPlays !== a.totalPlays) return b.totalPlays - a.totalPlays;
+    if (a.masterTrackId !== b.masterTrackId) return a.masterTrackId - b.masterTrackId;
+    return String(a.track.title || '').localeCompare(String(b.track.title || ''));
+  });
+
+  return matched.slice(0, safeLimit).map(({ track, score }) => ({
+    ...track,
+    distance: score.distance,
+  }));
+}
+
+function computeMatchTier(query, track) {
+  const rawQuery = typeof query === 'string' ? query.trim() : '';
+  if (!rawQuery) return 25;
+  const scored = scoreLocalTrackMatch(rawQuery, track);
+  if (scored.matched) return scored.tier;
+
+  const queryTags = extractVersionTags(rawQuery);
+  const trackTags = extractVersionTags(track?.title);
+  if (queryTags.size > 0) {
+    const queryBase = computeBaseTitle(rawQuery);
+    const trackBase = computeBaseTitle(track?.title);
+    if (queryBase && trackBase && (trackBase === queryBase || trackBase.startsWith(queryBase))) {
+      return trackTags.size === 0 ? 20 : 22;
+    }
+    return trackTags.size === 0 ? 23 : 24;
+  }
+  return 25;
 }
 
 function sortSourcesStable(sources) {
@@ -383,6 +802,7 @@ function buildGroupedCatalogResults({
   const artistMap = new Map();
   const albumMap = new Map();
   const qFold = foldSearchText(query);
+  const qNorm = normalizeSearchText(query);
 
   for (const group of cleanGroups) {
     const track = group.track;
@@ -433,11 +853,13 @@ function buildGroupedCatalogResults({
 
   function nameRelevance(label) {
     const f = foldSearchText(label);
-    if (!qFold) return 3;
-    if (f === qFold) return 0;
-    if (f.startsWith(qFold)) return 1;
-    if (f.includes(qFold)) return 2;
-    return 3;
+    const n = normalizeSearchText(label);
+    if (!qFold && !qNorm) return 4;
+    if (qFold && f === qFold) return 0;
+    if (qNorm && n === qNorm) return 1;
+    if ((qFold && f.startsWith(qFold)) || (qNorm && n.startsWith(qNorm))) return 2;
+    if ((qFold && f.includes(qFold)) || (qNorm && n.includes(qNorm))) return 3;
+    return 4;
   }
 
   const artist_results = [...artistMap.values()]
@@ -489,14 +911,76 @@ function stripOwnerMetadata(metadata = {}) {
   return safe;
 }
 
+function scoreEntityTextMatch(rawQuery, label, kind) {
+  const foldedQuery = foldSearchText(rawQuery);
+  const normQuery = normalizeSearchText(rawQuery);
+  const queryCoreTokens = extractCoreSearchTokens(rawQuery, MAX_QUERY_TOKENS);
+  const foldedLabel = foldSearchText(label);
+  const normLabel = normalizeSearchText(label);
+  if (!foldedQuery || !normQuery || !foldedLabel || !normLabel) {
+    return { matched: false, score: 99, distance: Infinity };
+  }
+
+  const offset = kind === 'artist' ? 0.5 : 0.8;
+  const labelCoreTokens = extractCoreSearchTokens(label, MAX_CANDIDATE_TOKENS);
+  const queryCoreJoined = queryCoreTokens.join(' ');
+  const labelCoreJoined = labelCoreTokens.join(' ');
+
+  if (foldedLabel === foldedQuery) {
+    return { matched: true, score: offset, distance: 0 };
+  }
+  if (normLabel === normQuery || (labelCoreJoined && labelCoreJoined === queryCoreJoined)) {
+    return { matched: true, score: 1 + offset, distance: 0 };
+  }
+  if (
+    foldedLabel.startsWith(foldedQuery) ||
+    normLabel.startsWith(normQuery) ||
+    (labelCoreJoined && labelCoreJoined.startsWith(queryCoreJoined))
+  ) {
+    return { matched: true, score: 4 + offset, distance: 0 };
+  }
+
+  const tokenMatch = matchTokenList(queryCoreTokens, labelCoreTokens);
+  if (
+    foldedLabel.includes(foldedQuery) ||
+    normLabel.includes(normQuery) ||
+    (tokenMatch.matched && !tokenMatch.usedFuzzy)
+  ) {
+    return { matched: true, score: 8 + offset, distance: 0 };
+  }
+
+  const wholePhraseMaxDist = normQuery.length < 4
+    ? 0
+    : (normQuery.length >= 6 || queryCoreTokens.length >= 2 ? 2 : 1);
+  const phraseDist = wholePhraseMaxDist > 0
+    ? damerauLevenshtein(normQuery, normLabel, wholePhraseMaxDist)
+    : Infinity;
+  const bestDist = Math.min(
+    tokenMatch.matched ? tokenMatch.distance : Infinity,
+    phraseDist <= wholePhraseMaxDist ? phraseDist : Infinity
+  );
+  if (Number.isFinite(bestDist)) {
+    return { matched: true, score: 12 + offset + bestDist, distance: bestDist };
+  }
+  return { matched: false, score: 99, distance: Infinity };
+}
+
 async function getLocalSearchSuggestions({ query, limit = 8, userId = 0 }) {
   const rawQuery = typeof query === 'string' ? query.trim() : '';
   const safeLimit = Math.min(Math.max(Number(limit) || 8, 1), 20);
   if (!rawQuery) {
     return { query: '', suggestions: [], did_you_mean: null };
   }
+  if (rawQuery.length > MAX_QUERY_LENGTH) {
+    return { query: rawQuery.slice(0, MAX_QUERY_LENGTH), suggestions: [], did_you_mean: null };
+  }
 
   const foldedQuery = foldSearchText(rawQuery);
+  const normQuery = normalizeSearchText(rawQuery);
+  if (!foldedQuery || !normQuery) {
+    return { query: rawQuery, suggestions: [], did_you_mean: null };
+  }
+
   const trie = await getSearchTrie();
   const catalogRows = (await getSearchCatalogRows()).filter((row) => canSeeMetadata(row, userId));
 
@@ -532,35 +1016,41 @@ async function getLocalSearchSuggestions({ query, limit = 8, userId = 0 }) {
            )
          )
        GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name
-       ORDER BY mt.total_plays DESC, mt.master_track_id ASC
+       ORDER BY (mt.title = ?) DESC, mt.total_plays DESC, mt.master_track_id ASC
        LIMIT 30`,
-      [userId, likePattern, likePattern, likePattern]
+      [userId, likePattern, likePattern, likePattern, rawQuery]
     );
   } catch {
     dbTracks = [];
   }
 
-  // Merge visible catalog candidates (bounded to 500 for fast Damerau-Levenshtein)
+  // Reserve room for targeted SQL hits, then fill the bounded fuzzy scan from the catalog.
   const trackById = new Map();
-  for (const row of catalogRows.slice(0, 500)) {
+  for (const row of dbTracks || []) {
     if (row.master_track_id != null) {
       trackById.set(Number(row.master_track_id), stripOwnerMetadata(row));
     }
   }
-  for (const row of dbTracks || []) {
+  for (const row of catalogRows) {
+    if (trackById.size >= MAX_SCANNED_CANDIDATES) break;
     if (row.master_track_id != null && !trackById.has(Number(row.master_track_id))) {
       trackById.set(Number(row.master_track_id), stripOwnerMetadata(row));
     }
   }
 
-  const scored = [];
-  const seenKeys = new Set();
+  const scoredByKey = new Map();
 
   function addSuggestion(kind, title, trackObj, score, distance = 0) {
     const dedupKey = `${kind}:${foldSearchText(title)}:${trackObj?.master_track_id ?? ''}`;
-    if (seenKeys.has(dedupKey)) return;
-    seenKeys.add(dedupKey);
-    scored.push({
+    const existing = scoredByKey.get(dedupKey);
+    if (existing) {
+      if (score < existing._score || (score === existing._score && distance < existing._distance)) {
+        existing._score = score;
+        existing._distance = distance;
+      }
+      return;
+    }
+    scoredByKey.set(dedupKey, {
       kind,
       title,
       query: title,
@@ -570,16 +1060,21 @@ async function getLocalSearchSuggestions({ query, limit = 8, userId = 0 }) {
     });
   }
 
-  // 1. Trie prefix hits
-  for (const hit of trie.searchPrefix(foldedQuery, safeLimit * 3)) {
+  // 1. Trie prefix hits (scored consistently through scoreLocalTrackMatch)
+  const triePrefixHits = [
+    ...trie.searchPrefix(foldedQuery, safeLimit * 3),
+    ...(normQuery !== foldedQuery ? trie.searchPrefix(normQuery, safeLimit * 2) : []),
+  ];
+  for (const hit of triePrefixHits) {
     if (!canSeeMetadata(hit.metadata, userId)) continue;
     const safe = stripOwnerMetadata(hit.metadata);
-    const titleFold = foldSearchText(safe.title);
-    const score = titleFold === foldedQuery ? 0 : titleFold.startsWith(foldedQuery) ? 1 : 2;
-    addSuggestion('track', safe.title, safe, score, 0);
+    const match = scoreLocalTrackMatch(rawQuery, safe);
+    if (match.matched) {
+      addSuggestion('track', safe.title, safe, match.tier, match.distance);
+    }
   }
 
-  // 2. Evaluate all visible tracks, artists, and albums (accent-folded exact/prefix/contains + Damerau-Levenshtein <= 2)
+  // 2. Evaluate all visible tracks, artists, and albums (Unicode/punctuation/feat/version-aware + bounded DL)
   const artistNames = new Map();
   const albumTitles = new Map();
   const didYouMeanCandidates = [];
@@ -588,23 +1083,11 @@ async function getLocalSearchSuggestions({ query, limit = 8, userId = 0 }) {
     const title = String(track.title || '').trim();
     const titleFold = foldSearchText(title);
     if (titleFold) {
-      if (titleFold === foldedQuery) {
-        addSuggestion('track', title, track, 0, 0);
-      } else if (titleFold.startsWith(foldedQuery)) {
-        addSuggestion('track', title, track, 1, 0);
-      } else if (titleFold.includes(foldedQuery)) {
-        addSuggestion('track', title, track, 3, 0);
-      } else {
-        const fullDist = damerauLevenshtein(foldedQuery, titleFold, 2);
-        const words = titleFold.split(' ').filter((w) => w.length >= 2);
-        let bestWordDist = fullDist;
-        for (const w of words) {
-          const d = damerauLevenshtein(foldedQuery, w, 2);
-          if (d < bestWordDist) bestWordDist = d;
-        }
-        if (bestWordDist <= 2) {
-          addSuggestion('track', title, track, 4 + bestWordDist, bestWordDist);
-          didYouMeanCandidates.push({ label: title, dist: bestWordDist, folded: titleFold });
+      const match = scoreLocalTrackMatch(rawQuery, track);
+      if (match.matched) {
+        addSuggestion('track', title, track, match.tier, match.distance);
+        if (match.distance > 0) {
+          didYouMeanCandidates.push({ label: title, dist: match.distance, folded: titleFold });
         }
       }
     }
@@ -620,64 +1103,53 @@ async function getLocalSearchSuggestions({ query, limit = 8, userId = 0 }) {
   }
 
   for (const [af, artist] of artistNames.entries()) {
-    if (af === foldedQuery) {
-      addSuggestion('artist', artist, null, 0.5, 0);
-    } else if (af.startsWith(foldedQuery)) {
-      addSuggestion('artist', artist, null, 1.5, 0);
-    } else if (af.includes(foldedQuery)) {
-      addSuggestion('artist', artist, null, 3.5, 0);
-    } else {
-      const fullDist = damerauLevenshtein(foldedQuery, af, 2);
-      const words = af.split(' ').filter((w) => w.length >= 2);
-      let bestDist = fullDist;
-      for (const w of words) {
-        const d = damerauLevenshtein(foldedQuery, w, 2);
-        if (d < bestDist) bestDist = d;
-      }
-      if (bestDist <= 2) {
-        addSuggestion('artist', artist, null, 4.5 + bestDist, bestDist);
-        didYouMeanCandidates.push({ label: artist, dist: bestDist, folded: af });
+    const match = scoreEntityTextMatch(rawQuery, artist, 'artist');
+    if (match.matched) {
+      addSuggestion('artist', artist, null, match.score, match.distance);
+      if (match.distance > 0) {
+        didYouMeanCandidates.push({ label: artist, dist: match.distance, folded: af });
       }
     }
   }
 
   for (const [alf, album] of albumTitles.entries()) {
-    if (alf === foldedQuery) {
-      addSuggestion('album', album, null, 0.8, 0);
-    } else if (alf.startsWith(foldedQuery)) {
-      addSuggestion('album', album, null, 1.8, 0);
-    } else if (alf.includes(foldedQuery)) {
-      addSuggestion('album', album, null, 3.8, 0);
-    } else {
-      const fullDist = damerauLevenshtein(foldedQuery, alf, 2);
-      if (fullDist <= 2) {
-        addSuggestion('album', album, null, 4.8 + fullDist, fullDist);
-        didYouMeanCandidates.push({ label: album, dist: fullDist, folded: alf });
+    const match = scoreEntityTextMatch(rawQuery, album, 'album');
+    if (match.matched) {
+      addSuggestion('album', album, null, match.score, match.distance);
+      if (match.distance > 0) {
+        didYouMeanCandidates.push({ label: album, dist: match.distance, folded: alf });
       }
     }
   }
 
-  // 3. Trie fuzzy search fallback (Levenshtein <= 2)
-  if (scored.length < safeLimit) {
-    for (const hit of trie.fuzzySearch(foldedQuery, 2, safeLimit * 2)) {
+  // 3. Trie fuzzy search fallback (respecting bounded token distance budget)
+  const trieFuzzyMaxDist = getTokenMaxDistance(normQuery);
+  if (scoredByKey.size < safeLimit && trieFuzzyMaxDist > 0) {
+    for (const hit of trie.fuzzySearch(foldedQuery, trieFuzzyMaxDist, safeLimit * 2)) {
       if (!canSeeMetadata(hit.metadata, userId)) continue;
       const safe = stripOwnerMetadata(hit.metadata);
-      addSuggestion('track', safe.title, safe, 4 + hit.distance, hit.distance);
-      didYouMeanCandidates.push({
-        label: safe.title,
-        dist: hit.distance,
-        folded: foldSearchText(safe.title),
-      });
+      const match = scoreLocalTrackMatch(rawQuery, safe);
+      if (match.matched) {
+        addSuggestion('track', safe.title, safe, match.tier, match.distance);
+        if (match.distance > 0) {
+          didYouMeanCandidates.push({
+            label: safe.title,
+            dist: match.distance,
+            folded: foldSearchText(safe.title),
+          });
+        }
+      }
     }
   }
 
+  const scored = [...scoredByKey.values()];
   scored.sort((a, b) => {
     if (a._score !== b._score) return a._score - b._score;
     if (a._distance !== b._distance) return a._distance - b._distance;
     return a.title.localeCompare(b.title);
   });
 
-  const hasDirectMatch = scored.some((item) => item._score <= 2);
+  const hasDirectMatch = scored.some((item) => item._distance === 0 && item._score <= 11);
   let did_you_mean = null;
   if (!hasDirectMatch && didYouMeanCandidates.length > 0) {
     didYouMeanCandidates.sort((a, b) => {
@@ -771,14 +1243,17 @@ function mergeCatalogEntities({
   maxPerKind = 15,
 } = {}) {
   const qFold = foldSearchText(query);
+  const qNorm = normalizeSearchText(query);
 
   function entityRelevance(label) {
     const f = foldSearchText(label);
-    if (!qFold) return 3;
-    if (f === qFold) return 0;
-    if (f.startsWith(qFold)) return 1;
-    if (f.includes(qFold)) return 2;
-    return 3;
+    const n = normalizeSearchText(label);
+    if (!qFold && !qNorm) return 4;
+    if (qFold && f === qFold) return 0;
+    if (qNorm && n === qNorm) return 1;
+    if ((qFold && f.startsWith(qFold)) || (qNorm && n.startsWith(qNorm))) return 2;
+    if ((qFold && f.includes(qFold)) || (qNorm && n.includes(qNorm))) return 3;
+    return 4;
   }
 
   function dedupeAndSort(items, expectedKind) {
@@ -828,7 +1303,11 @@ function mergeCatalogEntities({
 module.exports = {
   escapeSqlLike,
   foldSearchText,
+  normalizeSearchText,
+  extractCoreSearchTokens,
   damerauLevenshtein,
+  scoreLocalTrackMatch,
+  filterAndRankLocalTracks,
   encodeSearchPageToken,
   decodeSearchPageToken,
   buildGroupedCatalogResults,

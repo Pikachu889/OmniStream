@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useReducedMotion } from 'motion/react';
 import { fetchCatalogEntityTracks } from '../api';
 import TrackArtwork from './ui/TrackArtwork';
 import ProviderMark from './ui/ProviderMark';
@@ -54,6 +55,29 @@ function normalizeTrackItem(item, defaultProvider = '') {
   };
 }
 
+function ArtistTracksSkeleton() {
+  return (
+    <div className="track-table-wrap" aria-hidden="true">
+      {[0, 1, 2, 3, 4, 5].map((rowIdx) => (
+        <div key={rowIdx} className="track-row playlist-split-row">
+          <div className="track-index-cell">
+            <span className="skeleton" style={{ width: '1rem', height: '0.75rem' }} />
+          </div>
+          <div className="track-main">
+            <span className="skeleton" style={{ width: '40px', height: '40px', borderRadius: '6px', flexShrink: 0 }} />
+            <div className="min-w-0 flex-1 flex flex-col gap-1.5">
+              <span className="skeleton skeleton-line" style={{ width: `${52 + (rowIdx % 3) * 12}%`, height: '0.72rem' }} />
+              <span className="skeleton skeleton-line" style={{ width: `${34 + (rowIdx % 2) * 15}%` }} />
+            </div>
+          </div>
+          <span className="skeleton" style={{ width: '2.2rem', height: '0.65rem', justifySelf: 'end' }} />
+          <span className="skeleton" style={{ width: '2.6rem', height: '1.5rem', borderRadius: '999px', justifySelf: 'end' }} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export default function ArtistView({
   artist,
   entity = null,
@@ -77,6 +101,7 @@ export default function ArtistView({
   queueRevision = 0,
   onRegisterVisibleTracks,
 }) {
+  const reduceMotion = useReducedMotion();
   const [entityData, setEntityData] = useState(null);
   const [entityTracks, setEntityTracks] = useState([]);
   const [entityTopTracks, setEntityTopTracks] = useState([]);
@@ -88,6 +113,7 @@ export default function ArtistView({
   const [error, setError] = useState('');
   const [sortOrder, setSortOrder] = useState('release'); // 'release' | 'played' | 'unplayed'
   const abortRef = useRef(null);
+  const hadLoadingByKeyRef = useRef(new Map());
 
   const entityKey = entity
     ? `${entity.provider || 'Local'}:${entity.kind || 'artist'}:${entity.external_id || entity.id || entity.name || entity.title || ''}`
@@ -106,6 +132,7 @@ export default function ArtistView({
 
     if (append) setLoadingMore(true);
     else {
+      hadLoadingByKeyRef.current.set(entityKey, true);
       setLoading(true);
       setError('');
     }
@@ -341,10 +368,12 @@ export default function ArtistView({
           )}
 
           {loading && displayTracks.length === 0 && (
-            <div className="state-block" role="status" aria-live="polite">
-              <span className="spinner" aria-hidden="true" />
-              <p className="state-text">Loading tracks…</p>
-            </div>
+            <>
+              <p className="visually-hidden" role="status" aria-live="polite">
+                Loading tracks…
+              </p>
+              <ArtistTracksSkeleton />
+            </>
           )}
 
           {!loading && displayTracks.length === 0 && !error && (
@@ -506,7 +535,10 @@ export default function ArtistView({
                   </div>
                 )}
               </div>
-            <div className="track-table-wrap">
+            <div
+              key={hasRemoteEntity ? `remote-${entityKey}` : `local-${artist?.name || 'artist'}`}
+              className={`track-table-wrap${hasRemoteEntity && hadLoadingByKeyRef.current.get(entityKey) && !loading && !reduceMotion ? ' is-ready-fade' : ''}`}
+            >
               <ol aria-label={`Tracks for ${displayName}`}>
                 {displayTracks.map((track, idx) => {
                   const isActive = activeKey && getTrackKey(track) === activeKey;

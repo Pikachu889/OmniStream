@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchMilestones } from '../api';
 import { formatCount } from '../lib/format';
+import AnimatedCounter from './ui/AnimatedCounter';
 import { CheckIcon, RefreshIcon, SparkIcon } from './ui/Icons';
 
 const HISTORY_PAGE_SIZE = 20;
@@ -195,7 +196,7 @@ export default function MilestonesPanel({ token }) {
                   )}
                   <span className="badge badge-signal tabular">
                     <SparkIcon width={12} height={12} />
-                    {formatCount(totalXp)} total XP
+                    <AnimatedCounter value={totalXp} /> total XP
                   </span>
                 </div>
                 {nextStudioTitle && (
@@ -210,7 +211,7 @@ export default function MilestonesPanel({ token }) {
                   {formatCount(unlockedCount)} / {formatCount(totalCount)} unlocked
                 </span>
                 <span className="milestone-level-next">
-                  {formatCount(nextLevelXp)} XP to level {formatCount(levelNumber + 1)}
+                  <AnimatedCounter value={nextLevelXp} /> XP to level {formatCount(levelNumber + 1)}
                 </span>
               </div>
             </div>
@@ -228,7 +229,7 @@ export default function MilestonesPanel({ token }) {
                 <span className="milestone-progress-fill" style={{ width: `${levelPercent}%` }} />
               </div>
               <div className="milestone-progress-labels tabular">
-                <span>{formatCount(levelXp)} / {formatCount(levelSpan)} XP</span>
+                <span><AnimatedCounter value={levelXp} /> / {formatCount(levelSpan)} XP</span>
                 <span>{levelPercent}%</span>
               </div>
             </div>

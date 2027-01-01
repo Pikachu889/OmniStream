@@ -1,9 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPlaylist } from '../api';
 import Dialog from './ui/Dialog';
 import { CloseIcon, ListPlusIcon } from './ui/Icons';
-
-const MAX_TITLE_LENGTH = 150;
+import { MAX_PLAYLIST_TITLE_LENGTH, validatePlaylistTitle } from '../lib/formValidation';
 
 export default function CreatePlaylistDialog({
   open,
@@ -16,7 +15,9 @@ export default function CreatePlaylistDialog({
   const [description, setDescription] = useState('');
   const [isPublic, setIsPublic] = useState(true);
   const [loading, setLoading] = useState(false);
+  const [titleError, setTitleError] = useState('');
   const [error, setError] = useState('');
+  const titleInputRef = useRef(null);
 
   useEffect(() => {
     if (!open) return;
@@ -24,23 +25,24 @@ export default function CreatePlaylistDialog({
     setDescription('');
     setIsPublic(true);
     setLoading(false);
+    setTitleError('');
     setError('');
   }, [open]);
 
   async function handleSubmit(event) {
     event.preventDefault();
     const cleanTitle = title.trim();
-    if (!cleanTitle) {
-      setError('Enter a playlist title.');
-      return;
-    }
-    if (cleanTitle.length > MAX_TITLE_LENGTH) {
-      setError(`Playlist title must be ${MAX_TITLE_LENGTH} characters or fewer.`);
+    const validationError = validatePlaylistTitle(cleanTitle);
+    if (validationError) {
+      setTitleError(validationError);
+      setError('');
+      titleInputRef.current?.focus?.();
       return;
     }
 
     const cleanDescription = description.trim();
     setLoading(true);
+    setTitleError('');
     setError('');
     try {
       const data = await createPlaylist(
@@ -105,22 +107,33 @@ export default function CreatePlaylistDialog({
                 Title
               </label>
               <input
+                ref={titleInputRef}
                 id="create-playlist-name"
                 type="text"
                 value={title}
-                maxLength={MAX_TITLE_LENGTH}
+                maxLength={MAX_PLAYLIST_TITLE_LENGTH}
                 onChange={(event) => {
-                  setTitle(event.target.value);
+                  const next = event.target.value;
+                  setTitle(next);
+                  if (titleError && !validatePlaylistTitle(next)) {
+                    setTitleError('');
+                  }
                   if (error) setError('');
                 }}
                 placeholder="Late-night listening"
                 className="field"
                 required
-                aria-invalid={Boolean(error && (!title.trim() || title.trim().length > MAX_TITLE_LENGTH))}
+                aria-invalid={Boolean(titleError)}
+                aria-describedby={titleError ? 'create-playlist-name-hint create-playlist-name-error' : 'create-playlist-name-hint'}
               />
-              <p className="field-hint">
-                Required · {title.trim().length}/{MAX_TITLE_LENGTH} characters
+              <p id="create-playlist-name-hint" className="field-hint">
+                Required · {title.trim().length}/{MAX_PLAYLIST_TITLE_LENGTH} characters
               </p>
+              {titleError && (
+                <p id="create-playlist-name-error" className="field-error" role="alert">
+                  {titleError}
+                </p>
+              )}
             </div>
 
             <div className="form-row">
@@ -182,7 +195,7 @@ export default function CreatePlaylistDialog({
               </button>
               <button
                 type="submit"
-                disabled={loading || !title.trim()}
+                disabled={loading}
                 className="btn btn-primary"
               >
                 {loading ? (

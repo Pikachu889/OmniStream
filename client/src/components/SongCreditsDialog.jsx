@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchTrackCredits } from '../api';
 import Dialog from './ui/Dialog';
+import DisclosureAccordion from './ui/DisclosureAccordion';
 import ProviderMark from './ui/ProviderMark';
 import SignalLoader from './ui/SignalLoader';
 import TrackArtwork from './ui/TrackArtwork';
@@ -507,35 +508,38 @@ export default function SongCreditsDialog({
 
         {!loading && !error && diagnostics.length > 0 && (
           <section className="credits-section credits-diagnostics-section" aria-label="Metadata source diagnostics">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="credits-section-title">Source diagnostics</h3>
-              {hasTransientDiagnostic && (
+            <DisclosureAccordion
+              title="Source diagnostics"
+              badge={`${diagnostics.length}`}
+              defaultOpen={hasTransientDiagnostic}
+              headerAction={hasTransientDiagnostic ? (
                 <button type="button" className="btn btn-ghost btn-sm" onClick={loadCredits}>
                   <RefreshIcon width={12} height={12} />
                   Retry
                 </button>
-              )}
-            </div>
-            <ul className="credits-diagnostics">
-              {diagnostics.map((diag, idx) => {
-                const meta = DIAGNOSTIC_STATUS_META[diag.status] || {
-                  label: String(diag.status || 'Unknown').replace(/_/g, ' '),
-                  tone: 'badge-muted',
-                };
-                const cleanReason = sanitizeDiagnosticReason(diag.reason);
-                return (
-                  <li key={`${diag.provider}:${diag.status}:${idx}`} className="credits-diag-row">
-                    <div className="credits-diag-head">
-                      <span className="credits-diag-provider">{diag.provider}</span>
-                      <span className={`badge ${meta.tone}`}>{meta.label}</span>
-                    </div>
-                    {cleanReason && (
-                      <p className="credits-diag-reason">{cleanReason}</p>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+              ) : null}
+            >
+              <ul className="credits-diagnostics">
+                {diagnostics.map((diag, idx) => {
+                  const meta = DIAGNOSTIC_STATUS_META[diag.status] || {
+                    label: String(diag.status || 'Unknown').replace(/_/g, ' '),
+                    tone: 'badge-muted',
+                  };
+                  const cleanReason = sanitizeDiagnosticReason(diag.reason);
+                  return (
+                    <li key={`${diag.provider}:${diag.status}:${idx}`} className="credits-diag-row">
+                      <div className="credits-diag-head">
+                        <span className="credits-diag-provider">{diag.provider}</span>
+                        <span className={`badge ${meta.tone}`}>{meta.label}</span>
+                      </div>
+                      {cleanReason && (
+                        <p className="credits-diag-reason">{cleanReason}</p>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </DisclosureAccordion>
           </section>
         )}
       </div>

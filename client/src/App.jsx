@@ -511,6 +511,8 @@ export default function App() {
   const [playlistActionError, setPlaylistActionError] = useState('');
   const [playlistShuffled, setPlaylistShuffled] = useState(false);
   const [removingTrackIds, setRemovingTrackIds] = useState(() => new Set());
+  const [lastConfirmedTrackRemoval, setLastConfirmedTrackRemoval] = useState(null);
+  const confirmedRemovalSeqRef = useRef(0);
   const selectedPlaylistIdRef = useRef(selectedPlaylistId);
   selectedPlaylistIdRef.current = selectedPlaylistId;
   const playlistDetailSeqRef = useRef(0);
@@ -2540,6 +2542,7 @@ export default function App() {
     setPlaylistDetailError('');
     setPlaylistActionError('');
     setRemovingTrackIds(new Set());
+    setLastConfirmedTrackRemoval(null);
     setCreatePlaylistOpen(false);
     setLibraryScope('saved');
     setTrackSources([]);
@@ -3791,12 +3794,7 @@ export default function App() {
     if (removingTrackIds.has(removeKey)) return;
 
     const durationDelta = Number(track.duration_seconds) || 0;
-    const previousIndex =
-      playlistDetail && Number(playlistDetail.playlist_id) === Number(playlistId)
-        ? (playlistDetail.tracks || []).findIndex(
-            (item) => Number(item.master_track_id) === Number(track.master_track_id)
-          )
-        : -1;
+    const targetTrackId = Number(track.master_track_id);
 
     playlistMutationEpochRef.current += 1;
     setPlaylistActionError('');
@@ -3806,39 +3804,6 @@ export default function App() {
       return next;
     });
 
-    // Optimistic removal without clobbering concurrent mutations on other rows.
-    setPlaylistDetail((prev) => {
-      if (!prev || Number(prev.playlist_id) !== Number(playlistId)) return prev;
-      const prevTracks = prev.tracks || [];
-      if (!prevTracks.some((item) => Number(item.master_track_id) === Number(track.master_track_id))) {
-        return prev;
-      }
-      return {
-        ...prev,
-        tracks: prevTracks.filter(
-          (item) => Number(item.master_track_id) !== Number(track.master_track_id)
-        ),
-        track_count: Math.max((Number(prev.track_count) || prevTracks.length) - 1, 0),
-        total_duration_seconds: Math.max(
-          (Number(prev.total_duration_seconds) || 0) - durationDelta,
-          0
-        ),
-      };
-    });
-    setPlaylists((prev) =>
-      prev.map((pl) => {
-        if (Number(pl.playlist_id) !== Number(playlistId)) return pl;
-        return {
-          ...pl,
-          track_count: Math.max((Number(pl.track_count) || 0) - 1, 0),
-          total_duration_seconds: Math.max(
-            (Number(pl.total_duration_seconds) || 0) - durationDelta,
-            0
-          ),
-        };
-      })
-    );
-
     try {
       const res = await removeTrackFromPlaylist(playlistId, track.master_track_id, authToken);
       playlistMutationEpochRef.current += 1;
@@ -3846,43 +3811,32 @@ export default function App() {
       const serverDuration =
         typeof res?.total_duration_seconds === 'number' ? res.total_duration_seconds : null;
 
-      if (serverCount != null || serverDuration != null) {
-        setPlaylistDetail((prev) => {
-          if (!prev || Number(prev.playlist_id) !== Number(playlistId)) return prev;
-          return {
-            ...prev,
-            ...(serverCount != null ? { track_count: serverCount } : {}),
-            ...(serverDuration != null ? { total_duration_seconds: serverDuration } : {}),
-          };
-        });
-        setPlaylists((prev) =>
-          prev.map((pl) => {
-            if (Number(pl.playlist_id) !== Number(playlistId)) return pl;
-            return {
-              ...pl,
-              ...(serverCount != null ? { track_count: serverCount } : {}),
-              ...(serverDuration != null ? { total_duration_seconds: serverDuration } : {}),
-            };
-          })
-        );
-      }
-    } catch (err) {
-      playlistMutationEpochRef.current += 1;
-      // Roll back ONLY this specific row/delta so concurrent mutations stay intact.
+      setLastConfirmedTrackRemoval({
+        playlistId: Number(playlistId),
+        trackId: targetTrackId,
+        seq: ++confirmedRemovalSeqRef.current,
+      });
+
       setPlaylistDetail((prev) => {
         if (!prev || Number(prev.playlist_id) !== Number(playlistId)) return prev;
         const prevTracks = prev.tracks || [];
-        if (prevTracks.some((item) => Number(item.master_track_id) === Number(track.master_track_id))) {
-          return prev;
-        }
-        const nextTracks = [...prevTracks];
-        const insertAt = previousIndex >= 0 ? Math.min(previousIndex, nextTracks.length) : nextTracks.length;
-        nextTracks.splice(insertAt, 0, track);
+        const hasTrack = prevTracks.some((item) => Number(item.master_track_id) === targetTrackId);
+        const nextTracks = hasTrack
+          ? prevTracks.filter((item) => Number(item.master_track_id) !== targetTrackId)
+          : prevTracks;
         return {
           ...prev,
           tracks: nextTracks,
-          track_count: (Number(prev.track_count) || 0) + 1,
-          total_duration_seconds: (Number(prev.total_duration_seconds) || 0) + durationDelta,
+          track_count:
+            serverCount != null
+              ? serverCount
+              : (hasTrack ? Math.max((Number(prev.track_count) || prevTracks.length) - 1, 0) : prev.track_count),
+          total_duration_seconds:
+            serverDuration != null
+              ? serverDuration
+              : (hasTrack
+                  ? Math.max((Number(prev.total_duration_seconds) || 0) - durationDelta, 0)
+                  : prev.total_duration_seconds),
         };
       });
       setPlaylists((prev) =>
@@ -3890,11 +3844,19 @@ export default function App() {
           if (Number(pl.playlist_id) !== Number(playlistId)) return pl;
           return {
             ...pl,
-            track_count: (Number(pl.track_count) || 0) + 1,
-            total_duration_seconds: (Number(pl.total_duration_seconds) || 0) + durationDelta,
+            track_count:
+              serverCount != null
+                ? serverCount
+                : Math.max((Number(pl.track_count) || 0) - 1, 0),
+            total_duration_seconds:
+              serverDuration != null
+                ? serverDuration
+                : Math.max((Number(pl.total_duration_seconds) || 0) - durationDelta, 0),
           };
         })
       );
+    } catch (err) {
+      playlistMutationEpochRef.current += 1;
       setPlaylistActionError(err.message || 'Could not remove this track from the playlist.');
     } finally {
       setRemovingTrackIds((prev) => {
@@ -4902,6 +4864,7 @@ export default function App() {
               onExport={(playlistId) => openSyncModal('export', playlistId)}
               onRemoveTrack={handleRemoveTrackFromPlaylist}
               removingTrackIds={removingTrackIds}
+              lastConfirmedTrackRemoval={lastConfirmedTrackRemoval}
               actionError={playlistActionError}
               onDismissActionError={() => setPlaylistActionError('')}
               onSelectArtist={(name, hint) => handleSelectArtist(name, hint)}

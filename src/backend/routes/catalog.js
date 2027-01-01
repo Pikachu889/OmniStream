@@ -20,6 +20,8 @@ const {
   decodeSearchPageToken,
   buildGroupedCatalogResults,
   mergeCatalogEntities,
+  scoreLocalTrackMatch,
+  filterAndRankLocalTracks,
 } = require('../services/searchService');
 const {
   searchMusicBrainzArtists,
@@ -621,14 +623,64 @@ async function runLocalSearch(rawQuery, limit, userId) {
      LIMIT ?`,
     [userId, userId, likePattern, likePattern, likePattern, limit]
   );
-  return rows.map((row) => {
+  if (rows.length > 0) {
+    const mapped = rows.map((row, idx) => {
+      const isLocalUpload = Boolean(Number(row.is_local_upload));
+      const item = {
+        ...row,
+        is_local_upload: isLocalUpload,
+        is_saved: Boolean(Number(row.is_saved)),
+        source_scope: isLocalUpload ? 'local_upload' : 'local',
+        distance: 0,
+      };
+      return { item, idx, score: scoreLocalTrackMatch(rawQuery, item) };
+    });
+    mapped.sort((a, b) => {
+      if (a.score.tier !== b.score.tier) return a.score.tier - b.score.tier;
+      if (a.score.distance !== b.score.distance) return a.score.distance - b.score.distance;
+      return a.idx - b.idx;
+    });
+    return mapped.map((entry) => entry.item);
+  }
+
+  // Bounded secondary parameterized local lookup (user's own active non-demo saved or uploaded tracks)
+  const fallbackRows = await db.query(
+    `SELECT mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name,
+            MAX(al.title) AS album_title,
+            COALESCE(MAX(al.cover_art_url), MAX(mt.artwork_url)) AS cover_art_url,
+            COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.image_url END), MAX(a.image_url)) AS artist_image_url,
+            COALESCE(MAX(CASE WHEN ta.role = 'Primary' THEN a.name END), MAX(a.name)) AS primary_artist_name,
+            GROUP_CONCAT(DISTINCT a.name ORDER BY a.name SEPARATOR ', ') AS artists,
+            MAX(CASE WHEN lu.upload_id IS NOT NULL THEN 1 ELSE 0 END) AS is_local_upload,
+            MAX(lu.upload_id) AS upload_id,
+            MAX(lu.original_filename) AS original_filename,
+            MAX(CASE WHEN ust.user_id IS NOT NULL THEN 1 ELSE 0 END) AS is_saved
+     FROM Master_Tracks mt
+     INNER JOIN Genres g ON g.genre_id = mt.genre_id
+     LEFT JOIN Albums al ON al.album_id = mt.album_id
+     LEFT JOIN Track_Artists ta ON ta.master_track_id = mt.master_track_id
+     LEFT JOIN Artists a ON a.artist_id = ta.artist_id
+     LEFT JOIN User_Saved_Tracks ust
+       ON ust.master_track_id = mt.master_track_id AND ust.user_id = ?
+     LEFT JOIN Local_Uploads lu
+       ON lu.master_track_id = mt.master_track_id AND lu.owner_id = ?
+     WHERE mt.status = 'Active' AND mt.is_demo = FALSE
+       AND (ust.user_id IS NOT NULL OR lu.upload_id IS NOT NULL)
+     GROUP BY mt.master_track_id, mt.title, mt.duration_seconds, g.genre_name
+     ORDER BY is_local_upload DESC, mt.total_plays DESC, MAX(ust.saved_at) DESC
+     LIMIT ?`,
+    [userId, userId, 200]
+  ).catch(() => []);
+
+  const ranked = filterAndRankLocalTracks(rawQuery, fallbackRows, limit);
+  return ranked.map((row) => {
     const isLocalUpload = Boolean(Number(row.is_local_upload));
     return {
       ...row,
       is_local_upload: isLocalUpload,
       is_saved: Boolean(Number(row.is_saved)),
       source_scope: isLocalUpload ? 'local_upload' : 'local',
-      distance: 0,
+      distance: Number.isFinite(Number(row.distance)) ? Number(row.distance) : 0,
     };
   });
 }

@@ -8,6 +8,36 @@ const { newMilestones } = require('../services/milestoneService');
 
 const router = express.Router();
 
+const MAX_BLEND_MEMBERS = 8;
+
+function normalizeBlendMember(row) {
+  if (!row || typeof row !== 'object') return null;
+  const rawId = row.user_id;
+  if (typeof rawId !== 'number' && (typeof rawId !== 'string' || rawId.trim() === '')) {
+    return null;
+  }
+  const userId = Number(rawId);
+  if (!Number.isInteger(userId) || userId <= 0) return null;
+  if (typeof row.username !== 'string') return null;
+  const username = row.username.trim();
+  if (!username) return null;
+  return { user_id: userId, username };
+}
+
+function buildBlendMembers(rows, limit = MAX_BLEND_MEMBERS) {
+  if (!Array.isArray(rows) || limit <= 0) return [];
+  const seen = new Set();
+  const members = [];
+  for (const row of rows) {
+    if (members.length >= limit) break;
+    const member = normalizeBlendMember(row);
+    if (!member || seen.has(member.user_id)) continue;
+    seen.add(member.user_id);
+    members.push(member);
+  }
+  return members;
+}
+
 async function resolvePlaylistAccess(playlist, userId) {
   if (userId && Number(playlist.owner_id) === Number(userId)) {
     return { canAccess: true, userPermission: 'Owner' };
@@ -74,7 +104,58 @@ router.get('/', optionalAuth, async (req, res, next) => {
        ORDER BY p.playlist_id ASC`,
       [userId, userId, userId]
     );
-    return res.json({ playlists: rows });
+
+    const blendIds = [];
+    const seenBlendIds = new Set();
+    for (const row of rows) {
+      if (row?.playlist_type !== 'Blend') continue;
+      const playlistId = Number(row.playlist_id);
+      if (!Number.isInteger(playlistId) || playlistId <= 0 || seenBlendIds.has(playlistId)) continue;
+      seenBlendIds.add(playlistId);
+      blendIds.push(playlistId);
+    }
+
+    if (blendIds.length === 0) {
+      return res.json({ playlists: rows });
+    }
+
+    const placeholders = blendIds.map(() => '?').join(', ');
+    const collabRows = await db.query(
+      `SELECT pc.playlist_id, u.user_id, u.username
+       FROM Playlist_Collaborators pc
+       INNER JOIN Users u ON u.user_id = pc.user_id
+       WHERE pc.playlist_id IN (${placeholders})
+       ORDER BY pc.playlist_id ASC, pc.joined_at ASC, u.user_id ASC`,
+      blendIds
+    );
+
+    const collaboratorsByPlaylist = new Map();
+    if (Array.isArray(collabRows)) {
+      for (const collab of collabRows) {
+        const playlistId = Number(collab?.playlist_id);
+        if (!Number.isInteger(playlistId) || playlistId <= 0) continue;
+        if (!collaboratorsByPlaylist.has(playlistId)) {
+          collaboratorsByPlaylist.set(playlistId, []);
+        }
+        collaboratorsByPlaylist.get(playlistId).push(collab);
+      }
+    }
+
+    const playlists = rows.map((row) => {
+      if (row?.playlist_type !== 'Blend') return row;
+      const playlistId = Number(row.playlist_id);
+      const collabs = collaboratorsByPlaylist.get(playlistId) || [];
+      const blendMembers = buildBlendMembers(
+        [{ user_id: row.owner_id, username: row.owner_username }, ...collabs],
+        MAX_BLEND_MEMBERS
+      );
+      return {
+        ...row,
+        blend_members: blendMembers,
+      };
+    });
+
+    return res.json({ playlists });
   } catch (err) {
     next(err);
   }
@@ -182,6 +263,27 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       return res.status(403).json({ error: 'Forbidden: private playlist' });
     }
 
+    let blendMembers = null;
+    if (playlists[0].playlist_type === 'Blend') {
+      const memberRows = await db.query(
+        `SELECT member.user_id, member.username
+         FROM (
+           SELECT u.user_id, u.username, 0 AS is_collab, NULL AS joined_at
+           FROM Users u
+           WHERE u.user_id = ?
+           UNION ALL
+           SELECT u.user_id, u.username, 1 AS is_collab, pc.joined_at
+           FROM Playlist_Collaborators pc
+           INNER JOIN Users u ON u.user_id = pc.user_id
+           WHERE pc.playlist_id = ?
+         ) AS member
+         ORDER BY member.is_collab ASC, member.joined_at ASC, member.user_id ASC
+         LIMIT 16`,
+        [playlists[0].owner_id, playlistId]
+      );
+      blendMembers = buildBlendMembers(memberRows, MAX_BLEND_MEMBERS);
+    }
+
     const tracks = await db.query(
       `SELECT pt.order_index, mt.master_track_id, mt.title, mt.duration_seconds,
               g.genre_name, al.title AS album_title,
@@ -210,6 +312,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       ...playlists[0],
       user_permission: userPermission,
       cover_art_url: coverArtUrl,
+      ...(playlists[0].playlist_type === 'Blend' ? { blend_members: blendMembers } : {}),
       tracks,
     });
   } catch (err) {
@@ -654,12 +757,21 @@ router.post('/blend', requireAuth, async (req, res, next) => {
       [playlistId]
     );
 
+    const blendMembers = buildBlendMembers(
+      [
+        { user_id: userA, username: userMap.get(userA) },
+        { user_id: userB, username: userMap.get(userB) },
+      ],
+      MAX_BLEND_MEMBERS
+    );
+
     connection.release();
     connection = null;
     return res.status(201).json({
       playlist_id: playlistId,
       title: blendTitle,
       playlist_type: 'Blend',
+      blend_members: blendMembers,
       tracks: trackDetails,
       new_milestones: await newMilestones(req.user.user_id),
     });

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useReducedMotion } from 'motion/react';
 import {
   confirmEmailChange,
   deleteMyAvatar,
@@ -14,10 +15,19 @@ import {
   validateSpotifyHistoryFile,
 } from '../api';
 import { displayArtists, formatBytes, formatCount, formatMilliseconds } from '../lib/format';
+import {
+  clearCorrectedFieldError,
+  deriveUploadProgressState,
+  normalizeSixDigitCode,
+  validateEmailChangeCode,
+  validateEmailChangeRequest,
+} from '../lib/formValidation';
 import AccountDataPanel, { RemoveListeningHistory } from './AccountDataModal';
 import ListeningAtlasView from './ListeningAtlasView';
 import MilestonesPanel from './MilestonesPanel';
+import DisclosureAccordion from './ui/DisclosureAccordion';
 import { EyeIcon } from './ui/Icons';
+import { measureIndicatorRect, shouldAnimateIndicator } from '../lib/travelingIndicator';
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 const AVATAR_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -55,12 +65,41 @@ const metricValue = (row, key) => key === 'listened_ms'
 const hasIncompleteTime = (row) => Number(row?.plays_with_known_time) < Number(row?.plays);
 
 function SpotifySync({ status, busy, onToggle, onConnect }) {
+  const reduceMotion = useReducedMotion();
+  const [togglePulse, setTogglePulse] = useState(0);
+
+  useEffect(() => {
+    if (reduceMotion) setTogglePulse(0);
+  }, [reduceMotion]);
+
   return (
     <section className="result-panel form-stack">
       <h3 className="result-panel-title">Spotify Recently Played sync</h3>
       <p className="field-hint">Turn on sync to let OmniStream periodically import recently played Spotify tracks from your connected account.</p>
-      <label className="check-row">
-        <input type="checkbox" role="switch" checked={status.enabled} disabled={busy} onChange={(event) => onToggle(event.target.checked)} />
+      <label className="check-row spotify-switch-row">
+        <span className="switch-control">
+          <input
+            type="checkbox"
+            role="switch"
+            className="switch-input"
+            checked={status.enabled}
+            disabled={busy}
+            onChange={(event) => {
+              if (!reduceMotion) setTogglePulse((n) => n + 1);
+              onToggle(event.target.checked);
+            }}
+          />
+          <span
+            className={`switch-track${status.enabled ? ' is-checked' : ''}${busy ? ' is-disabled' : ''}`}
+            aria-hidden="true"
+          >
+            <span
+              key={`switch-thumb-${togglePulse}`}
+              className={`switch-thumb${togglePulse > 0 && !reduceMotion ? ' is-squashing' : ''}`}
+              onAnimationEnd={() => setTogglePulse(0)}
+            />
+          </span>
+        </span>
         <span>Sync Spotify Recently Played</span>
       </label>
       <p role="status"><strong>{SYNC_STATUS[status.status] || 'Status unavailable'}</strong>{busy ? ' · Updating…' : ''}</p>
@@ -112,7 +151,15 @@ function ListenStats({ token, onPlayTrack, onOpenProviderSync, connectionsRevisi
     return () => controller.abort();
   }, [token, summaryRevision, connectionsRevision]);
 
-  useEffect(() => () => syncRequest.current?.abort(), [token]);
+  useEffect(() => {
+    setSyncBusy(false);
+    setSyncError('');
+    return () => {
+      const controller = syncRequest.current;
+      syncRequest.current = null;
+      controller?.abort();
+    };
+  }, [token]);
 
   useEffect(() => {
     setNotes([]);
@@ -158,7 +205,7 @@ function ListenStats({ token, onPlayTrack, onOpenProviderSync, connectionsRevisi
         setSummary((current) => ({ ...current, spotify_sync: err.payload.spotify_sync }));
       }
     } finally {
-      if (!controller.signal.aborted) {
+      if (syncRequest.current === controller) {
         syncRequest.current = null;
         setSyncBusy(false);
       }
@@ -246,9 +293,8 @@ function ListenStats({ token, onPlayTrack, onOpenProviderSync, connectionsRevisi
             )}
             <SpotifySync status={summary.spotify_sync} busy={syncBusy} onToggle={toggleSync} onConnect={onOpenProviderSync} />
             {syncError && <p className="alert alert-error" role="alert">{syncError}</p>}
-            <details className="result-panel">
-              <summary className="result-panel-title">Source coverage</summary>
-              <dl className="listening-details mt-2">
+            <DisclosureAccordion title="Source coverage" className="result-panel" defaultOpen={false}>
+              <dl className="listening-details">
                 {Object.entries(PROVENANCE).map(([key, name]) => {
                   const coverage = summary.source_coverage[key];
                   const plays = typeof coverage === 'number' ? coverage : coverage?.plays ?? coverage?.count;
@@ -257,7 +303,7 @@ function ListenStats({ token, onPlayTrack, onOpenProviderSync, connectionsRevisi
                 })}
               </dl>
               <p className="field-hint mt-2">{typeof summary.source_coverage.youtube === 'string' ? summary.source_coverage.youtube : 'The YouTube Data API does not expose watch history. YouTube plays recorded in OmniStream can appear here.'}</p>
-            </details>
+            </DisclosureAccordion>
           </>
         );
       })()}
@@ -331,12 +377,21 @@ const SKIPS = {
   below_threshold: 'Below threshold',
 };
 
+const EMPTY_UPLOAD_PROGRESS = {
+  loaded: 0,
+  total: 0,
+  percent: 0,
+  lengthComputable: false,
+  phase: 'uploading',
+};
+
 function SpotifyHistoryImport({ token }) {
   const [file, setFile] = useState(null);
   const [validating, setValidating] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [progress, setProgress] = useState(0);
+  const [uploadProgress, setUploadProgress] = useState(EMPTY_UPLOAD_PROGRESS);
   const [result, setResult] = useState(null);
+  const [fileError, setFileError] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [dragging, setDragging] = useState(false);
@@ -344,6 +399,7 @@ function SpotifyHistoryImport({ token }) {
   const uploadRef = useRef(null);
   const selectionEpoch = useRef(0);
   const inputRef = useRef(null);
+  const chooseBtnRef = useRef(null);
 
   useEffect(() => () => {
     selectionEpoch.current += 1;
@@ -354,11 +410,17 @@ function SpotifyHistoryImport({ token }) {
     selectionEpoch.current += 1;
     setFile(null);
     setValidating(false);
-    setProgress(0);
+    setUploadProgress(EMPTY_UPLOAD_PROGRESS);
     setResult(null);
+    setFileError('');
     setError('');
     setNotice('');
     if (inputRef.current) inputRef.current.value = '';
+  }
+
+  function reportFileError(message) {
+    setFileError(message);
+    window.requestAnimationFrame(() => chooseBtnRef.current?.focus?.());
   }
 
   async function choose(files) {
@@ -367,34 +429,55 @@ function SpotifyHistoryImport({ token }) {
     const chosen = files[0];
     reset();
     if (fileCount > 1) {
-      setError('Choose one Spotify JSON file at a time.');
+      reportFileError('Choose one Spotify JSON file at a time.');
       return;
     }
     const epoch = selectionEpoch.current;
     setValidating(true);
     try {
       await validateSpotifyHistoryFile(chosen);
-      if (selectionEpoch.current === epoch) setFile(chosen);
+      if (selectionEpoch.current === epoch) {
+        setFileError('');
+        setFile(chosen);
+      }
     } catch (err) {
-      if (selectionEpoch.current === epoch) setError(err.message);
+      if (selectionEpoch.current === epoch) {
+        reportFileError(err.message);
+      }
     } finally {
       if (selectionEpoch.current === epoch) setValidating(false);
     }
   }
 
   async function upload() {
-    if (!file || uploadRef.current || removing) return;
+    if (!file || uploadRef.current || removing) {
+      if (!file && !uploadRef.current && !removing) {
+        reportFileError('Choose a Spotify Extended Streaming History .json file.');
+      }
+      return;
+    }
     const controller = new AbortController();
     uploadRef.current = controller;
     setUploading(true);
-    setProgress(0);
+    setUploadProgress(EMPTY_UPLOAD_PROGRESS);
+    setFileError('');
     setError('');
     setNotice('');
     setResult(null);
     try {
       const data = await importSpotifyExtendedHistory(file, token, {
         signal: controller.signal,
-        onProgress: ({ percent }) => { if (!controller.signal.aborted) setProgress(percent); },
+        onProgress: (info) => {
+          if (!controller.signal.aborted) {
+            setUploadProgress({
+              loaded: info?.loaded ?? 0,
+              total: info?.total ?? 0,
+              percent: info?.percent ?? 0,
+              lengthComputable: Boolean(info?.lengthComputable),
+              phase: info?.phase || 'uploading',
+            });
+          }
+        },
       });
       if (!controller.signal.aborted) setResult(data);
     } catch (err) {
@@ -411,14 +494,18 @@ function SpotifyHistoryImport({ token }) {
     uploadRef.current?.abort();
     uploadRef.current = null;
     setUploading(false);
+    setUploadProgress(EMPTY_UPLOAD_PROGRESS);
     setNotice('Upload stopped. If processing already started, some plays may have been imported. Check Listen stats.');
   }
+
+  const progressState = deriveUploadProgressState({ uploading, ...uploadProgress }, formatBytes);
+  const fileDescribedBy = fileError ? 'spotify-json-hint spotify-json-error' : 'spotify-json-hint';
 
   return (
     <div className="profile-section">
       <div className="profile-section-head">
         <h2>Import Spotify history</h2>
-        <p>Choose an audio JSON file from your Spotify Extended Streaming History export. Extract ZIP archives first. Each file can be up to 10 MiB.</p>
+        <p id="spotify-json-hint">Choose an audio JSON file from your Spotify Extended Streaming History export. Extract ZIP archives first. Each file can be up to 10 MiB.</p>
       </div>
       <p className="field-hint">The file goes only to OmniStream. The server strips raw IP, device, country, and incognito metadata during import and never retains it.</p>
       <div className={`listening-dropzone${dragging ? ' is-dragging' : ''}`}
@@ -426,21 +513,46 @@ function SpotifyHistoryImport({ token }) {
         onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDragging(false); }}
         onDrop={(event) => { event.preventDefault(); setDragging(false); choose(event.dataTransfer.files); }}>
         <p>Drop one Spotify JSON file here</p>
-        <input ref={inputRef} type="file" accept=".json,application/json" className="visually-hidden" tabIndex={-1}
-          aria-label="Spotify history JSON file" disabled={uploading} onChange={(event) => choose(event.target.files)} />
-        <button type="button" className="btn btn-secondary btn-sm" disabled={uploading} onClick={() => inputRef.current.click()}>Choose JSON file</button>
+        <input
+          ref={inputRef}
+          type="file"
+          accept=".json,application/json"
+          className="visually-hidden"
+          tabIndex={-1}
+          aria-label="Spotify history JSON file"
+          aria-invalid={Boolean(fileError)}
+          aria-describedby={fileDescribedBy}
+          disabled={uploading}
+          onChange={(event) => choose(event.target.files)}
+        />
+        <button
+          ref={chooseBtnRef}
+          type="button"
+          className="btn btn-secondary btn-sm"
+          aria-invalid={Boolean(fileError)}
+          aria-describedby={fileDescribedBy}
+          disabled={uploading}
+          onClick={() => inputRef.current.click()}
+        >
+          Choose JSON file
+        </button>
         {file && <p className="field-hint">{file.name} · {formatBytes(file.size)}</p>}
         {validating && <p role="status" className="field-hint">Checking file…</p>}
+        {fileError && <p id="spotify-json-error" className="field-error" role="alert">{fileError}</p>}
       </div>
       <div className="listening-actions">
         <button type="button" className="btn btn-primary btn-sm" disabled={!file || uploading || removing || Boolean(result)} onClick={upload}>Upload history</button>
         {uploading && <button type="button" className="btn btn-secondary btn-sm" onClick={cancelUpload}>Cancel upload</button>}
         <button type="button" className="btn btn-ghost btn-sm" disabled={uploading} onClick={reset}>Reset</button>
       </div>
-      {uploading && (
-        <div>
-          <progress className="listening-progress" role="progressbar" aria-label="History upload progress" value={progress} max="100" />
-          <p className="field-hint" role={progress === 100 ? 'status' : undefined}>{progress === 100 ? 'Upload complete. Processing history…' : `${progress}% uploaded`}</p>
+      {progressState.visible && (
+        <div className="listening-progress-wrap">
+          <progress
+            className="listening-progress"
+            aria-label={progressState.ariaLabel}
+            {...(progressState.indeterminate ? {} : { value: progressState.value, max: progressState.max })}
+          />
+          <p className="field-hint" role="status" aria-live="polite">{progressState.statusText}</p>
         </div>
       )}
       {notice && <p className="alert alert-info" role="status">{notice}</p>}
@@ -510,14 +622,27 @@ export default function ProfilePage({
   const [emailCode, setEmailCode] = useState('');
   const [emailExpiresIn, setEmailExpiresIn] = useState(null);
   const [emailBusy, setEmailBusy] = useState(false);
+  const [emailFieldErrors, setEmailFieldErrors] = useState({});
   const [emailError, setEmailError] = useState('');
   const [emailNotice, setEmailNotice] = useState('');
 
+  const reduceMotion = useReducedMotion();
+  const [tabIndicator, setTabIndicator] = useState(null);
+  const [animateTabIndicator, setAnimateTabIndicator] = useState(false);
   const mountedRef = useRef(true);
   const tokenRef = useRef(token);
   const emailEpochRef = useRef(0);
   const lastRotatedTokenRef = useRef('');
+  const tabsNavRef = useRef(null);
+  const tabBtnRefs = useRef({});
   const activeTabRef = useRef(null);
+  const lastTabSectionRef = useRef(null);
+  const tabMeasuredRef = useRef(false);
+  const tabReasonRef = useRef('mount');
+  const newEmailInputRef = useRef(null);
+  const currentPasswordInputRef = useRef(null);
+  const emailCodeInputRef = useRef(null);
+  const emailServerErrorFieldRef = useRef('');
 
   tokenRef.current = token;
 
@@ -530,6 +655,54 @@ export default function ProfilePage({
       bar.scrollLeft = tab.offsetLeft + tab.offsetWidth - bar.clientWidth;
     }
   }, [section]);
+
+  useLayoutEffect(() => {
+    if (reduceMotion) {
+      setTabIndicator(null);
+      setAnimateTabIndicator(false);
+      tabMeasuredRef.current = false;
+      lastTabSectionRef.current = null;
+      return undefined;
+    }
+
+    const container = tabsNavRef.current;
+    const measure = (reason) => {
+      const activeEl = tabBtnRefs.current[section];
+      const rect = measureIndicatorRect(container, activeEl);
+      if (!rect) {
+        setTabIndicator(null);
+        setAnimateTabIndicator(false);
+        return;
+      }
+      const shouldAnim = shouldAnimateIndicator({
+        prevKey: lastTabSectionRef.current,
+        nextKey: section,
+        hasMeasured: tabMeasuredRef.current,
+        reduceMotion,
+        reason,
+      });
+      tabMeasuredRef.current = true;
+      lastTabSectionRef.current = section;
+      setAnimateTabIndicator(shouldAnim);
+      setTabIndicator(rect);
+    };
+
+    const activeReason = tabReasonRef.current;
+    tabReasonRef.current = 'layout';
+    measure(activeReason);
+
+    const handleResize = () => measure('resize');
+    window.addEventListener('resize', handleResize);
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined' && container) {
+      ro = new ResizeObserver(() => measure('resize'));
+      ro.observe(container);
+    }
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      ro?.disconnect();
+    };
+  }, [section, reduceMotion]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -549,6 +722,8 @@ export default function ProfilePage({
     setEmailChallengeId('');
     setEmailExpiresIn(null);
     setEmailBusy(false);
+    setEmailFieldErrors({});
+    emailServerErrorFieldRef.current = '';
 
     if (token && token === lastRotatedTokenRef.current) {
       // Token rotated in-place from our own email-change confirmation; keep notice visible.
@@ -696,6 +871,8 @@ export default function ProfilePage({
     setEmailChallengeId('');
     setEmailCode('');
     setEmailExpiresIn(null);
+    setEmailFieldErrors({});
+    emailServerErrorFieldRef.current = '';
     setEmailError('');
     setEmailNotice('');
     setEmailBusy(false);
@@ -711,6 +888,8 @@ export default function ProfilePage({
     setEmailChallengeId('');
     setEmailCode('');
     setEmailExpiresIn(null);
+    setEmailFieldErrors({});
+    emailServerErrorFieldRef.current = '';
     setEmailError('');
     setEmailBusy(false);
   }
@@ -723,22 +902,28 @@ export default function ProfilePage({
     setCurrentPassword('');
     setShowCurrentPassword(false);
 
-    if (!cleanEmail) {
-      setEmailError('Enter a new email address.');
-      return;
-    }
-    if (profile?.email && cleanEmail.toLowerCase() === String(profile.email).toLowerCase()) {
-      setEmailError('Enter a different email address than your current one.');
-      return;
-    }
-    if (!passwordToSubmit) {
-      setEmailError('Enter your current password to continue.');
+    const validationErrors = validateEmailChangeRequest({
+      email: cleanEmail,
+      currentPassword: passwordToSubmit,
+      currentEmail: profile?.email,
+    });
+    if (Object.keys(validationErrors).length > 0) {
+      setEmailFieldErrors(validationErrors);
+      emailServerErrorFieldRef.current = '';
+      setEmailError('');
+      if (validationErrors.newEmail) {
+        newEmailInputRef.current?.focus?.();
+      } else if (validationErrors.currentPassword) {
+        currentPasswordInputRef.current?.focus?.();
+      }
       return;
     }
 
     const requestToken = token;
     const epoch = ++emailEpochRef.current;
     setEmailBusy(true);
+    setEmailFieldErrors({});
+    emailServerErrorFieldRef.current = '';
     setEmailError('');
     setEmailNotice('');
     try {
@@ -750,13 +935,28 @@ export default function ProfilePage({
       setEmailChallengeId(result.challenge_id || '');
       setEmailExpiresIn(Number(result.expires_in_seconds) || null);
       setEmailCode('');
+      setEmailFieldErrors({});
       setEmailStep('confirm');
       setEmailNotice(`Verification code sent to ${cleanEmail}.`);
     } catch (err) {
       if (!mountedRef.current || tokenRef.current !== requestToken || emailEpochRef.current !== epoch) {
         return;
       }
-      setEmailError(formatEmailChangeError(err, 'Could not start email change.'));
+      const message = formatEmailChangeError(err, 'Could not start email change.');
+      if (err?.status === 403 || (err?.status === 400 && /password/i.test(message))) {
+        emailServerErrorFieldRef.current = 'currentPassword';
+        setEmailFieldErrors({ currentPassword: message });
+        setEmailError('');
+        window.requestAnimationFrame(() => currentPasswordInputRef.current?.focus?.());
+      } else if ((err?.status === 400 || err?.status === 409) && /email|address/i.test(message)) {
+        emailServerErrorFieldRef.current = 'newEmail';
+        setEmailFieldErrors({ newEmail: message });
+        setEmailError('');
+        window.requestAnimationFrame(() => newEmailInputRef.current?.focus?.());
+      } else {
+        emailServerErrorFieldRef.current = '';
+        setEmailError(message);
+      }
     } finally {
       if (mountedRef.current && tokenRef.current === requestToken && emailEpochRef.current === epoch) {
         setCurrentPassword('');
@@ -767,12 +967,17 @@ export default function ProfilePage({
 
   async function handleConfirmEmailChange(event) {
     event.preventDefault();
-    const cleanCode = emailCode.trim();
-    if (!cleanCode) {
-      setEmailError('Enter the verification code sent to your new email address.');
+    const cleanCode = normalizeSixDigitCode(emailCode);
+    const codeError = validateEmailChangeCode(cleanCode);
+    if (codeError) {
+      setEmailFieldErrors({ code: codeError });
+      emailServerErrorFieldRef.current = '';
+      setEmailError('');
+      emailCodeInputRef.current?.focus?.();
       return;
     }
     if (!emailChallengeId) {
+      setEmailFieldErrors({});
       setEmailError('Your verification session expired. Request a new code.');
       setEmailStep('request');
       return;
@@ -781,6 +986,8 @@ export default function ProfilePage({
     const requestToken = token;
     const epoch = ++emailEpochRef.current;
     setEmailBusy(true);
+    setEmailFieldErrors({});
+    emailServerErrorFieldRef.current = '';
     setEmailError('');
     setEmailNotice('');
     try {
@@ -801,6 +1008,8 @@ export default function ProfilePage({
       setEmailChallengeId('');
       setEmailCode('');
       setEmailExpiresIn(null);
+      setEmailFieldErrors({});
+      emailServerErrorFieldRef.current = '';
       setCurrentPassword('');
       setShowCurrentPassword(false);
       setEmailNotice(`Email address updated to ${updatedEmail}.`);
@@ -809,7 +1018,16 @@ export default function ProfilePage({
       if (!mountedRef.current || tokenRef.current !== requestToken || emailEpochRef.current !== epoch) {
         return;
       }
-      setEmailError(formatEmailChangeError(err, 'The verification code could not be confirmed.'));
+      const message = formatEmailChangeError(err, 'The verification code could not be confirmed.');
+      if (err?.status === 400 || err?.status === 403 || err?.status === 409) {
+        emailServerErrorFieldRef.current = 'code';
+        setEmailFieldErrors({ code: message });
+        setEmailError('');
+        window.requestAnimationFrame(() => emailCodeInputRef.current?.focus?.());
+      } else {
+        emailServerErrorFieldRef.current = '';
+        setEmailError(message);
+      }
     } finally {
       if (mountedRef.current && tokenRef.current === requestToken && emailEpochRef.current === epoch) {
         setEmailBusy(false);
@@ -829,10 +1047,40 @@ export default function ProfilePage({
         </div>
       </header>
 
-      <nav className="profile-tabs" aria-label="Profile sections">
+      <nav
+        ref={tabsNavRef}
+        className={`profile-tabs${tabIndicator && !reduceMotion ? ' has-traveling-indicator' : ''}`}
+        aria-label="Profile sections"
+      >
+        {tabIndicator && !reduceMotion && (
+          <span
+            className={`profile-tab-indicator${animateTabIndicator ? ' is-animating' : ''}`}
+            aria-hidden="true"
+            style={{
+              transform: `translate3d(${tabIndicator.left}px, ${tabIndicator.top}px, 0)`,
+              width: `${tabIndicator.width}px`,
+              height: `${tabIndicator.height}px`,
+            }}
+          />
+        )}
         {SECTIONS.map(([id, name]) => (
-          <button key={id} type="button" className="profile-tab" ref={section === id ? activeTabRef : null}
-            aria-current={section === id ? 'page' : undefined} onClick={() => onSectionChange(id)}>{name}</button>
+          <button
+            key={id}
+            type="button"
+            className="profile-tab"
+            ref={(el) => {
+              if (el) tabBtnRefs.current[id] = el;
+              else delete tabBtnRefs.current[id];
+              if (section === id) activeTabRef.current = el;
+            }}
+            aria-current={section === id ? 'page' : undefined}
+            onClick={() => {
+              tabReasonRef.current = 'selection';
+              onSectionChange(id);
+            }}
+          >
+            {name}
+          </button>
         ))}
       </nav>
 
@@ -939,32 +1187,71 @@ export default function ProfilePage({
                       <div className="form-row">
                         <label htmlFor="email-change-new" className="field-label">New email address</label>
                         <input
+                          ref={newEmailInputRef}
                           id="email-change-new"
                           className="field"
                           type="email"
                           autoComplete="email"
                           value={newEmail}
+                          aria-invalid={Boolean(emailFieldErrors.newEmail)}
+                          aria-describedby={emailFieldErrors.newEmail ? 'email-change-new-error' : undefined}
                           onChange={(event) => {
-                            setNewEmail(event.target.value);
+                            const nextEmail = event.target.value;
+                            setNewEmail(nextEmail);
+                            if (emailFieldErrors.newEmail) {
+                              if (emailServerErrorFieldRef.current === 'newEmail') {
+                                emailServerErrorFieldRef.current = '';
+                                setEmailFieldErrors((prev) => clearCorrectedFieldError(prev, 'newEmail', ''));
+                              } else {
+                                const nextErr = validateEmailChangeRequest({
+                                  email: nextEmail,
+                                  currentPassword,
+                                  currentEmail: profile?.email,
+                                }).newEmail;
+                                setEmailFieldErrors((prev) => clearCorrectedFieldError(prev, 'newEmail', nextErr));
+                              }
+                            }
                             if (emailError) setEmailError('');
                           }}
                           placeholder="listener@example.com"
                           required
                           disabled={emailBusy}
                         />
+                        {emailFieldErrors.newEmail && (
+                          <p id="email-change-new-error" className="field-error" role="alert">
+                            {emailFieldErrors.newEmail}
+                          </p>
+                        )}
                       </div>
 
                       <div className="form-row">
                         <label htmlFor="email-change-password" className="field-label">Current password</label>
                         <div className="password-field-wrap">
                           <input
+                            ref={currentPasswordInputRef}
                             id="email-change-password"
                             className="field"
                             type={showCurrentPassword ? 'text' : 'password'}
                             autoComplete="current-password"
                             value={currentPassword}
+                            aria-invalid={Boolean(emailFieldErrors.currentPassword)}
+                            aria-describedby={emailFieldErrors.currentPassword ? 'email-change-password-hint email-change-password-error' : 'email-change-password-hint'}
                             onChange={(event) => {
-                              setCurrentPassword(event.target.value);
+                              const nextPassword = event.target.value;
+                              setCurrentPassword(nextPassword);
+                              if (emailFieldErrors.currentPassword) {
+                                if (emailServerErrorFieldRef.current === 'currentPassword') {
+                                  emailServerErrorFieldRef.current = '';
+                                  setEmailFieldErrors((prev) => clearCorrectedFieldError(prev, 'currentPassword', ''));
+                                } else {
+                                  const nextErr = validateEmailChangeRequest({
+                                    email: newEmail,
+                                    currentPassword: nextPassword,
+                                    currentEmail: profile?.email,
+                                  }).currentPassword;
+                                  setEmailFieldErrors((prev) => clearCorrectedFieldError(prev, 'currentPassword', nextErr));
+                                }
+                              }
                               if (emailError) setEmailError('');
                             }}
                             required
@@ -980,7 +1267,12 @@ export default function ProfilePage({
                             <EyeIcon hidden={showCurrentPassword} />
                           </button>
                         </div>
-                        <p className="field-hint">Cleared immediately after submitting this request.</p>
+                        <p id="email-change-password-hint" className="field-hint">Cleared immediately after submitting this request.</p>
+                        {emailFieldErrors.currentPassword && (
+                          <p id="email-change-password-error" className="field-error" role="alert">
+                            {emailFieldErrors.currentPassword}
+                          </p>
+                        )}
                       </div>
                     </div>
 
@@ -1004,29 +1296,49 @@ export default function ProfilePage({
                 {emailStep === 'confirm' && (
                   <form className="form-stack profile-email-form" onSubmit={handleConfirmEmailChange} noValidate>
                     <p className="profile-email-confirm-hint">
-                      Enter the verification code sent to <strong>{pendingEmail}</strong>.
+                      Enter the 6-digit verification code sent to <strong>{pendingEmail}</strong>.
                       {expiryMinutes ? ` The code expires in about ${expiryMinutes} minute${expiryMinutes === 1 ? '' : 's'}.` : ''}
                     </p>
                     <div className="form-row profile-code-row">
                       <label htmlFor="email-change-code" className="field-label">Verification code</label>
                       <input
+                        ref={emailCodeInputRef}
                         id="email-change-code"
                         className="field tabular"
                         type="text"
                         inputMode="numeric"
                         autoComplete="one-time-code"
+                        pattern="[0-9]{6}"
+                        maxLength={6}
                         value={emailCode}
+                        aria-invalid={Boolean(emailFieldErrors.code)}
+                        aria-describedby={emailFieldErrors.code ? 'email-change-code-error' : undefined}
                         onChange={(event) => {
-                          setEmailCode(event.target.value);
+                          const nextCode = normalizeSixDigitCode(event.target.value);
+                          setEmailCode(nextCode);
+                          if (emailFieldErrors.code) {
+                            if (emailServerErrorFieldRef.current === 'code') {
+                              emailServerErrorFieldRef.current = '';
+                              setEmailFieldErrors((prev) => clearCorrectedFieldError(prev, 'code', ''));
+                            } else {
+                              const nextErr = validateEmailChangeCode(nextCode);
+                              setEmailFieldErrors((prev) => clearCorrectedFieldError(prev, 'code', nextErr));
+                            }
+                          }
                           if (emailError) setEmailError('');
                         }}
                         placeholder="6-digit code"
                         required
                         disabled={emailBusy}
                       />
+                      {emailFieldErrors.code && (
+                        <p id="email-change-code-error" className="field-error" role="alert">
+                          {emailFieldErrors.code}
+                        </p>
+                      )}
                     </div>
                     <div className="profile-email-actions">
-                      <button type="submit" className="btn btn-primary btn-sm" disabled={emailBusy || !emailCode.trim()}>
+                      <button type="submit" className="btn btn-primary btn-sm" disabled={emailBusy}>
                         {emailBusy && <span className="spinner" aria-hidden="true" />}
                         {emailBusy ? 'Confirming…' : 'Confirm email change'}
                       </button>
