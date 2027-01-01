@@ -21,6 +21,12 @@ class NotFoundError(Exception):
 
 
 class RateLimitedError(Exception):
+    def __init__(self, message="synthetic 429 rate limit", retry_after=37):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class AuthenticationError(SpotifyScraperError):
     pass
 
 
@@ -54,6 +60,8 @@ class SpotifyClient:
         mode = os.environ.get("OMNISTREAM_TEST_CHARTS_MODE", "")
         if mode == "rate_limited":
             raise RateLimitedError("synthetic 429 rate limit")
+        if mode == "auth_error":
+            raise AuthenticationError("synthetic authentication failure", status_code=401)
         if mode == "status_429":
             raise SpotifyScraperError("synthetic status error", status_code=429)
         if mode == "not_found":
@@ -82,6 +90,14 @@ class SpotifyClient:
             tracks = [bad, make_track(2)]
         elif mode == "oversized":
             tracks = [make_track(i % 90 + 1) for i in range(65)]
+        elif mode == "wrapped":
+            local = make_track(2)
+            tracks = [
+                SimpleNamespace(track=make_track(1), is_local=False),
+                SimpleNamespace(track=local, is_local=True),
+                SimpleNamespace(track=None, is_local=False),
+                SimpleNamespace(track=make_track(3), is_local=False),
+            ]
         else:
             tracks = [make_track(1), make_track(2), make_track(3)]
 

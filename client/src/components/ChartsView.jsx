@@ -89,6 +89,27 @@ function formatDecimalCount(value) {
   }
 }
 
+const ERROR_CODE_LABELS = {
+  RATE_LIMITED: 'Rate limited by provider',
+  TIMEOUT: 'Provider request timed out',
+  UNCONFIGURED: 'Provider credentials not configured',
+  UNSUPPORTED: 'Region or timeframe not supported',
+  UPSTREAM_ERROR: 'Provider returned an error',
+  PLAYLIST_UNAVAILABLE: 'Playlist unavailable',
+  METADATA_ONLY: 'Provider returned playlist metadata without chart tracks',
+  INVALID_CHART_ROWS: 'Provider chart entries could not be parsed cleanly',
+  AUTH_ERROR: 'Provider blocked anonymous access to this chart',
+  NETWORK_ERROR: 'Unable to reach chart provider upstream',
+  PACKAGE_UNAVAILABLE: 'Chart worker dependency is unavailable on the server',
+  NOT_FOUND: 'Editorial chart playlist was not found',
+  LOOKUP_FAILED: 'Unable to load chart right now',
+};
+
+function sanitizePanelReason(value) {
+  if (typeof value !== 'string') return '';
+  return value.trim().replace(/https?:\/\/\S+/gi, '[link omitted]').slice(0, 220);
+}
+
 function panelTitle(panel) {
   if (panel?.title) return panel.title;
   if (panel?.kind === 'youtube_music_most_popular') return 'YouTube Music · Most Popular';
@@ -313,9 +334,13 @@ export default function ChartsView({
                   )}
                 </div>
 
-                {panel.reason && (
+                {(panel.reason || panel.retry_after_seconds || panel.error_code) && (
                   <p className="alert alert-info chart-panel-reason" role="status">
-                    {panel.reason}
+                    {sanitizePanelReason(panel.reason) || ERROR_CODE_LABELS[String(panel.error_code || '').trim().toUpperCase()] || 'Provider reported limited chart availability.'}
+                    {Number(panel.retry_after_seconds) > 0
+                      ? ` Try again in about ${Math.ceil(Number(panel.retry_after_seconds))}s.`
+                      : ''}
+                    {panel.status === 'stale' ? ' Showing the last cached snapshot.' : ''}
                   </p>
                 )}
 
@@ -328,14 +353,29 @@ export default function ChartsView({
                           ? 'This region or timeframe is not supported by the provider.'
                           : panel.status === 'failed'
                             ? 'This provider chart could not be fetched right now.'
-                            : 'No ranked tracks returned for this panel.'}
+                            : panel.status === 'stale'
+                              ? 'Cached chart data is stale and no rows are available.'
+                              : 'No ranked tracks returned for this panel.'}
                     </p>
+                    {panel.status === 'failed' && (
+                      <div className="state-actions">
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => loadCharts(region, timeframe)}
+                        >
+                          <RefreshIcon width={13} height={13} />
+                          Retry
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <ol className="chart-list" aria-label={`Ranked tracks for ${panelTitle(panel)}`}>
                     {items.map((item, idx) => {
                       const track = adaptChartTrack(item.track, panel.provider);
                       if (!track) return null;
+                      const publishedRank = item.rank ?? item.position;
                       const key = getTrackKey(track);
                       const isActive = Boolean(activeTrackKey && key === activeTrackKey);
                       const artists = displayArtists(track.artists);
@@ -348,14 +388,16 @@ export default function ChartsView({
 
                       return (
                         <li
-                          key={`${panel.provider}:${item.rank}:${key}:${idx}`}
+                          key={`${panel.provider}:${publishedRank ?? key}:${key}:${idx}`}
                           className={`chart-row ${isActive ? 'is-active' : ''}`.trim()}
                         >
                           <div className="chart-rank-cell">
                             {isActive ? (
                               <SignalBars />
                             ) : (
-                              <span className="chart-rank tabular">{formatCount(item.rank)}</span>
+                              <span className="chart-rank tabular">
+                                {publishedRank != null ? formatCount(publishedRank) : '—'}
+                              </span>
                             )}
                             {hasDelta && (
                               <span

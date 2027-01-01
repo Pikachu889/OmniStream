@@ -300,6 +300,18 @@ export function searchCatalog(query, signal, token, providers, options = {}) {
   });
 }
 
+export function resolveCatalogArtist({ name = '', trackId = null, provider = '', externalId = '' } = {}, token = '', signal) {
+  const params = new URLSearchParams();
+  if (name) params.set('name', String(name));
+  if (trackId != null && String(trackId).trim() !== '') params.set('track_id', String(trackId));
+  if (provider) params.set('provider', String(provider));
+  if (externalId) params.set('external_id', String(externalId));
+  return request(`/api/catalog/artists/resolve?${params.toString()}`, {
+    ...(signal ? { signal } : {}),
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
 export function fetchCatalogEntityTracks(provider, kind, id, { limit = 20, cursor = '' } = {}, token = '', signal) {
   const params = new URLSearchParams({ limit: String(limit) });
   if (cursor) params.set('cursor', cursor);

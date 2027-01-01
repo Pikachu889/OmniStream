@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchCatalogEntityTracks } from '../api';
 import TrackArtwork from './ui/TrackArtwork';
 import ProviderMark from './ui/ProviderMark';
@@ -12,6 +12,7 @@ import {
   ExternalIcon,
   ListPlusIcon,
   PlayIcon,
+  PlusIcon,
   QueueIcon,
   SignalBars,
 } from './ui/Icons';
@@ -20,10 +21,24 @@ import { getTrackKey } from '../lib/queue';
 import { buildStatsKey } from '../lib/listeningOccurrence';
 import { likesStore } from '../lib/likes';
 
+const RELEASE_GROUP_LABELS = {
+  album: 'Album',
+  single: 'Single',
+  appears_on: 'Appears on',
+  compilation: 'Compilation',
+};
+
+function formatReleaseGroup(group) {
+  if (!group) return '';
+  const key = String(group).toLowerCase();
+  return RELEASE_GROUP_LABELS[key] || '';
+}
+
 function entityKicker(entity) {
   if (!entity) return 'Artist discography';
-  if (entity.kind === 'channel') return 'YouTube channel';
+  if (entity.catalog_kind === 'channel_videos' || entity.kind === 'channel') return 'YouTube channel videos';
   if (entity.kind === 'album') return entity.provider ? `${entity.provider} album` : 'Album';
+  if (entity.catalog_kind === 'local_catalog') return 'Local artist catalog';
   return entity.provider ? `${entity.provider} artist` : 'Artist discography';
 }
 
@@ -41,11 +56,14 @@ function normalizeTrackItem(item, defaultProvider = '') {
 export default function ArtistView({
   artist,
   entity = null,
+  resolutionStatus = '',
+  resolutionReason = '',
   activeTrack,
   onPlayTrack,
   onPlayAll,
   onPlayNext,
   onAddToQueue,
+  onSaveToLibrary,
   onOpenCredits,
   onOpenEntity,
   onTracksLoaded,
@@ -57,12 +75,14 @@ export default function ArtistView({
 }) {
   const [entityData, setEntityData] = useState(null);
   const [entityTracks, setEntityTracks] = useState([]);
+  const [entityTopTracks, setEntityTopTracks] = useState([]);
   const [entityAlbums, setEntityAlbums] = useState([]);
   const [nextCursor, setNextCursor] = useState(null);
   const [availability, setAvailability] = useState(null);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
+  const [sortOrder, setSortOrder] = useState('release'); // 'release' | 'played' | 'unplayed'
   const abortRef = useRef(null);
 
   const entityKey = entity
@@ -99,20 +119,30 @@ export default function ArtistView({
       const incoming = (res?.tracks || [])
         .map((t) => normalizeTrackItem(t, provider))
         .filter(Boolean);
+      const incomingTop = Array.isArray(res?.top_tracks)
+        ? res.top_tracks.map((t) => normalizeTrackItem(t, provider)).filter(Boolean)
+        : [];
       setEntityData(res?.entity || entity);
       setAvailability(res?.availability || null);
+      if (!append) setEntityTopTracks(incomingTop);
       setEntityAlbums(Array.isArray(res?.albums) ? res.albums : []);
       setNextCursor(res?.next_cursor || null);
       setEntityTracks((prev) => {
-        if (!append) return incoming;
         const seen = new Set(prev.map((t) => getTrackKey(t)));
-        return [...prev, ...incoming.filter((t) => !seen.has(getTrackKey(t)))];
+        if (!append) seen.clear();
+        const distinct = incoming.filter((t) => {
+          if (seen.has(getTrackKey(t))) return false;
+          seen.add(getTrackKey(t));
+          return true;
+        });
+        return append ? [...prev, ...distinct] : distinct;
       });
-      if (authToken && incoming.length) {
-        likesStore.hydrateFromTracks(incoming, authToken);
+      const toHydrate = append ? incoming : [...incomingTop, ...incoming];
+      if (authToken && toHydrate.length) {
+        likesStore.hydrateFromTracks(toHydrate, authToken);
       }
-      if (incoming.length) {
-        onTracksLoaded?.(incoming);
+      if (toHydrate.length) {
+        onTracksLoaded?.(toHydrate);
       }
     } catch (err) {
       if (err?.name !== 'AbortError' && !controller.signal.aborted) {
@@ -130,17 +160,38 @@ export default function ArtistView({
     if (!hasRemoteEntity) {
       setEntityData(null);
       setEntityTracks([]);
+      setEntityTopTracks([]);
       setEntityAlbums([]);
       setNextCursor(null);
       setAvailability(null);
       setLoading(false);
       setLoadingMore(false);
       setError('');
+      setSortOrder('release');
       return undefined;
     }
+    setSortOrder('release');
     loadEntityPage({ cursor: '', append: false });
     return () => abortRef.current?.abort();
   }, [entityKey, hasRemoteEntity, loadEntityPage]);
+
+  const rawDisplayTracks = hasRemoteEntity ? entityTracks : (artist?.tracks || []);
+  const hasPlayedAnnotations = useMemo(
+    () => rawDisplayTracks.some((t) => t?.played === true),
+    [rawDisplayTracks]
+  );
+  const sortedTracks = useMemo(() => {
+    if (sortOrder === 'release') return rawDisplayTracks;
+    return rawDisplayTracks
+      .map((track, idx) => ({ track, idx }))
+      .sort((a, b) => {
+        const ap = a.track?.played === true ? 1 : 0;
+        const bp = b.track?.played === true ? 1 : 0;
+        if (ap !== bp) return sortOrder === 'played' ? bp - ap : ap - bp;
+        return a.idx - b.idx;
+      })
+      .map((entry) => entry.track);
+  }, [rawDisplayTracks, sortOrder]);
 
   if (!hasRemoteEntity && !artist) {
     return (
@@ -164,18 +215,22 @@ export default function ArtistView({
     ? (resolvedEntity.name || resolvedEntity.title || 'Unknown')
     : artist.name;
   const displayArtwork = resolvedEntity ? resolvedEntity.artwork_url : artist.artwork_url;
-  const displayTracks = hasRemoteEntity ? entityTracks : artist.tracks;
+  const displayTracks = sortedTracks;
   const displaySubtitle = resolvedEntity
     ? [
         resolvedEntity.artist || (Array.isArray(resolvedEntity.artists) ? resolvedEntity.artists.join(', ') : ''),
-        `${formatCount(displayTracks.length)} track${displayTracks.length === 1 ? '' : 's'} loaded`,
-        entityAlbums.length > 0 ? `${entityAlbums.length} album${entityAlbums.length === 1 ? '' : 's'}` : '',
+        `${formatCount(rawDisplayTracks.length)} track${rawDisplayTracks.length === 1 ? '' : 's'} loaded`,
+        entityAlbums.length > 0 ? `${entityAlbums.length} release${entityAlbums.length === 1 ? '' : 's'}` : '',
       ].filter(Boolean).join(' · ')
     : `${formatCount(artist.trackCount)} track${artist.trackCount === 1 ? '' : 's'}${artist.albums.length > 0 ? ` · ${artist.albums.length} album${artist.albums.length === 1 ? '' : 's'}` : ''}`;
 
   const canonicalUrl = resolvedEntity?.canonical_url || null;
   const isCircle = resolvedEntity ? resolvedEntity.kind !== 'album' : true;
+  const isChannelVideos = resolvedEntity?.catalog_kind === 'channel_videos' || resolvedEntity?.kind === 'channel';
   const availabilityProblem = availability && availability.status && availability.status !== 'available' && availability.status !== 'ok';
+  const showResolutionNotice = Boolean(
+    resolutionStatus && ['local_only', 'ambiguous', 'not_found'].includes(resolutionStatus)
+  );
 
   return (
     <section aria-labelledby="artist-discography-title" className="center-inner playlist-hero-wash">
@@ -238,6 +293,25 @@ export default function ArtistView({
         </aside>
 
         <div className="playlist-split-main">
+          {showResolutionNotice && (
+            <div className="alert alert-info mb-3" role="status">
+              <strong>
+                {resolutionStatus === 'ambiguous'
+                  ? 'Multiple matches found:'
+                  : resolutionStatus === 'not_found'
+                    ? 'Provider profile unavailable:'
+                    : 'Local catalog:'}
+              </strong>{' '}
+              {resolutionReason || 'Showing matching tracks from your OmniStream library.'}
+            </div>
+          )}
+
+          {isChannelVideos && (
+            <div className="alert alert-info mb-3" role="status">
+              Showing videos published by this YouTube channel. Uploads may include live performances, mixes, or clips rather than a curated studio discography.
+            </div>
+          )}
+
           {availabilityProblem && (
             <div className="alert alert-warn mb-3" role="status">
               <strong>{availability.status.replace(/_/g, ' ')}:</strong>{' '}
@@ -291,7 +365,143 @@ export default function ArtistView({
             </div>
           )}
 
+          {entityTopTracks.length > 0 && (
+            <section className="mb-5" aria-label={`Top tracks for ${displayName}`}>
+              <h2 className="search-entity-heading mb-2">Top tracks</h2>
+              <div className="track-table-wrap">
+                <ol aria-label={`Top tracks for ${displayName}`}>
+                  {entityTopTracks.map((track, idx) => {
+                    const isActive = activeKey && getTrackKey(track) === activeKey;
+                    const isLive = track._kind === 'live';
+                    const artistsText = displayArtists(track.artists);
+                    const durationLabel = isLive && track.duration_ms
+                      ? formatMilliseconds(track.duration_ms)
+                      : (track.duration_seconds ? formatDuration(track.duration_seconds) : 'Live');
+                    return (
+                      <li
+                        key={`top-${getTrackKey(track)}-${idx}`}
+                        className={`track-row playlist-split-row ${isActive ? 'is-active' : ''}`}
+                      >
+                        <div className="track-index-cell">
+                          {isActive ? (
+                            <SignalBars />
+                          ) : (
+                            <span className="track-index" aria-hidden="true">{idx + 1}</span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onPlayTrack(track)}
+                            className="track-hover-play"
+                            aria-label={`Play ${track.title}`}
+                          >
+                            <PlayIcon />
+                          </button>
+                        </div>
+
+                        <div className="track-main">
+                          <TrackArtwork
+                            src={isLive ? track.artwork_url : track.cover_art_url}
+                            title={track.title}
+                            artists={artistsText}
+                            size={40}
+                            active={isActive}
+                          />
+                          <div className="min-w-0">
+                            <div className="track-title-line">
+                              <button
+                                type="button"
+                                onClick={() => onPlayTrack(track)}
+                                className="track-title-btn"
+                              >
+                                {track.title}
+                              </button>
+                              {track.played === true && (
+                                <span className="badge badge-muted">Played</span>
+                              )}
+                              {isLive && track.provider && (
+                                <span className="badge badge-signal">{track.provider}</span>
+                              )}
+                            </div>
+                            <p className="track-sub">{track.album_title || artistsText}</p>
+                          </div>
+                        </div>
+
+                        <span className="track-time">{durationLabel}</span>
+
+                        <div className="flex items-center justify-end gap-0.5">
+                          <LikeButton
+                            track={track}
+                            authToken={authToken}
+                            onRequireAuth={onRequireAuth}
+                            onError={onLikeError}
+                          />
+                          <ContextMenu
+                            label={`Actions for ${track.title}`}
+                            items={[
+                              {
+                                id: 'play',
+                                label: 'Play now',
+                                icon: <PlayIcon width={13} height={13} />,
+                                onSelect: () => onPlayTrack(track),
+                              },
+                              {
+                                id: 'play-next',
+                                label: 'Play next',
+                                icon: <QueueIcon width={14} height={14} />,
+                                onSelect: () => onPlayNext(track),
+                              },
+                              {
+                                id: 'add-queue',
+                                label: 'Add to queue',
+                                icon: <ListPlusIcon width={14} height={14} />,
+                                onSelect: () => onAddToQueue(track),
+                              },
+                              ...(isLive && onSaveToLibrary ? [{
+                                id: 'save',
+                                label: 'Save to Library',
+                                icon: <PlusIcon width={14} height={14} />,
+                                onSelect: () => onSaveToLibrary(track),
+                              }] : []),
+                              ...(onOpenCredits ? [{
+                                id: 'credits',
+                                label: 'Song credits',
+                                icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></svg>,
+                                onSelect: () => onOpenCredits(track),
+                              }] : []),
+                            ]}
+                          />
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </div>
+            </section>
+          )}
+
           {displayTracks.length > 0 && (
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <h2 className="search-entity-heading">
+                  {isChannelVideos ? 'Channel videos' : 'Tracks'}
+                </h2>
+                {hasPlayedAnnotations && (
+                  <div className="flex items-center gap-1.5">
+                    <label htmlFor="artist-track-sort" className="text-xs text-muted">Sort</label>
+                    <select
+                      id="artist-track-sort"
+                      className="field charts-select"
+                      style={{ width: 'auto' }}
+                      value={sortOrder}
+                      onChange={(e) => setSortOrder(e.target.value)}
+                    >
+                      <option value="release">Release order</option>
+                      <option value="played">Played first</option>
+                      <option value="unplayed">Unplayed first</option>
+                    </select>
+                  </div>
+                )}
+              </div>
             <div className="track-table-wrap">
               <ol aria-label={`Tracks for ${displayName}`}>
                 {displayTracks.map((track, idx) => {
@@ -343,6 +553,9 @@ export default function ArtistView({
                             >
                               {track.title}
                             </button>
+                            {track.played === true && (
+                              <span className="badge badge-muted">Played</span>
+                            )}
                             {isLive && track.provider && (
                               <span className="badge badge-signal">{track.provider}</span>
                             )}
@@ -391,6 +604,12 @@ export default function ArtistView({
                               icon: <ListPlusIcon width={14} height={14} />,
                               onSelect: () => onAddToQueue(track),
                             },
+                            ...(isLive && onSaveToLibrary ? [{
+                              id: 'save',
+                              label: 'Save to Library',
+                              icon: <PlusIcon width={14} height={14} />,
+                              onSelect: () => onSaveToLibrary(track),
+                            }] : []),
                             ...(onOpenCredits ? [{
                               id: 'credits',
                               label: 'Song credits',
@@ -404,6 +623,7 @@ export default function ArtistView({
                   );
                 })}
               </ol>
+            </div>
             </div>
           )}
 
@@ -422,12 +642,13 @@ export default function ArtistView({
           )}
 
           {entityAlbums.length > 0 && (
-            <section className="search-entity-section mt-6" aria-label="Albums">
-              <h2 className="search-entity-heading">Albums</h2>
+            <section className="search-entity-section mt-6" aria-label="Releases">
+              <h2 className="search-entity-heading">Releases</h2>
               <div className="search-entity-row">
                 {entityAlbums.map((album, idx) => {
                   const albumTitle = album.title || album.name || 'Untitled album';
                   const albumProvider = album.provider || resolvedEntity?.provider || 'Local';
+                  const groupLabel = formatReleaseGroup(album.release_group);
                   const albumPayload = {
                     ...album,
                     kind: 'album',
@@ -452,8 +673,9 @@ export default function ArtistView({
                       <span className="min-w-0 flex-1 text-left">
                         <span className="block truncate text-sm font-semibold">{albumTitle}</span>
                         <span className="block truncate text-xs text-muted">
-                          {album.release_date || albumProvider}
-                          {album.track_count ? ` · ${formatCount(album.track_count)} track${Number(album.track_count) === 1 ? '' : 's'}` : ''}
+                          {[groupLabel, album.release_date || albumProvider, album.track_count ? `${formatCount(album.track_count)} track${Number(album.track_count) === 1 ? '' : 's'}` : '']
+                            .filter(Boolean)
+                            .join(' · ')}
                         </span>
                       </span>
                     </button>

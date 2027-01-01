@@ -677,3 +677,91 @@ test('Phase 16: catalog search surfaces YouTube timeout classification without b
   });
   global.fetch = originalFetch;
 });
+
+test('Spotify artist catalog collects release tracks, removes provider duplicates, and reports incomplete album reads', async () => {
+  const originalFetch = global.fetch;
+  const artistId = 'AbCdEfGhIjKlMnOpQrStUv';
+  const albumIds = [
+    'AAAAAAAAAAAAAAAAAAAAAA',
+    'BBBBBBBBBBBBBBBBBBBBBB',
+    'CCCCCCCCCCCCCCCCCCCCCC',
+    'DDDDDDDDDDDDDDDDDDDDDD',
+    'EEEEEEEEEEEEEEEEEEEEEE',
+  ];
+  const trackIds = [
+    '1111111111111111111111',
+    '2222222222222222222222',
+    '3333333333333333333333',
+    '4444444444444444444444',
+  ];
+  let failSecondAlbum = false;
+  const calls = [];
+  const track = (id, name, isrc) => ({
+    id,
+    name,
+    artists: [{ id: artistId, name: 'Mock Artist' }],
+    duration_ms: 180000,
+    external_ids: { isrc },
+    external_urls: { spotify: `https://open.spotify.com/track/${id}` },
+    is_playable: true,
+  });
+
+  global.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    calls.push(parsed.pathname + parsed.search);
+    if (parsed.pathname === `/v1/artists/${artistId}`) {
+      return new Response(JSON.stringify({
+        id: artistId, name: 'Mock Artist', genres: ['Indie Rock'], images: [],
+      }), { status: 200 });
+    }
+    if (parsed.pathname === `/v1/artists/${artistId}/albums`) {
+      return new Response(JSON.stringify({
+        items: albumIds.map((id, idx) => ({
+          id,
+          name: `Release ${idx + 1}`,
+          album_type: idx === 0 ? 'album' : 'single',
+          artists: [{ id: artistId, name: 'Mock Artist' }],
+          total_tracks: 2,
+          release_date: '2024-01-01',
+        })),
+        next: 'https://api.spotify.com/v1/artists/next',
+      }), { status: 200 });
+    }
+    if (parsed.pathname === `/v1/artists/${artistId}/top-tracks`) {
+      return new Response(JSON.stringify({
+        tracks: [track(trackIds[0], 'Top Track', 'USAAA1111111')],
+      }), { status: 200 });
+    }
+    const albumIndex = albumIds.indexOf(parsed.pathname.split('/')[3]);
+    if (parsed.pathname.startsWith('/v1/albums/') && parsed.pathname.endsWith('/tracks')) {
+      if (failSecondAlbum && albumIndex === 1) {
+        return new Response('{}', { status: 503 });
+      }
+      const byAlbum = [
+        [track(trackIds[0], 'Release Track One', 'USAAA1111111'), track(trackIds[1], 'Release Track Two', 'USAAA2222222')],
+        [track(trackIds[0], 'Release Track One', 'USAAA1111111'), track(trackIds[2], 'Release Track Three', 'USAAA3333333')],
+        [track(trackIds[3], 'Release Track Four', 'USAAA4444444')],
+        [],
+      ];
+      return new Response(JSON.stringify({ items: byAlbum[albumIndex] || [] }), { status: 200 });
+    }
+    throw new Error(`Unexpected Spotify URL: ${parsed.href}`);
+  };
+
+  try {
+    const complete = await spotifyAdapter.getArtistCatalog(artistId, { accessToken: 'mock-token', limit: 25 });
+    assert.equal(complete.tracks.length, 4, 'release tracks include unheard catalog tracks and dedupe cross-release duplicates');
+    assert.deepEqual(complete.tracks.map((item) => item.external_id), trackIds);
+    assert.equal(complete.top_tracks.length, 1);
+    assert.equal(complete.next_cursor, '4', 'release paging advances by the four albums processed');
+    assert.ok(calls.some((path) => path.includes('include_groups=album,single,appears_on')));
+
+    calls.length = 0;
+    failSecondAlbum = true;
+    const partial = await spotifyAdapter.getArtistCatalog(artistId, { accessToken: 'mock-token', limit: 25 });
+    assert.equal(partial.availability.status, 'partial', 'a failed release track request must not be reported as a complete discography');
+    assert.ok(partial.tracks.length > 0);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

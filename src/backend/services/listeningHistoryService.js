@@ -250,10 +250,41 @@ async function writeObservations(query, userId, observations) {
     [userId, kind, ...chunk.map(o => o.source_key)]);
     const seen = new Set(prior.map(o => o.source_key));
     const fresh = [];
+    const existingAppUpdates = [];
     for (const observation of chunk) {
-      if (seen.has(observation.source_key)) result.duplicates++;
-      else fresh.push(observation);
+      if (seen.has(observation.source_key)) {
+        result.duplicates++;
+        if (kind === 'app' && Number.isFinite(Number(observation.listened_ms))) {
+          existingAppUpdates.push(observation);
+        }
+      } else {
+        fresh.push(observation);
+      }
       seen.add(observation.source_key);
+    }
+    if (existingAppUpdates.length) {
+      const affectedListenIds = new Set();
+      for (const observation of existingAppUpdates) {
+        const obsRows = await query(
+          `SELECT observation_id, CAST(listen_id AS CHAR) AS listen_id
+           FROM User_Listen_Observations
+           WHERE user_id = ? AND source_kind = 'app' AND source_key = ?
+           LIMIT 1`,
+          [userId, observation.source_key]
+        );
+        if (obsRows.length) {
+          await query(
+            `UPDATE User_Listen_Observations
+             SET listened_ms = GREATEST(COALESCE(listened_ms, 0), ?)
+             WHERE observation_id = ? AND user_id = ?`,
+            [Math.max(0, Math.round(Number(observation.listened_ms))), obsRows[0].observation_id, userId]
+          );
+          if (obsRows[0].listen_id) affectedListenIds.add(String(obsRows[0].listen_id));
+        }
+      }
+      if (affectedListenIds.size > 0) {
+        await rebuildListens(query, userId, [...affectedListenIds]);
+      }
     }
     if (!fresh.length) continue;
     const links = await spotifyLinks(query, userId, fresh);
@@ -314,13 +345,51 @@ function appRows(query, userId, occurrenceId, verifiedYouTube) {
       AND (mt.master_track_id IS NULL OR (${genuineTrack('mt', 'h.user_id')}))
       AND (h.source_used <> 'YouTube' OR mt.master_track_id IS NOT NULL OR ?)
       AND NOT EXISTS (SELECT 1 FROM User_Listen_Observations o WHERE o.user_id = h.user_id
-        AND o.source_kind = 'app' AND o.source_key = CONVERT(LOWER(h.occurrence_id) USING utf8mb4) COLLATE utf8mb4_bin)
+        AND o.source_kind = 'app' AND o.source_key = CONVERT(LOWER(h.occurrence_id) USING utf8mb4) COLLATE utf8mb4_bin
+        AND COALESCE(o.listened_ms, 0) >= h.duration_listened_seconds * 1000)
       ${occurrenceId ? 'AND h.occurrence_id = ?' : ''}
     ORDER BY h.history_id LIMIT ${CHUNK_SIZE}`, [userId, Boolean(verifiedYouTube), ...(occurrenceId ? [occurrenceId] : [])]);
 }
 
-async function syncAppOccurrence(userId, occurrenceId, { verifiedYouTube = false } = {}) {
+async function syncAppOccurrence(userId, occurrenceId, { verifiedYouTube = false, updateExisting = false, durationMs = null } = {}) {
   if (typeof db.getPool().getConnection !== 'function') return;
+  if (updateExisting && occurrenceId) {
+    const sourceKey = String(occurrenceId).trim().toLowerCase();
+    await transaction(async query => {
+      await lockUser(query, userId);
+      const existingObs = await query(
+        `SELECT observation_id, CAST(listen_id AS CHAR) AS listen_id, listened_ms
+         FROM User_Listen_Observations
+         WHERE user_id = ? AND source_kind = 'app' AND source_key = ?
+         LIMIT 1`,
+        [userId, sourceKey]
+      );
+      if (existingObs.length) {
+        const obs = existingObs[0];
+        const targetMs = Number.isFinite(Number(durationMs)) && Number(durationMs) >= 0
+          ? Math.round(Number(durationMs))
+          : 0;
+        await query(
+          `UPDATE User_Listen_Observations
+           SET listened_ms = GREATEST(COALESCE(listened_ms, 0), ?)
+           WHERE observation_id = ? AND user_id = ?`,
+          [targetMs, obs.observation_id, userId]
+        );
+        if (obs.listen_id) {
+          await rebuildListens(query, userId, [String(obs.listen_id)]);
+        }
+        return;
+      }
+      const rows = await appRows(query, userId, occurrenceId, verifiedYouTube);
+      await writeObservations(query, userId, rows.map(row => ({
+        ...row,
+        source_kind: 'app',
+        listened_ms: Math.max(Number(row.listened_ms) || 0, Number.isFinite(Number(durationMs)) ? Math.round(Number(durationMs)) : 0),
+        artists: artistNames(row.catalog_artists ?? row.snapshot_artists?.split(',').map(a => a.trim())),
+      })));
+    });
+    return;
+  }
   await syncAppRows(userId, occurrenceId, verifiedYouTube);
 }
 

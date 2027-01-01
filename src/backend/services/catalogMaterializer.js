@@ -1,8 +1,71 @@
 const db = require('../config/db');
 const { ADAPTERS, normalizeArtworkUrl } = require('../providers');
+const { normalizeCanonicalGenre } = require('../providers/baseAdapter');
 const { getSearchTrie } = require('./dsaRegistry');
 const { findBestCandidateMatch } = require('./trackMatcher');
 const { scheduleTrackGenreEnrichment } = require('./musicBrainzService');
+
+function isGenreSourceEnumError(err) {
+  return Boolean(
+    err
+    && (err.code === 'WARN_DATA_TRUNCATED'
+      || err.code === 'ER_TRUNCATED_WRONG_VALUE_FOR_FIELD'
+      || err.errno === 1265)
+  );
+}
+
+async function resolveGenreId(connection, genreName) {
+  const [existing] = await connection.execute(
+    `SELECT genre_id FROM Genres WHERE LOWER(genre_name) = LOWER(?) LIMIT 1`,
+    [genreName]
+  );
+  if (existing[0]?.genre_id) return existing[0].genre_id;
+  const [created] = await connection.execute(
+    `INSERT IGNORE INTO Genres (genre_name) VALUES (?)`,
+    [genreName]
+  );
+  if (created.insertId) return created.insertId;
+  const [fallback] = await connection.execute(
+    `SELECT genre_id FROM Genres WHERE LOWER(genre_name) = LOWER(?) LIMIT 1`,
+    [genreName]
+  );
+  return fallback[0]?.genre_id || null;
+}
+
+async function applyVerifiedProviderGenre(connection, { masterTrackId, provider, genreName, genreReference = null }) {
+  const canonical = normalizeCanonicalGenre(genreName);
+  if (!canonical || !masterTrackId) return false;
+  const genreId = await resolveGenreId(connection, canonical);
+  if (!genreId) return false;
+
+  let updateRes;
+  try {
+    [updateRes] = await connection.execute(
+      `UPDATE Master_Tracks SET genre_id = ?, genre_source = 'provider'
+       WHERE master_track_id = ? AND genre_source = 'unknown'`,
+      [genreId, masterTrackId]
+    );
+  } catch (err) {
+    if (!isGenreSourceEnumError(err)) throw err;
+    [updateRes] = await connection.execute(
+      `UPDATE Master_Tracks SET genre_id = ?, genre_source = 'preserved'
+       WHERE master_track_id = ? AND genre_source = 'unknown'`,
+      [genreId, masterTrackId]
+    );
+  }
+
+  if (!updateRes?.affectedRows) return false;
+
+  await connection.execute(
+    `INSERT INTO Track_Metadata_Provenance
+      (master_track_id, field_name, field_value, source_name, source_recording_id, match_score)
+     VALUES (?, 'genre', ?, ?, ?, 100.00)
+     ON DUPLICATE KEY UPDATE field_value = VALUES(field_value), match_score = VALUES(match_score), created_at = NOW()`,
+    [masterTrackId, canonical, String(provider || 'Provider').slice(0, 40), genreReference ? String(genreReference).slice(0, 64) : null]
+  ).catch(() => {});
+
+  return true;
+}
 
 async function ensureCatalogTrackArtists(connection, masterTrackId, artists = []) {
   const names = [...new Map(
@@ -93,6 +156,11 @@ async function materializeProviderTrack({
     playable: verified.playable,
   };
   const artworkUrl = normalizeArtworkUrl(verifiedItem.artwork_url || verified.artwork_url);
+  // ONLY trust server-verified adapter genre metadata; never client-submitted item.genre
+  const verifiedGenreName = normalizeCanonicalGenre(verified.genre_name);
+  const verifiedGenreRef = verifiedGenreName && typeof verified.genre_reference === 'string' && verified.genre_reference.trim()
+    ? verified.genre_reference.trim().slice(0, 64)
+    : (verifiedGenreName ? `${provider.toLowerCase()}:${externalId}`.slice(0, 64) : null);
 
   let connection;
   try {
@@ -107,6 +175,9 @@ async function materializeProviderTrack({
 
     let masterTrackId = bySource[0]?.master_track_id || null;
     const existingSource = Boolean(bySource.length);
+    let createdNewTrack = false;
+    let appliedProviderGenre = false;
+
     if (!masterTrackId && isrc) {
       const [byIsrc] = await connection.execute(
         `SELECT master_track_id FROM Master_Tracks WHERE isrc_code = ? AND is_demo = FALSE LIMIT 1`,
@@ -130,24 +201,66 @@ async function materializeProviderTrack({
       if (match.outcome === 'auto_match') {
         masterTrackId = match.master_track_id;
       } else {
-        const [genres] = await connection.execute(
-          `SELECT genre_id FROM Genres WHERE genre_name = 'Unclassified' LIMIT 1`
-        );
-        let genreId = genres[0]?.genre_id;
-        if (!genreId) {
-          const [genreResult] = await connection.execute(
-            `INSERT INTO Genres (genre_name) VALUES ('Unclassified')`
-          );
-          genreId = genreResult.insertId;
-        }
         const durationSec = Math.max(Math.round((Number(durationMs) || 0) / 1000), 1);
-        const [trackRes] = await connection.execute(
-          `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, genre_source, artwork_url)
-           VALUES (?, ?, ?, ?, 'Active', FALSE, 'unknown', ?)`,
-          [genreId, title.slice(0, 255), durationSec, isrc || null, artworkUrl]
-        );
-        masterTrackId = trackRes.insertId;
+        if (verifiedGenreName) {
+          const providerGenreId = await resolveGenreId(connection, verifiedGenreName);
+          if (providerGenreId) {
+            let trackRes;
+            try {
+              [trackRes] = await connection.execute(
+                `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, genre_source, artwork_url)
+                 VALUES (?, ?, ?, ?, 'Active', FALSE, 'provider', ?)`,
+                [providerGenreId, title.slice(0, 255), durationSec, isrc || null, artworkUrl]
+              );
+            } catch (err) {
+              if (!isGenreSourceEnumError(err)) throw err;
+              [trackRes] = await connection.execute(
+                `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, genre_source, artwork_url)
+                 VALUES (?, ?, ?, ?, 'Active', FALSE, 'preserved', ?)`,
+                [providerGenreId, title.slice(0, 255), durationSec, isrc || null, artworkUrl]
+              );
+            }
+            masterTrackId = trackRes.insertId;
+            createdNewTrack = true;
+            appliedProviderGenre = true;
+            await connection.execute(
+              `INSERT INTO Track_Metadata_Provenance
+                (master_track_id, field_name, field_value, source_name, source_recording_id, match_score)
+               VALUES (?, 'genre', ?, ?, ?, 100.00)
+               ON DUPLICATE KEY UPDATE field_value = VALUES(field_value), match_score = VALUES(match_score), created_at = NOW()`,
+              [masterTrackId, verifiedGenreName, provider, verifiedGenreRef]
+            ).catch(() => {});
+          }
+        }
+        if (!masterTrackId) {
+          const [genres] = await connection.execute(
+            `SELECT genre_id FROM Genres WHERE genre_name = 'Unclassified' LIMIT 1`
+          );
+          let genreId = genres[0]?.genre_id;
+          if (!genreId) {
+            const [genreResult] = await connection.execute(
+              `INSERT INTO Genres (genre_name) VALUES ('Unclassified')`
+            );
+            genreId = genreResult.insertId;
+          }
+          const [trackRes] = await connection.execute(
+            `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, genre_source, artwork_url)
+             VALUES (?, ?, ?, ?, 'Active', FALSE, 'unknown', ?)`,
+            [genreId, title.slice(0, 255), durationSec, isrc || null, artworkUrl]
+          );
+          masterTrackId = trackRes.insertId;
+          createdNewTrack = true;
+        }
       }
+    }
+
+    if (!createdNewTrack && verifiedGenreName) {
+      appliedProviderGenre = await applyVerifiedProviderGenre(connection, {
+        masterTrackId,
+        provider,
+        genreName: verifiedGenreName,
+        genreReference: verifiedGenreRef,
+      });
     }
 
     if (artworkUrl) {
@@ -216,12 +329,15 @@ async function materializeProviderTrack({
 
     await connection.commit();
     getSearchTrie(true).catch(() => {});
-    scheduleTrackGenreEnrichment(masterTrackId, {
-      title,
-      artists: verifiedItem.artists,
-      isrc,
-      duration_ms: durationMs,
-    });
+    if (!appliedProviderGenre) {
+      scheduleTrackGenreEnrichment(masterTrackId, {
+        title,
+        artists: verifiedItem.artists,
+        album_title: verifiedItem.album_title || verified.album_title || null,
+        isrc,
+        duration_ms: durationMs,
+      });
+    }
 
     return {
       master_track_id: Number(masterTrackId),
@@ -237,6 +353,9 @@ async function materializeProviderTrack({
 }
 
 module.exports = {
+  isGenreSourceEnumError,
+  resolveGenreId,
+  applyVerifiedProviderGenre,
   ensureCatalogTrackArtists,
   materializeProviderTrack,
 };

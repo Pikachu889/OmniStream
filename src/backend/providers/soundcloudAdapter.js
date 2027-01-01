@@ -1,5 +1,6 @@
 const {
   ProviderError,
+  normalizeCanonicalGenre,
   normalizeProviderTrack,
   requestProviderJson,
 } = require('./baseAdapter');
@@ -404,6 +405,7 @@ async function searchTracksPage(query, limit = 5, options = {}) {
   const rawItems = Array.isArray(data) ? data : data.collection || [];
   const items = rawItems.map((t) => {
     const canonical = t.permalink_url || null;
+    const genreName = normalizeCanonicalGenre(t.genre);
     return normalizeProviderTrack({
       provider: PROVIDER,
       external_id: String(t.id),
@@ -417,6 +419,9 @@ async function searchTracksPage(query, limit = 5, options = {}) {
         ? `https://w.soundcloud.com/player/?url=${encodeURIComponent(canonical)}`
         : null,
       playable: t.access === 'playable' || t.streamable !== false,
+      ...(genreName
+        ? { genre_name: genreName, genre_source: 'provider', genre_reference: t.id != null ? `sc:${t.id}` : null }
+        : {}),
     });
   });
 
@@ -511,6 +516,7 @@ async function verifySource(externalTrackId, streamUri, options = {}) {
   );
 
   const playable = Boolean(data.id) && (data.access === 'playable' || data.streamable !== false);
+  const genreName = normalizeCanonicalGenre(data.genre);
   return {
     playable,
     reason: playable ? 'Verified playable on SoundCloud' : 'Track not playable/embeddable on SoundCloud',
@@ -521,6 +527,13 @@ async function verifySource(externalTrackId, streamUri, options = {}) {
     ...(data.user?.username ? { artists: [String(data.user.username)] } : {}),
     ...(Number.isFinite(Number(data.duration)) ? { duration_ms: Number(data.duration) } : {}),
     ...(data.artwork_url ? { artwork_url: data.artwork_url } : {}),
+    ...(genreName
+      ? {
+          genre_name: genreName,
+          genre_source: 'provider',
+          genre_reference: data.id != null ? `sc:${data.id}` : `sc:${externalTrackId}`,
+        }
+      : {}),
   };
 }
 
@@ -602,6 +615,7 @@ async function fetchPlaylistTracksPage(accessToken, playlistId) {
   );
   const items = (data.tracks || []).map((t) => {
     const canonical = t.permalink_url || null;
+    const genreName = normalizeCanonicalGenre(t.genre);
     return normalizeProviderTrack({
       provider: PROVIDER,
       external_id: String(t.id),
@@ -615,6 +629,9 @@ async function fetchPlaylistTracksPage(accessToken, playlistId) {
         ? `https://w.soundcloud.com/player/?url=${encodeURIComponent(canonical)}&color=%2310b981&auto_play=false`
         : null,
       playable: t.access === 'playable' || t.streamable !== false,
+      ...(genreName
+        ? { genre_name: genreName, genre_source: 'provider', genre_reference: t.id != null ? `sc:${t.id}` : null }
+        : {}),
     });
   });
   return { items, nextCursor: null };

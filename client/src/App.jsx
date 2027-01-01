@@ -17,6 +17,7 @@ import {
   resolveStrictPlayback,
   addTracksToPlaylistBatch,
   recordListeningHistory,
+  resolveCatalogArtist,
   addTrackToPlaylist,
   fetchTrackStream,
   fetchUsers,
@@ -60,11 +61,13 @@ import {
   advanceOccurrenceProgress,
   buildFeedbackPayload,
   buildOccurrencePayload,
+  buildOccurrenceUpdatePayload,
   buildStatsKey,
   createOccurrenceState,
   generateOccurrenceId,
   isCompletionFeedback,
   shouldSendSkipFeedback,
+  shouldSyncOccurrenceDuration,
 } from './lib/listeningOccurrence';
 import {
   isSameResolvedSource,
@@ -87,12 +90,161 @@ import {
 } from './lib/queue';
 
 const AUTH_STORAGE_KEY = 'omnistream_auth';
+const SIDEBAR_COLLAPSED_KEY = 'omnistream.ui.sidebarCollapsed.v1';
+const PENDING_HISTORY_PREFIX = 'omnistream.history.pending.v1:';
+const PENDING_HISTORY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const PENDING_HISTORY_MAX_ENTRIES = 25;
+const HISTORY_CHECKPOINT_DELTA_SECONDS = 15;
 const STATS_LOCAL_POLL_MS = 4000;
 const STATS_REPORTED_TTL_MS = 90_000;
 const STATS_REQUEST_TIMEOUT_MS = 12_000;
 const DRIFT_STALE_MS = 60_000;
 const DRIFT_DEBOUNCE_MS = 450;
 const AdminDashboard = lazy(() => import('./components/AdminDashboard'));
+
+function loadSidebarCollapsed() {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_COLLAPSED_KEY);
+    if (raw === 'true' || raw === '1') return true;
+    if (raw === 'false' || raw === '0') return false;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function saveSidebarCollapsed(value) {
+  try {
+    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, value ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function getPendingHistoryKey(userId) {
+  return `${PENDING_HISTORY_PREFIX}${String(userId)}`;
+}
+
+function sanitizePendingHistoryEntry(raw, now = Date.now()) {
+  if (!raw || typeof raw !== 'object') return null;
+  const occurrenceId = typeof raw.occurrence_id === 'string' && /^[0-9a-f-]{16,64}$/i.test(raw.occurrence_id)
+    ? raw.occurrence_id
+    : '';
+  const sourceUsed = typeof raw.source_used === 'string' ? raw.source_used.trim().slice(0, 64) : '';
+  const duration = Math.round(Number(raw.duration_listened_seconds) || 0);
+  const savedAt = Number(raw.savedAt);
+  if (!occurrenceId || !sourceUsed || duration <= 0 || !Number.isFinite(savedAt)) return null;
+  if (now - savedAt > PENDING_HISTORY_MAX_AGE_MS || savedAt > now + 5 * 60 * 1000) return null;
+  const entry = {
+    occurrence_id: occurrenceId,
+    source_used: sourceUsed,
+    duration_listened_seconds: duration,
+    update_only: Boolean(raw.update_only),
+    savedAt,
+  };
+  if (raw.master_track_id != null && Number.isInteger(Number(raw.master_track_id)) && Number(raw.master_track_id) > 0) {
+    entry.master_track_id = Number(raw.master_track_id);
+  }
+  if (typeof raw.external_id === 'string' && raw.external_id.trim()) {
+    entry.external_id = raw.external_id.trim().slice(0, 255);
+  }
+  if (typeof raw.track_title === 'string' && raw.track_title.trim()) {
+    entry.track_title = raw.track_title.trim().slice(0, 255);
+  }
+  if (typeof raw.track_artists === 'string' && raw.track_artists.trim()) {
+    entry.track_artists = raw.track_artists.trim().slice(0, 255);
+  }
+  if (typeof raw.artwork_url === 'string' && raw.artwork_url.startsWith('https://') && !raw.artwork_url.includes('cdn.omnistream.local')) {
+    try {
+      const parsed = new URL(raw.artwork_url);
+      if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
+        entry.artwork_url = parsed.href;
+      }
+    } catch {
+      // Omit invalid artwork URL
+    }
+  }
+  return entry;
+}
+
+function readPendingHistoryQueue(userId) {
+  if (!userId) return [];
+  try {
+    const raw = localStorage.getItem(getPendingHistoryKey(userId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const now = Date.now();
+    const cleaned = parsed.map((item) => sanitizePendingHistoryEntry(item, now)).filter(Boolean);
+    if (cleaned.length !== parsed.length) {
+      writePendingHistoryQueue(userId, cleaned);
+    }
+    return cleaned.slice(-PENDING_HISTORY_MAX_ENTRIES);
+  } catch {
+    return [];
+  }
+}
+
+function writePendingHistoryQueue(userId, entries) {
+  if (!userId) return;
+  try {
+    const key = getPendingHistoryKey(userId);
+    if (!Array.isArray(entries) || entries.length === 0) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, JSON.stringify(entries.slice(-PENDING_HISTORY_MAX_ENTRIES)));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function enqueuePendingHistory(userId, payload) {
+  if (!userId || !payload?.occurrence_id) return;
+  const candidate = sanitizePendingHistoryEntry({ ...payload, savedAt: Date.now() });
+  if (!candidate) return;
+  const current = readPendingHistoryQueue(userId);
+  const idx = current.findIndex((item) => item.occurrence_id === candidate.occurrence_id);
+  if (idx >= 0) {
+    const existing = current[idx];
+    current[idx] = {
+      ...existing,
+      ...candidate,
+      master_track_id: existing.master_track_id ?? candidate.master_track_id,
+      source_used: existing.source_used || candidate.source_used,
+      external_id: existing.external_id || candidate.external_id,
+      duration_listened_seconds: Math.max(existing.duration_listened_seconds, candidate.duration_listened_seconds),
+      update_only: existing.update_only && candidate.update_only,
+      savedAt: Date.now(),
+    };
+  } else {
+    current.push(candidate);
+  }
+  writePendingHistoryQueue(userId, current);
+}
+
+function removePendingHistory(userId, occurrenceId) {
+  if (!userId || !occurrenceId) return;
+  const current = readPendingHistoryQueue(userId);
+  const next = current.filter((item) => item.occurrence_id !== occurrenceId);
+  if (next.length !== current.length) {
+    writePendingHistoryQueue(userId, next);
+  }
+}
+
+function buildPendingHistoryRequestBody(entry) {
+  return {
+    occurrence_id: entry.occurrence_id,
+    ...(entry.master_track_id != null ? { master_track_id: entry.master_track_id } : {}),
+    source_used: entry.source_used,
+    ...(entry.external_id ? { external_id: entry.external_id } : {}),
+    duration_listened_seconds: entry.duration_listened_seconds,
+    update_only: Boolean(entry.update_only),
+    ...(entry.track_title ? { track_title: entry.track_title } : {}),
+    ...(entry.track_artists ? { track_artists: entry.track_artists } : {}),
+    ...(entry.artwork_url ? { artwork_url: entry.artwork_url } : {}),
+  };
+}
 
 function mergeSearchGroups(existing = [], incoming = []) {
   const result = existing.map((g) => ({
@@ -227,8 +379,52 @@ export default function App() {
   const selectedArtistName = currentNav.artistName;
   const selectedEntity = currentNav.entity || null;
 
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(loadSidebarCollapsed);
   const [tabletDrawerOpen, setTabletDrawerOpen] = useState(false);
+  const [viewportMode, setViewportMode] = useState(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return 'desktop';
+    if (window.matchMedia('(max-width: 767px)').matches) return 'mobile';
+    if (window.matchMedia('(min-width: 1024px)').matches) return 'desktop';
+    return 'tablet';
+  });
+  const isDesktopViewport = viewportMode === 'desktop';
+  const isTabletViewport = viewportMode === 'tablet';
+  const isMobileViewport = viewportMode === 'mobile';
+  const libraryTriggerRef = useRef(null);
+  const wasDrawerOpenedByTriggerRef = useRef(false);
+  const artistResolveAbortRef = useRef(null);
+  const artistResolveSeqRef = useRef(0);
+  const [artistResolution, setArtistResolution] = useState({ status: '', reason: '' });
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const handledEndKeysRef = useRef(new Set());
+  const historySyncRef = useRef({
+    inFlightByOccId: new Map(),
+    pendingByOccId: new Map(),
+    retryInFlight: false,
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return undefined;
+    const mqDesktop = window.matchMedia('(min-width: 1024px)');
+    const mqMobile = window.matchMedia('(max-width: 767px)');
+    const update = () => {
+      if (mqMobile.matches) setViewportMode('mobile');
+      else if (mqDesktop.matches) {
+        setViewportMode('desktop');
+        setTabletDrawerOpen(false);
+      } else {
+        setViewportMode('tablet');
+      }
+    };
+    update();
+    mqDesktop.addEventListener?.('change', update);
+    mqMobile.addEventListener?.('change', update);
+    return () => {
+      mqDesktop.removeEventListener?.('change', update);
+      mqMobile.removeEventListener?.('change', update);
+    };
+  }, []);
+
   const [rightPanelMode, setRightPanelMode] = useState('closed'); // 'now-playing' | 'lyrics' | 'queue' | 'closed'
   const [stageExpanded, setStageExpanded] = useState(false);
   const [pendingSearchFocus, setPendingSearchFocus] = useState(false);
@@ -358,9 +554,31 @@ export default function App() {
     if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
   }, []);
 
+  const handleAutoplayBlocked = useCallback((eventIdentity, eventSourceGen) => {
+    if (eventSourceGen != null && eventSourceGen !== playSessionRef.current.sessionId) return;
+    if (eventIdentity && eventIdentity !== playbackIdentityRef.current) return;
+    wantsAutoplayRef.current = false;
+    autoplayConfirmedRef.current = false;
+    suppressPauseIdentityRef.current = null;
+    setIsPlaying(false);
+    setAutoplayBlocked(true);
+    showNotice('Autoplay was blocked by your browser. Click Resume playback to listen.');
+  }, [showNotice]);
+
+  const flushOccurrenceSyncRef = useRef(null);
+
   const handleProviderPlaybackState = useCallback((playing, eventIdentity, eventSourceGen) => {
     if (eventSourceGen != null && eventSourceGen !== playSessionRef.current.sessionId) return;
     if (eventIdentity !== playbackIdentityRef.current) return;
+    // Non-owner PLAYING guard: never claim ownership or report playing from a follower tab
+    if (playing === true && !ownershipRef.current?.isAudioOwner?.()) {
+      wantsAutoplayRef.current = false;
+      autoplayConfirmedRef.current = false;
+      suppressPauseIdentityRef.current = null;
+      playerRef.current?.stopPlaybackNow?.();
+      setIsPlaying(false);
+      return;
+    }
     if (!playing && wantsAutoplayRef.current && !autoplayConfirmedRef.current) return;
     if (!playing && suppressPauseIdentityRef.current != null && eventIdentity === suppressPauseIdentityRef.current) {
       return;
@@ -368,8 +586,11 @@ export default function App() {
     if (playing) {
       autoplayConfirmedRef.current = true;
       setRestoredPaused(false);
+      setAutoplayBlocked(false);
+    } else {
+      wantsAutoplayRef.current = false;
+      flushOccurrenceSyncRef.current?.({ force: true });
     }
-    if (!playing) wantsAutoplayRef.current = false;
     setIsPlaying(playing);
   }, []);
 
@@ -499,12 +720,77 @@ export default function App() {
 
   const handleOpenEntity = useCallback((entity) => {
     if (!entity) return;
+    artistResolveAbortRef.current?.abort();
+    artistResolveSeqRef.current += 1;
+    setArtistResolution({ status: '', reason: '' });
     navigateTo({
       view: 'artist',
       playlistId: null,
       artistName: entity.name || entity.title || '',
       entity,
     });
+  }, [navigateTo]);
+
+  const handleSelectArtist = useCallback((rawName, hint = {}) => {
+    const cleanName = String(rawName || '').trim();
+    if (!cleanName) return;
+    artistResolveAbortRef.current?.abort();
+    const controller = new AbortController();
+    artistResolveAbortRef.current = controller;
+    const seq = ++artistResolveSeqRef.current;
+    const capturedEpoch = accountEpochRef.current;
+    const token = authTokenRef.current;
+
+    setArtistResolution({ status: '', reason: '' });
+    navigateTo({ view: 'artist', playlistId: null, artistName: cleanName, entity: null });
+
+    const trackId = hint?.master_track_id ?? hint?.trackId ?? null;
+    const provider = hint?.provider || '';
+    const externalId = hint?.external_id ?? hint?.externalId ?? '';
+
+    resolveCatalogArtist({ name: cleanName, trackId, provider, externalId }, token, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted || seq !== artistResolveSeqRef.current || capturedEpoch !== accountEpochRef.current) {
+          return;
+        }
+        const status = String(res?.resolution_status || '');
+        const reason = typeof res?.reason === 'string' ? res.reason : '';
+        if (status === 'resolved' && res?.entity && (res.entity.external_id || res.entity.id) && res.entity.provider) {
+          setArtistResolution({ status: 'resolved', reason: '' });
+          setNavHistory((prev) => {
+            const copy = [...prev];
+            const idx = copy.length - 1;
+            if (idx >= 0 && copy[idx]?.view === 'artist' && String(copy[idx]?.artistName || '').toLowerCase() === cleanName.toLowerCase()) {
+              copy[idx] = { ...copy[idx], entity: res.entity, artistName: res.entity.name || cleanName };
+            }
+            return copy;
+          });
+        } else if (res?.fallback_entity && (res.fallback_entity.external_id || res.fallback_entity.id) && res.fallback_entity.provider) {
+          setArtistResolution({ status: status || 'local_only', reason });
+          setNavHistory((prev) => {
+            const copy = [...prev];
+            const idx = copy.length - 1;
+            if (idx >= 0 && copy[idx]?.view === 'artist' && String(copy[idx]?.artistName || '').toLowerCase() === cleanName.toLowerCase()) {
+              copy[idx] = { ...copy[idx], entity: res.fallback_entity };
+            }
+            return copy;
+          });
+        } else {
+          setArtistResolution({
+            status: status || 'local_only',
+            reason: reason || 'Showing matching tracks from your local OmniStream library.',
+          });
+        }
+      })
+      .catch((err) => {
+        if (err?.name === 'AbortError' || controller.signal.aborted || seq !== artistResolveSeqRef.current || capturedEpoch !== accountEpochRef.current) {
+          return;
+        }
+        setArtistResolution({
+          status: 'local_only',
+          reason: 'Provider artist lookup is unavailable right now. Showing local catalog tracks.',
+        });
+      });
   }, [navigateTo]);
 
   const mergeStatsRows = useCallback((rows = [], includeReported = true) => {
@@ -940,6 +1226,9 @@ export default function App() {
     driftAbortRef.current?.abort();
     driftAbortRef.current = null;
     driftInFlightRef.current = false;
+    artistResolveAbortRef.current?.abort();
+    artistResolveAbortRef.current = null;
+    artistResolveSeqRef.current += 1;
     recommendationsAbortRef.current?.abort();
     recommendationsAbortRef.current = null;
     recommendationsSeqRef.current += 1;
@@ -1111,10 +1400,234 @@ export default function App() {
     setDriftOpen(true);
   }, [authToken, currentUserId, activeView, driftState.checked, unsuppressedDriftLinks, anyOtherModalOpen, stageExpanded]);
 
+  const flushOccurrenceSync = useCallback(({
+    force = false,
+    keepalive = false,
+    snapshotOverride = null,
+    occOverride = null,
+    trackOverride = null,
+    streamOverride = null,
+  } = {}) => {
+    const token = authTokenRef.current;
+    const userId = currentUserIdRef.current;
+    const occ = occOverride || occurrenceRef.current;
+    if (!token || !userId) return;
+    const occId = snapshotOverride?.occurrence_id || occ?.occurrenceId;
+    if (!occId) return;
+    if (occ?.accountScope && occ.accountScope !== String(userId)) return;
+
+    const track = trackOverride || activeTrackRef.current;
+    const streamObj = streamOverride || streamRef.current;
+    let payload = snapshotOverride;
+
+    if (!payload) {
+      if (!occ || !shouldSyncOccurrenceDuration(occ, { force, minDeltaSeconds: HISTORY_CHECKPOINT_DELTA_SECONDS })) {
+        return;
+      }
+      const alreadyAccepted = Boolean(occ.acceptedIdentity);
+      payload = buildOccurrenceUpdatePayload(occ, track, streamObj, { updateOnly: alreadyAccepted });
+    }
+    if (!payload?.occurrence_id || !payload?.source_used) return;
+
+    const sentDuration = Math.max(1, Math.round(Number(payload.duration_listened_seconds) || 0));
+    if (occ && occ.ackedDurationSeconds >= sentDuration && occ.acceptedIdentity && !force) {
+      return;
+    }
+
+    const syncState = historySyncRef.current;
+    if (keepalive) {
+      // Persist compact retry entry so next authenticated load for same account recovers if keepalive is dropped
+      enqueuePendingHistory(userId, payload);
+      recordListeningHistory(payload, token, { keepalive: true })
+        .then((res) => {
+          const acked = Math.max(sentDuration, Math.round(Number(res?.duration_listened_seconds) || 0));
+          const latestPending = readPendingHistoryQueue(userId).find((item) => item.occurrence_id === occId);
+          if (!latestPending || acked >= latestPending.duration_listened_seconds) {
+            removePendingHistory(userId, occId);
+          }
+        })
+        .catch((err) => {
+          if (err?.status === 400 || err?.status === 404 || err?.status === 409) {
+            removePendingHistory(userId, occId);
+          }
+        });
+      return;
+    }
+
+    if (syncState.inFlightByOccId.get(occId)) {
+      const existing = syncState.pendingByOccId.get(occId);
+      const nextDuration = Math.max(existing?.duration_listened_seconds || 0, sentDuration);
+      syncState.pendingByOccId.set(occId, {
+        ...(existing || payload),
+        ...payload,
+        master_track_id: (existing?.master_track_id ?? payload.master_track_id),
+        source_used: existing?.source_used || payload.source_used,
+        external_id: existing?.external_id || payload.external_id,
+        duration_listened_seconds: nextDuration,
+        update_only: Boolean(occ?.acceptedIdentity || existing?.update_only || payload.update_only),
+      });
+      return;
+    }
+
+    const capturedEpoch = accountEpochRef.current;
+    const capturedUserId = userId;
+    const capturedTrack = track;
+    syncState.inFlightByOccId.set(occId, true);
+    if (occ && occurrenceRef.current?.occurrenceId === occId) {
+      occ.submitting = true;
+    }
+
+    recordListeningHistory(payload, token)
+      .then((res) => {
+        if (capturedEpoch !== accountEpochRef.current || currentUserIdRef.current !== capturedUserId) return;
+        const acked = Math.max(sentDuration, Math.round(Number(res?.duration_listened_seconds) || 0));
+        const liveOcc = occurrenceRef.current?.occurrenceId === occId ? occurrenceRef.current : null;
+        if (liveOcc) {
+          liveOcc.ackedDurationSeconds = Math.max(Number(liveOcc.ackedDurationSeconds) || 0, acked);
+          liveOcc.lastSyncedAt = Date.now();
+          liveOcc.submitted = true;
+          liveOcc.submitting = false;
+          if (!liveOcc.acceptedIdentity) {
+            liveOcc.acceptedIdentity = {
+              masterTrackId: payload.master_track_id != null && Number.isInteger(Number(payload.master_track_id))
+                ? Number(payload.master_track_id)
+                : null,
+              sourceUsed: String(payload.source_used || ''),
+              externalId: payload.external_id ? String(payload.external_id) : '',
+            };
+          }
+        }
+        const storedPending = readPendingHistoryQueue(capturedUserId).find((item) => item.occurrence_id === occId);
+        if (!storedPending || acked >= storedPending.duration_listened_seconds) {
+          removePendingHistory(capturedUserId, occId);
+        }
+        if (capturedTrack) runStatsBatch([capturedTrack], { includeReported: false });
+
+        syncState.inFlightByOccId.delete(occId);
+        const stashed = syncState.pendingByOccId.get(occId);
+        syncState.pendingByOccId.delete(occId);
+        const liveRounded = liveOcc ? Math.round(Number(liveOcc.measuredSeconds) || 0) : 0;
+        if (liveOcc && liveRounded > liveOcc.ackedDurationSeconds) {
+          const followUp = buildOccurrenceUpdatePayload(liveOcc, activeTrackRef.current, streamRef.current, {
+            updateOnly: true,
+          });
+          if (followUp) {
+            flushOccurrenceSyncRef.current?.({ snapshotOverride: followUp, occOverride: liveOcc });
+          }
+        } else if (stashed && stashed.duration_listened_seconds > acked) {
+          flushOccurrenceSyncRef.current?.({
+            snapshotOverride: { ...stashed, update_only: true },
+            occOverride: liveOcc,
+          });
+        }
+      })
+      .catch((err) => {
+        syncState.inFlightByOccId.delete(occId);
+        if (capturedEpoch !== accountEpochRef.current || currentUserIdRef.current !== capturedUserId) return;
+        const liveOcc = occurrenceRef.current?.occurrenceId === occId ? occurrenceRef.current : null;
+        if (liveOcc) liveOcc.submitting = false;
+
+        if (err?.status === 400 || err?.status === 404 || err?.status === 409) {
+          syncState.pendingByOccId.delete(occId);
+          removePendingHistory(capturedUserId, occId);
+          return;
+        }
+        const stashed = syncState.pendingByOccId.get(occId);
+        syncState.pendingByOccId.delete(occId);
+        const retryPayload = stashed && stashed.duration_listened_seconds > sentDuration ? stashed : payload;
+        enqueuePendingHistory(capturedUserId, retryPayload);
+      });
+  }, [runStatsBatch]);
+
+  flushOccurrenceSyncRef.current = flushOccurrenceSync;
+
+  const drainPendingHistoryQueue = useCallback(async () => {
+    const token = authTokenRef.current;
+    const userId = currentUserIdRef.current;
+    if (!token || !userId) return;
+    const syncState = historySyncRef.current;
+    if (syncState.retryInFlight) return;
+    const entries = readPendingHistoryQueue(userId);
+    if (entries.length === 0) return;
+
+    const capturedEpoch = accountEpochRef.current;
+    syncState.retryInFlight = true;
+    try {
+      for (const entry of entries) {
+        if (capturedEpoch !== accountEpochRef.current || currentUserIdRef.current !== userId || !authTokenRef.current) {
+          break;
+        }
+        if (syncState.inFlightByOccId.get(entry.occurrence_id)) continue;
+        try {
+          const res = await recordListeningHistory(buildPendingHistoryRequestBody(entry), authTokenRef.current);
+          if (capturedEpoch !== accountEpochRef.current) break;
+          const acked = Math.max(entry.duration_listened_seconds, Math.round(Number(res?.duration_listened_seconds) || 0));
+          if (acked >= entry.duration_listened_seconds) {
+            removePendingHistory(userId, entry.occurrence_id);
+          }
+          if (occurrenceRef.current?.occurrenceId === entry.occurrence_id) {
+            occurrenceRef.current.ackedDurationSeconds = Math.max(
+              Number(occurrenceRef.current.ackedDurationSeconds) || 0,
+              acked
+            );
+            occurrenceRef.current.submitted = true;
+            if (!occurrenceRef.current.acceptedIdentity) {
+              occurrenceRef.current.acceptedIdentity = {
+                masterTrackId: entry.master_track_id ?? null,
+                sourceUsed: entry.source_used,
+                externalId: entry.external_id || '',
+              };
+            }
+          }
+        } catch (err) {
+          if (err?.status === 400 || err?.status === 404 || err?.status === 409) {
+            removePendingHistory(userId, entry.occurrence_id);
+          }
+          // Stop on transient network/5xx/429 so we retry on next focus/online
+          if (!err?.status || err.status >= 500 || err.status === 429) break;
+        }
+      }
+    } finally {
+      syncState.retryInFlight = false;
+    }
+  }, []);
+
+  const flushOutgoingOccurrence = useCallback(() => {
+    const occ = occurrenceRef.current;
+    const token = authTokenRef.current;
+    const userId = currentUserIdRef.current;
+    if (!occ || !token || !userId) return;
+    if (!shouldSyncOccurrenceDuration(occ, { force: true })) return;
+    const snapshot = buildOccurrenceUpdatePayload(occ, activeTrackRef.current, streamRef.current, {
+      updateOnly: Boolean(occ.acceptedIdentity),
+    });
+    if (snapshot) {
+      flushOccurrenceSync({ snapshotOverride: snapshot, occOverride: { ...occ } });
+    }
+  }, [flushOccurrenceSync]);
+
+  // Drain pending per-account history retry queue on authenticated load, focus, visibility, and reconnect
+  useEffect(() => {
+    if (!authToken || !currentUserId) return undefined;
+    drainPendingHistoryQueue();
+    const onRetryTrigger = () => {
+      if (document.visibilityState === 'visible') drainPendingHistoryQueue();
+    };
+    window.addEventListener('focus', onRetryTrigger);
+    window.addEventListener('online', onRetryTrigger);
+    document.addEventListener('visibilitychange', onRetryTrigger);
+    return () => {
+      window.removeEventListener('focus', onRetryTrigger);
+      window.removeEventListener('online', onRetryTrigger);
+      document.removeEventListener('visibilitychange', onRetryTrigger);
+    };
+  }, [authToken, currentUserId, drainPendingHistoryQueue]);
+
   // Stable lifecycle listeners: flush dirty owner on hidden/blur; reconcile newer remote on focus/visible/pageshow; yield on pagehide
   useEffect(() => {
     function handleFlush() {
       if (hydratedAccountRef.current !== (currentUserIdRef.current ?? 'guest')) return;
+      flushOccurrenceSync({ force: true });
       persistCurrentSession({ force: false });
     }
     function handleReconcile() {
@@ -1127,6 +1640,7 @@ export default function App() {
     }
     function handlePageHide() {
       if (hydratedAccountRef.current !== (currentUserIdRef.current ?? 'guest')) return;
+      flushOccurrenceSync({ force: true, keepalive: true });
       // Persist audioActive: false / isPlaying: false, stop playback synchronously, then yield & release lock
       isPlayingRef.current = false;
       persistCurrentSession({
@@ -1153,7 +1667,7 @@ export default function App() {
       window.removeEventListener('pageshow', handleReconcile);
       window.removeEventListener('pagehide', handlePageHide);
     };
-  }, [persistCurrentSession]);
+  }, [persistCurrentSession, flushOccurrenceSync, buildSessionPayload]);
 
   // Save session whenever durable playback preferences or queue change (owner only)
   useEffect(() => {
@@ -1161,34 +1675,6 @@ export default function App() {
     if (hydratedAccountRef.current !== scope) return;
     persistCurrentSession({ force: false });
   }, [currentUserId, queueState, activeTrack, preferredPlatform, repeatMode, shuffle, preferredVolume, muted, lastNonZeroVolume, persistCurrentSession]);
-
-  const submitQualifiedOccurrence = useCallback((track, streamObj) => {
-    const token = authTokenRef.current;
-    const occ = occurrenceRef.current;
-    if (!token || !occ || occ.submitted || occ.submitting) return;
-    const payload = buildOccurrencePayload(occ, track, streamObj);
-    if (!payload) return;
-
-    const capturedEpoch = accountEpochRef.current;
-    const capturedOccId = occ.occurrenceId;
-    occ.submitting = true;
-
-    recordListeningHistory(payload, token)
-      .then(() => {
-        if (capturedEpoch !== accountEpochRef.current) return;
-        if (occurrenceRef.current?.occurrenceId === capturedOccId) {
-          occurrenceRef.current.submitted = true;
-          occurrenceRef.current.submitting = false;
-        }
-        if (track) runStatsBatch([track], { includeReported: false });
-      })
-      .catch(() => {
-        if (capturedEpoch !== accountEpochRef.current) return;
-        if (occurrenceRef.current?.occurrenceId === capturedOccId) {
-          occurrenceRef.current.submitting = false;
-        }
-      });
-  }, [runStatsBatch]);
 
   const handlePlaybackProgress = useCallback((info = {}) => {
     const {
@@ -1218,15 +1704,19 @@ export default function App() {
         isPreview,
       });
       occurrenceRef.current = res.state;
-      if (res.qualified && authTokenRef.current && !res.state.submitted && !res.state.submitting) {
-        submitQualifiedOccurrence(activeTrackRef.current, streamRef.current);
+      if (
+        authTokenRef.current
+        && !res.state.isPreview
+        && shouldSyncOccurrenceDuration(res.state, { force: false, minDeltaSeconds: HISTORY_CHECKPOINT_DELTA_SECONDS })
+      ) {
+        flushOccurrenceSync({ force: false });
       }
     }
 
     if (Date.now() - lastSessionWriteAtRef.current >= 5000 && ownershipRef.current?.isOwner()) {
       persistCurrentSession({ force: false });
     }
-  }, [persistCurrentSession, submitQualifiedOccurrence]);
+  }, [persistCurrentSession, flushOccurrenceSync]);
 
   const handleSeekApplied = useCallback((eventGen) => {
     if (eventGen != null && eventGen !== playSessionRef.current.sessionId) return;
@@ -1298,7 +1788,7 @@ export default function App() {
     function handleKeyDown(event) {
       if (event.key === 'Escape') {
         if (stageExpanded) setStageExpanded(false);
-        if (tabletDrawerOpen) setTabletDrawerOpen(false);
+        if (tabletDrawerOpen) handleCloseDrawer();
         return;
       }
 
@@ -1343,6 +1833,10 @@ export default function App() {
   }, [tracks]);
 
   function resetAccountScopedState(nextUserId) {
+    // Flush any unsynced qualified cumulative duration for the outgoing account before clearing occurrenceRef
+    if (prevAccountIdRef.current && authTokenRef.current) {
+      flushOutgoingOccurrence();
+    }
     // Save outgoing account's playback session only if this tab owns it
     if (hydratedAccountRef.current !== null && hydratedAccountRef.current === (prevAccountIdRef.current ?? 'guest')) {
       persistCurrentSession({ force: true });
@@ -1357,6 +1851,12 @@ export default function App() {
     setUploadOpen(false);
     setBlendOpen(false);
     setMatchReviewOpen(false);
+    setArtistResolution({ status: '', reason: '' });
+    setAutoplayBlocked(false);
+    handledEndKeysRef.current.clear();
+    historySyncRef.current.inFlightByOccId.clear();
+    historySyncRef.current.pendingByOccId.clear();
+    historySyncRef.current.retryInFlight = false;
     playlistDetailSeqRef.current += 1;
     playlistMutationEpochRef.current += 1;
     driftLastSuccessAtRef.current = 0;
@@ -1662,25 +2162,37 @@ export default function App() {
       setSourceGeneration(sessionId);
 
       // Separate occurrenceId (same across pause/fallback/switch/hydrate) from sourceGeneration (new on every attempt)
+      if (!keepOccurrence && !restoreSessionData && occurrenceRef.current) {
+        // Flush outgoing occurrence snapshot BEFORE resetting occurrenceRef
+        flushOutgoingOccurrence();
+      }
       if (restoreSessionData) {
         occurrenceRef.current = createOccurrenceState({
           occurrenceId: restoreSessionData.occurrenceId || generateOccurrenceId(),
           measuredSeconds: restoreSessionData.measuredSeconds || 0,
+          userId: currentUserIdRef.current,
+          accountScope: currentUserIdRef.current ?? '',
           track,
         });
       } else if (!keepOccurrence || !occurrenceRef.current) {
         occurrenceRef.current = createOccurrenceState({
           occurrenceId: generateOccurrenceId(),
           measuredSeconds: 0,
+          userId: currentUserIdRef.current,
+          accountScope: currentUserIdRef.current ?? '',
           track,
         });
       } else {
+        // Preserve occurrenceId, ackedDurationSeconds, and immutable acceptedIdentity when switching source on same track
         occurrenceRef.current = {
           ...occurrenceRef.current,
           lastPositionSeconds: null,
-          sourceUsed: platformToUse || occurrenceRef.current.sourceUsed,
+          sourceUsed: occurrenceRef.current.acceptedIdentity
+            ? occurrenceRef.current.sourceUsed
+            : (platformToUse || occurrenceRef.current.sourceUsed),
         };
       }
+      setAutoplayBlocked(false);
 
       if (!preservePosition && !restoreSessionData) {
         positionSecondsRef.current = 0;
@@ -1959,12 +2471,13 @@ export default function App() {
         }
       }
     },
-    [triggerPlaybackFallback, fetchStatsForTracks]
+    [triggerPlaybackFallback, fetchStatsForTracks, flushOutgoingOccurrence]
   );
 
-  // Keep occurrence sourceUsed in sync with resolved stream
+  // Keep occurrence sourceUsed in sync with resolved stream (never mutating immutable acceptedIdentity)
   const syncOccurrenceSource = useCallback((resolved) => {
     if (!occurrenceRef.current || !resolved?.platform) return;
+    if (occurrenceRef.current.acceptedIdentity) return;
     if (!occurrenceRef.current.sourceUsed || occurrenceRef.current.sourceUsed !== resolved.platform) {
       occurrenceRef.current = {
         ...occurrenceRef.current,
@@ -2303,6 +2816,7 @@ export default function App() {
     if (!track) return;
     const prevTrack = activeTrackRef.current;
     if (prevTrack && getTrackKey(prevTrack) !== getTrackKey(track)) {
+      flushOutgoingOccurrence();
       sendPlaybackFeedback('skipped', prevTrack, streamRef.current);
     }
     const ok = await acquirePlaybackOwnership();
@@ -2580,6 +3094,7 @@ export default function App() {
     const entry = queueStateRef.current.queue[idx];
     if (!entry) return;
     if (activeTrackRef.current && getTrackKey(entry.track) !== getTrackKey(activeTrackRef.current)) {
+      flushOutgoingOccurrence();
       sendPlaybackFeedback('skipped', activeTrackRef.current, streamRef.current);
     }
     const ok = await acquirePlaybackOwnership();
@@ -2602,16 +3117,19 @@ export default function App() {
       if (!ok) return;
     }
 
-    // Natural track end: emit completed feedback before Repeat One replay or advancing
+    // Natural track end: flush final measured duration & emit completed feedback BEFORE advancing or replaying
     if (isAutoAdvance && activeTrackRef.current) {
+      flushOutgoingOccurrence();
       sendPlaybackFeedback('completed', activeTrackRef.current, streamRef.current);
     }
 
     if (isAutoAdvance && repeatModeRef.current === 'one' && activeTrackRef.current) {
-      // Mint a FRESH occurrence_id UUID for the Repeat One replay
+      // Mint a FRESH occurrence_id UUID for the Repeat One replay (after flushing outgoing snapshot above)
       occurrenceRef.current = createOccurrenceState({
         occurrenceId: generateOccurrenceId(),
         measuredSeconds: 0,
+        userId: currentUserIdRef.current,
+        accountScope: currentUserIdRef.current ?? '',
         track: activeTrackRef.current,
         stream: streamRef.current,
       });
@@ -2622,8 +3140,9 @@ export default function App() {
       return;
     }
 
-    // Intentional manual Next on a different track emits skipped feedback if eligible
+    // Intentional manual Next on a different track flushes duration & emits skipped feedback if eligible
     if (!isAutoAdvance && delta > 0 && activeTrackRef.current) {
+      flushOutgoingOccurrence();
       sendPlaybackFeedback('skipped', activeTrackRef.current, streamRef.current);
     }
 
@@ -2699,12 +3218,25 @@ export default function App() {
     if (isPlayingRef.current) {
       wantsAutoplayRef.current = false;
       suppressPauseIdentityRef.current = null;
+      flushOccurrenceSync({ force: true });
       setIsPlaying(false);
       return;
     }
     const ok = await acquirePlaybackOwnership();
     if (!ok) return;
+    setAutoplayBlocked(false);
     setRestoredPaused(false);
+    setIsPlaying(true);
+  }
+
+  async function handleResumeAutoplay() {
+    if (!activeTrack) return;
+    const ok = await acquirePlaybackOwnership();
+    if (!ok) return;
+    setAutoplayBlocked(false);
+    setRestoredPaused(false);
+    wantsAutoplayRef.current = true;
+    autoplayConfirmedRef.current = false;
     setIsPlaying(true);
   }
 
@@ -2767,12 +3299,26 @@ export default function App() {
   }
 
   function handleToggleSidebar() {
-    if (window.innerWidth < 1024) {
+    if (!isDesktopViewport) {
       setTabletDrawerOpen((v) => !v);
     } else {
-      setSidebarCollapsed((v) => !v);
+      setSidebarCollapsed((prev) => {
+        const next = !prev;
+        saveSidebarCollapsed(next);
+        return next;
+      });
     }
   }
+
+  const handleCloseDrawer = useCallback(() => {
+    setTabletDrawerOpen(false);
+    if (wasDrawerOpenedByTriggerRef.current) {
+      wasDrawerOpenedByTriggerRef.current = false;
+      window.requestAnimationFrame(() => {
+        libraryTriggerRef.current?.focus?.();
+      });
+    }
+  }, []);
 
   function handleToggleRightPanel(targetMode) {
     setRightPanelMode((prev) => {
@@ -3181,8 +3727,11 @@ export default function App() {
           currentUserId={currentUserId}
           collapsed={sidebarCollapsed}
           drawerOpen={tabletDrawerOpen}
+          isDesktop={isDesktopViewport}
+          isTablet={isTabletViewport}
+          isMobile={isMobileViewport}
           onToggleCollapse={handleToggleSidebar}
-          onCloseDrawer={() => setTabletDrawerOpen(false)}
+          onCloseDrawer={handleCloseDrawer}
           onSelectPlaylist={loadPlaylistDetail}
           onNavigateLibrary={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
           onNavigateLikes={() => navigateTo({ view: 'likes', playlistId: null, artistName: '' })}
@@ -3239,13 +3788,17 @@ export default function App() {
               recommendationsError={recommendationsError}
               onRefreshRecommendations={loadRecommendations}
               onSelectPlaylist={loadPlaylistDetail}
-              onSelectArtist={(name) =>
-                navigateTo({ view: 'artist', playlistId: null, artistName: name })
-              }
+              onSelectArtist={(name, hint) => handleSelectArtist(name, hint)}
               onNavigateLibrary={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
               onOpenAuth={() => setAuthOpen(true)}
               onOpenUpload={() => setUploadOpen(true)}
               onOpenSync={() => openSyncModal('import')}
+              onOpenLibraryDrawer={() => {
+                wasDrawerOpenedByTriggerRef.current = true;
+                setTabletDrawerOpen(true);
+              }}
+              libraryDrawerOpen={tabletDrawerOpen}
+              libraryTriggerRef={libraryTriggerRef}
               onBlendWithUser={(userId) => {
                 setBlendTargetUserId(String(userId));
                 setBlendOpen(true);
@@ -3289,9 +3842,7 @@ export default function App() {
               onAddToQueue={handleAddToQueue}
               onOpenCredits={openCreditsForTrack}
               onRequestAddToPlaylist={requestAddToPlaylist}
-              onSelectArtist={(name) =>
-                navigateTo({ view: 'artist', playlistId: null, artistName: name })
-              }
+              onSelectArtist={(name, hint) => handleSelectArtist(name, hint)}
               onRequireAuth={() => setAuthOpen(true)}
               onLikeError={showNotice}
               statsByKey={statsByKey}
@@ -3322,9 +3873,7 @@ export default function App() {
               onUpload={() => setUploadOpen(true)}
               onImport={() => openSyncModal('import')}
               onSearchFocus={focusSearch}
-              onSelectArtist={(name) =>
-                navigateTo({ view: 'artist', playlistId: null, artistName: name })
-              }
+              onSelectArtist={(name, hint) => handleSelectArtist(name, hint)}
               authToken={authToken}
               onRequireAuth={() => setAuthOpen(true)}
               onLikeError={showNotice}
@@ -3355,9 +3904,7 @@ export default function App() {
               removingTrackIds={removingTrackIds}
               actionError={playlistActionError}
               onDismissActionError={() => setPlaylistActionError('')}
-              onSelectArtist={(name) =>
-                navigateTo({ view: 'artist', playlistId: null, artistName: name })
-              }
+              onSelectArtist={(name, hint) => handleSelectArtist(name, hint)}
               onBackToLibrary={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
               authToken={authToken}
               onRequireAuth={() => setAuthOpen(true)}
@@ -3370,6 +3917,8 @@ export default function App() {
             <ArtistView
               artist={selectedArtist}
               entity={selectedEntity}
+              resolutionStatus={artistResolution.status}
+              resolutionReason={artistResolution.reason}
               activeTrack={activeTrack}
               onPlayTrack={(t) => {
                 playbackContextRef.current = { type: 'artist', id: selectedEntity?.external_id || selectedArtistName || '' };
@@ -3378,6 +3927,7 @@ export default function App() {
               onPlayAll={(list) => handlePlayAll(list, { type: 'artist', id: selectedEntity?.external_id || selectedArtistName || '' })}
               onPlayNext={handlePlayNext}
               onAddToQueue={handleAddToQueue}
+              onSaveToLibrary={handleSaveToLibrary}
               onOpenCredits={openCreditsForTrack}
               onOpenEntity={handleOpenEntity}
               onTracksLoaded={handleRegisterVisibleTracks}
@@ -3505,12 +4055,23 @@ export default function App() {
           onReorderQueue={handleReorderQueue}
           onClearQueue={handleClearQueue}
           autoQueue={visibleAutoQueue}
+          autoQueueSourceStatus={(() => {
+            const ss = recommendations?.source_status;
+            if (!ss || typeof ss !== 'object') return null;
+            const issues = Object.entries(ss)
+              .filter(([, v]) => v && typeof v === 'object' && v.status && v.status !== 'ok')
+              .map(([k, v]) => `${k}: ${String(v.status).replace(/_/g, ' ')}`);
+            return issues.length > 0 ? issues.join(', ') : null;
+          })()}
           autoContinue={autoContinue}
           onToggleAutoContinue={() => setAutoContinue((v) => !v)}
           onPromoteAutoQueue={handlePromoteAutoQueue}
           onDismissAutoQueue={handleDismissAutoQueue}
           queueAnnouncement={queueAnnouncement}
           isPlaying={isPlaying}
+          autoplayBlocked={autoplayBlocked}
+          onResumeAutoplay={handleResumeAutoplay}
+          onAutoplayBlocked={handleAutoplayBlocked}
           volume={effectiveVolume}
           muted={muted}
           onVolumeChange={handleVolumeChange}
@@ -3533,6 +4094,14 @@ export default function App() {
           onTrackEnded={(eventIdentity, eventSourceGen) => {
             if (eventSourceGen != null && eventSourceGen !== playSessionRef.current.sessionId) return;
             if (eventIdentity !== playbackIdentityRef.current) return;
+            if (!ownershipRef.current?.isAudioOwner?.()) return;
+            const fenceKey = `${occurrenceRef.current?.occurrenceId || ''}:${eventSourceGen}`;
+            if (handledEndKeysRef.current.has(fenceKey)) return;
+            handledEndKeysRef.current.add(fenceKey);
+            if (handledEndKeysRef.current.size > 100) {
+              const first = handledEndKeysRef.current.values().next().value;
+              handledEndKeysRef.current.delete(first);
+            }
             handleStepQueue(1, true, true);
           }}
           onPlaybackStateChange={handleProviderPlaybackState}

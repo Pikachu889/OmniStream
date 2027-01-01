@@ -105,6 +105,40 @@ function CopyLinkIcon() {
   );
 }
 
+const DIAGNOSTIC_STATUS_META = {
+  ok: { label: 'OK', tone: 'badge-ok', transient: false },
+  unconfigured: { label: 'Not configured', tone: 'badge-muted', transient: false },
+  timeout: { label: 'Timed out', tone: 'badge-demo', transient: true },
+  rate_limited: { label: 'Rate limited', tone: 'badge-demo', transient: true },
+  unavailable: { label: 'Unavailable', tone: 'badge-demo', transient: true },
+  no_match: { label: 'No match', tone: 'badge-muted', transient: false },
+  ambiguous: { label: 'Ambiguous match', tone: 'badge-demo', transient: false },
+  private: { label: 'Private upload', tone: 'badge-muted', transient: false },
+  partial: { label: 'Partial', tone: 'badge-demo', transient: false },
+  error: { label: 'Error', tone: 'badge-demo', transient: true },
+};
+
+function pickSafeCreditsArtwork(track) {
+  if (!track || typeof track !== 'object') return '';
+  const candidates = [track.artwork_url, track.cover_art_url];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.includes('cdn.omnistream.local')) continue;
+    if (isSafeHttpsUrl(trimmed)) return trimmed;
+  }
+  return '';
+}
+
+function sanitizeDiagnosticReason(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  // Never expose raw URLs, query tokens, or stack traces
+  const cleaned = trimmed.replace(/https?:\/\/\S+/gi, '[link omitted]').slice(0, 180);
+  return cleaned;
+}
+
 export default function SongCreditsDialog({
   open,
   target,
@@ -172,10 +206,49 @@ export default function SongCreditsDialog({
   }, [data?.credits]);
 
   const displayTrack = data?.track || seedTrack;
-  const artistsText = displayArtists(displayTrack?.artists);
+  const attributedRaw = Array.isArray(displayTrack?.attributed_artists) && displayTrack.attributed_artists.length > 0
+    ? displayTrack.attributed_artists
+    : displayTrack?.artists;
+  const artistsText = displayArtists(attributedRaw);
+  const safeArtworkSrc = pickSafeCreditsArtwork(displayTrack);
   const safeSources = (data?.sources || []).filter((s) => s?.provider && isSafeHttpsUrl(s.url));
   const release = data?.release || null;
+  const diagnostics = Array.isArray(data?.diagnostics)
+    ? data.diagnostics.filter((d) => d && typeof d.provider === 'string' && d.provider.trim())
+    : [];
+  const hasTransientDiagnostic = diagnostics.some(
+    (d) => DIAGNOSTIC_STATUS_META[d.status]?.transient
+  );
   const status = data?.status || (loading ? 'loading' : error ? 'error' : 'empty');
+  const genreAttribution = displayTrack?.genre_attribution && typeof displayTrack.genre_attribution === 'object'
+    ? displayTrack.genre_attribution
+    : null;
+  const genreValue = displayTrack?.genre_name || genreAttribution?.genre || '';
+  const genreAttrProvider = typeof genreAttribution?.provider === 'string'
+    ? genreAttribution.provider.trim()
+    : '';
+  const genreAttrUrl = isSafeHttpsUrl(genreAttribution?.url)
+    ? genreAttribution.url.trim()
+    : '';
+  const metadataItems = displayTrack
+    ? [
+        displayTrack.album_title || release?.title
+          ? { label: 'Album', value: displayTrack.album_title || release?.title }
+          : null,
+        displayTrack.release_date || release?.date
+          ? { label: 'Released', value: displayTrack.release_date || release?.date }
+          : null,
+        genreValue
+          ? {
+              label: 'Genre',
+              value: genreValue,
+              attributionProvider: genreAttrProvider,
+              attributionUrl: genreAttrUrl,
+            }
+          : null,
+        displayTrack.isrc ? { label: 'ISRC', value: String(displayTrack.isrc).toUpperCase(), mono: true } : null,
+      ].filter(Boolean)
+    : [];
 
   async function handleCopyLink() {
     if (!target?.paramValue || typeof window === 'undefined') return;
@@ -233,10 +306,10 @@ export default function SongCreditsDialog({
         {displayTrack && (
           <div className="credits-hero">
             <TrackArtwork
-              src={displayTrack._kind === 'live' ? displayTrack.artwork_url : displayTrack.cover_art_url}
+              src={safeArtworkSrc}
               title={displayTrack.title || 'Track'}
               artists={artistsText}
-              size={56}
+              size={60}
             />
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -254,10 +327,44 @@ export default function SongCreditsDialog({
                 )}
               </div>
               <p className="text-xs text-muted mt-1.5">
-                Showing only credits returned by attributed metadata providers.
+                Showing attributed metadata and credits returned by configured sources.
               </p>
             </div>
           </div>
+        )}
+
+        {displayTrack && metadataItems.length > 0 && (
+          <section className="credits-section" aria-label="Track metadata">
+            <h3 className="credits-section-title">Track details</h3>
+            <dl className="credits-meta-grid">
+              {metadataItems.map((item) => (
+                <div key={item.label} className="credits-meta-item">
+                  <dt className="credits-meta-label">{item.label}</dt>
+                  <dd className={`credits-meta-value${item.mono ? ' font-mono tabular' : ''}`}>
+                    <span>{item.value}</span>
+                    {item.attributionProvider && (
+                      <span className="credits-meta-attr">
+                        {' · Source: '}
+                        {item.attributionUrl ? (
+                          <a
+                            href={item.attributionUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="credits-source-link"
+                          >
+                            <span>{item.attributionProvider}</span>
+                            <ExternalIcon width={11} height={11} />
+                          </a>
+                        ) : (
+                          <span>{item.attributionProvider}</span>
+                        )}
+                      </span>
+                    )}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </section>
         )}
 
         {loading && (
@@ -284,9 +391,9 @@ export default function SongCreditsDialog({
 
         {!loading && !error && status === 'empty' && groupedCredits.length === 0 && !release && (
           <div className="state-block" role="status">
-            <h3 className="state-title">No credits available yet</h3>
+            <h3 className="state-title">No additional credits available yet</h3>
             <p className="state-text">
-              Connected metadata sources did not return role or release credits for this track.
+              Base track details are shown above. Connected metadata sources did not return role or release credits for this track.
               OmniStream does not fabricate missing contributor information.
             </p>
             <div className="state-actions">
@@ -302,7 +409,7 @@ export default function SongCreditsDialog({
           <div className="credits-sections">
             {status === 'partial' && (
               <div className="alert alert-info" role="status">
-                Partial credits returned. Additional roles were not provided by available sources.
+                Partial credits returned. Base track details remain shown above while additional roles were unavailable from configured sources.
               </div>
             )}
 
@@ -386,6 +493,40 @@ export default function SongCreditsDialog({
               </section>
             )}
           </div>
+        )}
+
+        {!loading && !error && diagnostics.length > 0 && (
+          <section className="credits-section credits-diagnostics-section" aria-label="Metadata source diagnostics">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="credits-section-title">Source diagnostics</h3>
+              {hasTransientDiagnostic && (
+                <button type="button" className="btn btn-ghost btn-sm" onClick={loadCredits}>
+                  <RefreshIcon width={12} height={12} />
+                  Retry
+                </button>
+              )}
+            </div>
+            <ul className="credits-diagnostics">
+              {diagnostics.map((diag, idx) => {
+                const meta = DIAGNOSTIC_STATUS_META[diag.status] || {
+                  label: String(diag.status || 'Unknown').replace(/_/g, ' '),
+                  tone: 'badge-muted',
+                };
+                const cleanReason = sanitizeDiagnosticReason(diag.reason);
+                return (
+                  <li key={`${diag.provider}:${diag.status}:${idx}`} className="credits-diag-row">
+                    <div className="credits-diag-head">
+                      <span className="credits-diag-provider">{diag.provider}</span>
+                      <span className={`badge ${meta.tone}`}>{meta.label}</span>
+                    </div>
+                    {cleanReason && (
+                      <p className="credits-diag-reason">{cleanReason}</p>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
         )}
       </div>
     </Dialog>

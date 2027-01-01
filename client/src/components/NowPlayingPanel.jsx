@@ -85,12 +85,16 @@ export default function NowPlayingPanel({
   onReorderQueue,
   onClearQueue,
   autoQueue = [],
+  autoQueueSourceStatus = null,
   autoContinue = false,
   onToggleAutoContinue,
   onPromoteAutoQueue,
   onDismissAutoQueue,
   queueAnnouncement = '',
   isPlaying,
+  autoplayBlocked = false,
+  onResumeAutoplay,
+  onAutoplayBlocked,
   volume = 1,
   muted = false,
   onVolumeChange,
@@ -397,9 +401,21 @@ export default function NowPlayingPanel({
             sourceGeneration={sourceGeneration}
             onTrackEnded={onTrackEnded}
             onPlaybackStateChange={onPlaybackStateChange}
+            onAutoplayBlocked={onAutoplayBlocked}
             onProgress={onProgress}
           />
         </div>
+
+        {showNowPlaying && autoplayBlocked && track && (
+          <div className="alert alert-warn flex flex-wrap items-center justify-between gap-2" role="status">
+            <span>Browser blocked automatic playback. Press resume to continue listening.</span>
+            {onResumeAutoplay && (
+              <button type="button" className="btn btn-primary btn-sm" onClick={onResumeAutoplay}>
+                Resume playback
+              </button>
+            )}
+          </div>
+        )}
 
         {showNowPlaying && track && (
           <div className="np-track-meta">
@@ -815,7 +831,9 @@ export default function NowPlayingPanel({
 
               {autoQueue.length === 0 ? (
                 <p className="text-xs text-muted py-2">
-                  No additional suggestions right now.
+                  {autoQueueSourceStatus
+                    ? `No additional suggestions right now (${autoQueueSourceStatus}).`
+                    : 'No additional suggestions right now.'}
                 </p>
               ) : (
                 <ul className="autoqueue-list" aria-label="Suggested next tracks">

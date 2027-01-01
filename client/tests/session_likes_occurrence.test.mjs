@@ -12,8 +12,10 @@ import {
 import {
   advanceOccurrenceProgress,
   buildOccurrencePayload,
+  buildOccurrenceUpdatePayload,
   createOccurrenceState,
   isQualifiedListen,
+  shouldSyncOccurrenceDuration,
 } from '../src/lib/listeningOccurrence.js';
 import { restoreQueueEntries, stepQueueWithOptions } from '../src/lib/queue.js';
 
@@ -175,6 +177,52 @@ test('listen progress counts only bounded forward playing progress and reuses an
   assert.equal(payload.occurrence_id, '01234567-89ab-4def-8123-456789abcdef');
   assert.equal(payload.source_used, 'Spotify');
   assert.equal(payload.master_track_id, 5);
+});
+
+test('one occurrence accumulates across pauses while duplicate samples and seeks do not inflate duration', () => {
+  let state = createOccurrenceState({
+    occurrenceId: '01234567-89ab-4def-8123-456789abcdef',
+    track: { master_track_id: 8, title: 'Long song', duration_seconds: 240 },
+    stream: { platform: 'Spotify', external_track_id: 'sp8' },
+  });
+  const sample = (positionSeconds, isPlaying = true) => {
+    const result = advanceOccurrenceProgress(state, { positionSeconds, isPlaying });
+    state = result.state;
+    return result;
+  };
+
+  sample(0);
+  assert.equal(sample(5).delta, 5);
+  assert.equal(sample(5).delta, 0, 'duplicate timeupdate does not double-count');
+  assert.equal(sample(20, false).delta, 0, 'paused time is excluded and refreshes the position baseline');
+  assert.equal(sample(25).delta, 5, 'resuming contributes only forward playing time');
+  assert.equal(sample(90).delta, 0, 'a seek jump is not counted as listening');
+  assert.equal(sample(92).delta, 2, 'normal progress after a seek is counted');
+
+  for (let position = 97; position <= 112; position += 5) sample(position);
+  sample(115, false);
+  assert.equal(state.measuredSeconds, 32);
+  assert.equal(isQualifiedListen(state.measuredSeconds, state.durationSeconds), true);
+
+  const checkpoint = buildOccurrenceUpdatePayload(
+    state,
+    { master_track_id: 8, title: 'Long song' },
+    { platform: 'Spotify', external_track_id: 'sp8' }
+  );
+  assert.equal(checkpoint.occurrence_id, '01234567-89ab-4def-8123-456789abcdef');
+  assert.equal(checkpoint.duration_listened_seconds, 32);
+  assert.equal(checkpoint.update_only, false);
+
+  state.acceptedIdentity = { masterTrackId: 8, sourceUsed: 'Spotify', externalId: 'sp8' };
+  assert.equal(shouldSyncOccurrenceDuration(state, { force: true }), true, 'forced pause/skip/end/pagehide flushes retain cumulative time');
+  const finalUpdate = buildOccurrenceUpdatePayload(
+    state,
+    { master_track_id: 8, title: 'Long song' },
+    { platform: 'Spotify', external_track_id: 'sp8' },
+    { updateOnly: true }
+  );
+  assert.equal(finalUpdate.duration_listened_seconds, 32);
+  assert.equal(finalUpdate.update_only, true);
 });
 
 test('likes are account-scoped, queued per track, and roll back failed optimistic changes', async () => {

@@ -2,15 +2,25 @@ const crypto = require('crypto');
 const db = require('../config/db');
 const { LRUCache } = require('../../dsa');
 const { invalidateSearchTrie } = require('./dsaRegistry');
-const { normalizeText, tokenOverlapRatio } = require('./trackMatcher');
+const { normalizeCanonicalGenre } = require('../providers/baseAdapter');
+const {
+  normalizeText,
+  tokenOverlapRatio,
+  hasVersionMismatch,
+  stripDiacritics,
+} = require('./trackMatcher');
+const discogsService = require('./discogsService');
 
 const CACHE_TTL_DAYS = 7;
 const MIN_RECORDING_SCORE = 95;
 const CREDITS_POSITIVE_TTL_MS = 6 * 60 * 60 * 1000;
 const CREDITS_NEGATIVE_TTL_MS = 5 * 60 * 1000;
+const CREDITS_DEADLINE_MS = 9_000;
 const MBID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_PRECISION_RE = /^\d{4}(?:-\d{2}(?:-\d{2})?)?$/;
 const GENERIC_TAGS = new Set(['music', 'favorite', 'favorites', 'seen live', 'albums i own', 'my music', 'unknown']);
+const NON_CONFLICTING_EDITION_RE = /\b(?:\d{4}\s+)?(?:remaster(?:ed)?|radio\s+edit|single\s+version|album\s+version|original\s+mix|explicit|clean|deluxe|bonus\s+track|stereo|mono)\b/gi;
+
 const inFlight = new Map();
 const localCache = new Map();
 const creditsCache = new LRUCache(250);
@@ -21,29 +31,157 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function cacheKeyFor({ isrc, title, artists }) {
-  const normalized = [String(isrc || '').replace(/[^a-z0-9]/gi, '').toUpperCase(), normalizeText(title), normalizeText(Array.isArray(artists) ? artists.join(' ') : artists)]
-    .join('|');
-  return crypto.createHash('sha256').update(normalized).digest('hex');
+function normalizeTitleForMatching(rawTitle) {
+  const stripped = stripDiacritics(String(rawTitle || ''))
+    // Strip featuring clauses in parens/brackets or inline
+    .replace(/\((?:[^)]*\b(?:feat\.?|ft\.?|featuring)\b[^)]*)\)/gi, ' ')
+    .replace(/\[(?:[^\]]*\b(?:feat\.?|ft\.?|featuring)\b[^\]]*)\]/gi, ' ')
+    .replace(/\s+(?:feat\.?|ft\.?|featuring)\s+.+$/i, ' ')
+    // Strip non-conflicting edition suffixes inside parens/brackets or trailing "- Remastered"
+    .replace(/\(([^)]*)\)|\[([^\]]*)\]/g, (full, p1, p2) => {
+      const inner = (p1 || p2 || '').trim();
+      const remainder = inner.replace(NON_CONFLICTING_EDITION_RE, '').replace(/[^a-z0-9]/gi, '').trim();
+      return remainder === '' ? ' ' : full;
+    })
+    .replace(/\s+[-–—]\s+([^–—-]+)$/, (full, suffix) => {
+      const remainder = String(suffix || '').replace(NON_CONFLICTING_EDITION_RE, '').replace(/[^a-z0-9]/gi, '').trim();
+      return remainder === '' ? ' ' : full;
+    });
+  return normalizeText(stripped);
+}
+
+function cacheKeyFor({ isrc, title, artists, albumTitle = '' }) {
+  const parts = [
+    String(isrc || '').replace(/[^a-z0-9]/gi, '').toUpperCase(),
+    normalizeText(title),
+    normalizeText(Array.isArray(artists) ? artists.join(' ') : artists),
+  ];
+  const normAlbum = normalizeText(albumTitle);
+  if (normAlbum) {
+    parts.push(normAlbum);
+  }
+  return crypto.createHash('sha256').update(parts.join('|')).digest('hex');
+}
+
+function extractArtistCreditEntries(recording) {
+  return (recording['artist-credit'] || [])
+    .map((credit) => ({
+      name: String(credit?.name || credit?.artist?.name || '').trim(),
+      joinphrase: String(credit?.joinphrase || ''),
+    }))
+    .filter((entry) => entry.name);
 }
 
 function extractArtistCredit(recording) {
-  return (recording['artist-credit'] || [])
-    .map((credit) => credit?.name || credit?.artist?.name || '')
-    .filter(Boolean)
+  return extractArtistCreditEntries(recording)
+    .map((entry) => entry.name)
     .join(' ');
+}
+
+function splitCorroboratedArtists(artists, recordingCreditEntries = []) {
+  const rawList = (Array.isArray(artists) ? artists : [artists])
+    .map((a) => String(a || '').trim())
+    .filter(Boolean);
+  const fullPhrase = rawList.join(' ');
+  const hasMultipleRecordingCredits = recordingCreditEntries.length > 1;
+  const hasJoinEvidence = recordingCreditEntries.some((e) => /[,&]|feat|ft\.|and|with|x/i.test(e.joinphrase));
+
+  const expanded = [];
+  for (const entry of rawList) {
+    // Always safe to split on explicit comma or featuring delimiters
+    const commaFeatParts = entry
+      .split(/\s*(?:,|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b)\s*/i)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (commaFeatParts.length > 1) {
+      expanded.push(...commaFeatParts);
+      continue;
+    }
+    // Split on '&' ONLY when corroborated by multi-credit evidence on the recording
+    if ((hasMultipleRecordingCredits || hasJoinEvidence) && /\s+&\s+/.test(entry)) {
+      const ampParts = entry.split(/\s+&\s+/).map((s) => s.trim()).filter(Boolean);
+      if (ampParts.length > 1) {
+        expanded.push(...ampParts);
+        continue;
+      }
+    }
+    expanded.push(entry);
+  }
+
+  return {
+    fullPhrase,
+    individual: [...new Set(expanded)],
+  };
+}
+
+function computeArtistMatchScore(artists, recording) {
+  const creditEntries = extractArtistCreditEntries(recording);
+  if (creditEntries.length === 0) return 0;
+
+  const recordingCreditText = creditEntries.map((e) => e.name).join(' ');
+  const { fullPhrase, individual } = splitCorroboratedArtists(artists, creditEntries);
+  if (!fullPhrase) return 0;
+
+  // 1. Direct full-string match (preserves single band names like "Simon & Garfunkel")
+  const directOverlap = tokenOverlapRatio(fullPhrase, recordingCreditText);
+  if (directOverlap >= 0.8) return directOverlap;
+
+  // 2. Corroborated individual artist comparison when multiple credits/tokens exist
+  const normRecordingArtists = creditEntries.map((e) => normalizeText(e.name)).filter(Boolean);
+  const normTargetArtists = individual.map((a) => normalizeText(a)).filter(Boolean);
+  if (normTargetArtists.length === 0 || normRecordingArtists.length === 0) return directOverlap;
+
+  let matchedTargets = 0;
+  for (const targetArtist of normTargetArtists) {
+    if (
+      normRecordingArtists.some(
+        (recArtist) => recArtist === targetArtist || tokenOverlapRatio(targetArtist, recArtist) >= 0.8
+      )
+    ) {
+      matchedTargets += 1;
+    }
+  }
+  const targetRatio = matchedTargets / normTargetArtists.length;
+
+  let matchedRecordings = 0;
+  for (const recArtist of normRecordingArtists) {
+    if (
+      normTargetArtists.some(
+        (targetArtist) => recArtist === targetArtist || tokenOverlapRatio(targetArtist, recArtist) >= 0.8
+      )
+    ) {
+      matchedRecordings += 1;
+    }
+  }
+  const recRatio = matchedRecordings / normRecordingArtists.length;
+
+  // Require primary artist match and strong coverage
+  const primaryMatched = normRecordingArtists.some(
+    (recArtist) => recArtist === normTargetArtists[0] || tokenOverlapRatio(normTargetArtists[0], recArtist) >= 0.8
+  );
+  if (primaryMatched && targetRatio >= 0.5 && recRatio >= 0.5) {
+    return Math.max(directOverlap, (targetRatio + recRatio) / 2);
+  }
+  return directOverlap;
 }
 
 function confidentRecordingMatch(recording, { isrc, title, artists, durationMs }) {
   const score = Number(recording.score) || 0;
   if (score < MIN_RECORDING_SCORE) return false;
+
+  const recordingArtistText = extractArtistCredit(recording);
+  if (title && hasVersionMismatch({ title }, { title: recording.title, artists: recordingArtistText })) {
+    return false;
+  }
+
   const normalizedIsrc = String(isrc || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
   const recordingIsrcs = (recording.isrcs || []).map((value) => String(value).replace(/[^a-z0-9]/gi, '').toUpperCase());
   if (normalizedIsrc && recordingIsrcs.includes(normalizedIsrc)) return true;
 
-  const titleMatch = normalizeText(recording.title) === normalizeText(title);
-  const artistText = Array.isArray(artists) ? artists.join(' ') : String(artists || '');
-  const artistMatch = tokenOverlapRatio(artistText, extractArtistCredit(recording)) >= 0.8;
+  const normRecTitle = normalizeTitleForMatching(recording.title);
+  const normTargetTitle = normalizeTitleForMatching(title);
+  const titleMatch = Boolean(normRecTitle && normTargetTitle && normRecTitle === normTargetTitle);
+  const artistMatch = computeArtistMatchScore(artists, recording) >= 0.8;
   const wantedDuration = Number(durationMs) || 0;
   const resultDuration = Number(recording.length) || 0;
   const durationMatch = !wantedDuration || !resultDuration || Math.abs(wantedDuration - resultDuration) <= 10_000;
@@ -55,7 +193,10 @@ function chooseGenre(recording) {
     ...(recording.genres || []).map((tag) => ({ name: tag.name, count: Number(tag.count) || 0, official: true })),
     ...(recording.tags || []).map((tag) => ({ name: tag.name, count: Number(tag.count) || 0, official: false })),
   ]
-    .map((tag) => ({ ...tag, name: String(tag.name || '').trim().slice(0, 80) }))
+    .map((tag) => {
+      const canonical = normalizeCanonicalGenre(String(tag.name || '').trim());
+      return { ...tag, name: canonical };
+    })
     .filter((tag) => tag.name && tag.count >= 1 && !GENERIC_TAGS.has(normalizeText(tag.name)))
     .sort((a, b) => Number(b.official) - Number(a.official) || b.count - a.count || a.name.localeCompare(b.name));
   return candidates[0] || null;
@@ -119,7 +260,7 @@ async function reserveGlobalRequestSlot() {
 
 async function fetchRecording(query) {
   const contact = String(process.env.MUSICBRAINZ_CONTACT || '').trim();
-  if (!contact) return null;
+  if (!contact) return { ok: false, recordings: [], error: 'unconfigured', transient: false };
   await reserveGlobalRequestSlot();
   const url = `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&fmt=json&limit=5&inc=genres+tags`;
   try {
@@ -130,11 +271,30 @@ async function fetchRecording(query) {
       },
       signal: AbortSignal.timeout(3500),
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      const transient = response.status === 429 || response.status >= 500;
+      return {
+        ok: false,
+        recordings: [],
+        error: response.status === 429 ? 'rate_limited' : 'unavailable',
+        transient,
+      };
+    }
     const data = await response.json();
-    return Array.isArray(data.recordings) ? data.recordings : [];
-  } catch {
-    return null;
+    return {
+      ok: true,
+      recordings: Array.isArray(data.recordings) ? data.recordings : [],
+      error: null,
+      transient: false,
+    };
+  } catch (err) {
+    const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    return {
+      ok: false,
+      recordings: [],
+      error: timedOut ? 'timeout' : 'network_error',
+      transient: true,
+    };
   }
 }
 
@@ -184,21 +344,37 @@ async function lookupMusicBrainzGenre(metadata = {}) {
   if (inFlight.has(key)) return inFlight.get(key);
 
   const lookup = (async () => {
-    let candidates = [];
     let match = null;
+    let sawTransientError = false;
+
     if (isrc) {
-      candidates = await fetchRecording(`isrc:${isrc}`) || [];
-      match = candidates.find((candidate) => confidentRecordingMatch(candidate, { isrc, title, artists, durationMs: metadata.duration_ms })) || null;
+      const outcome = await fetchRecording(`isrc:${isrc}`);
+      if (!outcome.ok && outcome.transient) {
+        sawTransientError = true;
+      } else if (outcome.ok) {
+        match = outcome.recordings.find((candidate) =>
+          confidentRecordingMatch(candidate, { isrc, title, artists, durationMs: metadata.duration_ms })
+        ) || null;
+      }
     }
-    if (!match) {
+    if (!match && !sawTransientError) {
       const escapedTitle = title.replace(/["\\]/g, ' ');
       const primaryArtist = String(artists[0] || '').replace(/["\\]/g, ' ');
       const query = `recording:"${escapedTitle}" AND artist:"${primaryArtist}"`;
-      candidates = await fetchRecording(query) || [];
-      match = candidates.find((candidate) => confidentRecordingMatch(candidate, { title, artists, durationMs: metadata.duration_ms })) || null;
+      const outcome = await fetchRecording(query);
+      if (!outcome.ok && outcome.transient) {
+        sawTransientError = true;
+      } else if (outcome.ok) {
+        match = outcome.recordings.find((candidate) =>
+          confidentRecordingMatch(candidate, { title, artists, durationMs: metadata.duration_ms })
+        ) || null;
+      }
     }
     if (!match) {
-      await setCached(key, null, 1);
+      // Do NOT poison MusicBrainz_Cache with null on transient timeout/network/5xx/429 failures
+      if (!sawTransientError) {
+        await setCached(key, null, 1);
+      }
       return null;
     }
     const tag = chooseGenre(match);
@@ -222,34 +398,41 @@ async function lookupMusicBrainzGenre(metadata = {}) {
 
 async function enrichTrackGenre(masterTrackId, metadata) {
   const enrichment = await lookupMusicBrainzGenre(metadata);
-  if (!enrichment?.genre || !enrichment.mbid) return null;
-  const genreName = enrichment.genre.trim().slice(0, 80);
-  const existingGenres = await db.query(`SELECT genre_id FROM Genres WHERE LOWER(genre_name) = LOWER(?) LIMIT 1`, [genreName]);
-  let genreId = existingGenres[0]?.genre_id;
-  if (!genreId) {
-    const result = await db.query(`INSERT IGNORE INTO Genres (genre_name) VALUES (?)`, [genreName]);
-    genreId = result.insertId;
+  if (enrichment?.genre && enrichment.mbid) {
+    const genreName = enrichment.genre.trim().slice(0, 80);
+    const existingGenres = await db.query(`SELECT genre_id FROM Genres WHERE LOWER(genre_name) = LOWER(?) LIMIT 1`, [genreName]);
+    let genreId = existingGenres[0]?.genre_id;
     if (!genreId) {
-      const rows = await db.query(`SELECT genre_id FROM Genres WHERE LOWER(genre_name) = LOWER(?) LIMIT 1`, [genreName]);
-      genreId = rows[0]?.genre_id;
+      const result = await db.query(`INSERT IGNORE INTO Genres (genre_name) VALUES (?)`, [genreName]);
+      genreId = result.insertId;
+      if (!genreId) {
+        const rows = await db.query(`SELECT genre_id FROM Genres WHERE LOWER(genre_name) = LOWER(?) LIMIT 1`, [genreName]);
+        genreId = rows[0]?.genre_id;
+      }
     }
+    if (!genreId) return null;
+    const update = await db.query(
+      `UPDATE Master_Tracks SET genre_id = ?, genre_source = 'musicbrainz'
+       WHERE master_track_id = ? AND genre_source = 'unknown'`,
+      [genreId, masterTrackId]
+    );
+    if (!update.affectedRows) return null;
+    await db.query(
+      `INSERT INTO Track_Metadata_Provenance
+        (master_track_id, field_name, field_value, source_name, source_recording_id, match_score)
+       VALUES (?, 'genre', ?, 'MusicBrainz', ?, ?)
+       ON DUPLICATE KEY UPDATE field_value = VALUES(field_value), match_score = VALUES(match_score), created_at = NOW()`,
+      [masterTrackId, genreName, enrichment.mbid, enrichment.match_score]
+    );
+    invalidateSearchTrie();
+    return enrichment;
   }
-  if (!genreId) return null;
-  const update = await db.query(
-    `UPDATE Master_Tracks SET genre_id = ?, genre_source = 'musicbrainz'
-     WHERE master_track_id = ? AND genre_source = 'unknown'`,
-    [genreId, masterTrackId]
-  );
-  if (!update.affectedRows) return null;
-  await db.query(
-    `INSERT INTO Track_Metadata_Provenance
-      (master_track_id, field_name, field_value, source_name, source_recording_id, match_score)
-     VALUES (?, 'genre', ?, 'MusicBrainz', ?, ?)
-     ON DUPLICATE KEY UPDATE field_value = VALUES(field_value), match_score = VALUES(match_score), created_at = NOW()`,
-    [masterTrackId, genreName, enrichment.mbid, enrichment.match_score]
-  );
-  invalidateSearchTrie();
-  return enrichment;
+
+  // Fallback to Discogs ONLY when MusicBrainz produced no genre, track is not a private upload, and DISCOGS_ACCESS_TOKEN is set.
+  if (!metadata?.isPrivateUpload && discogsService.isConfigured()) {
+    return discogsService.enrichTrackGenreFromDiscogs(masterTrackId, metadata);
+  }
+  return null;
 }
 
 function isSafeHttpsUrl(value) {
@@ -285,7 +468,7 @@ async function reserveCreditsRequestSlot() {
 
 async function fetchMusicBrainzJson(url, timeoutMs = 4500) {
   const userAgent = getMusicBrainzUserAgent();
-  if (!userAgent) return { ok: false, status: 0, data: null, unconfigured: true };
+  if (!userAgent) return { ok: false, status: 0, data: null, unconfigured: true, errorKind: 'unconfigured' };
   await reserveCreditsRequestSlot();
   try {
     const response = await fetch(url, {
@@ -296,12 +479,22 @@ async function fetchMusicBrainzJson(url, timeoutMs = 4500) {
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {
-      return { ok: false, status: response.status, data: null };
+      let errorKind = 'error';
+      if (response.status === 429) errorKind = 'rate_limited';
+      else if (response.status >= 500) errorKind = 'unavailable';
+      return { ok: false, status: response.status, data: null, errorKind };
     }
     const data = await response.json();
-    return { ok: true, status: response.status, data };
-  } catch {
-    return { ok: false, status: 0, data: null, networkError: true };
+    return { ok: true, status: response.status, data, errorKind: null };
+  } catch (err) {
+    const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      networkError: true,
+      errorKind: timedOut ? 'timeout' : 'unavailable',
+    };
   }
 }
 
@@ -342,67 +535,111 @@ function formatRelationRole(rawType, attributes = []) {
     .join(' ');
 }
 
-function selectUnambiguousRecording(candidates, { isrc, title, artists, durationMs }, isIsrcLookup = false) {
-  const list = Array.isArray(candidates) ? candidates.filter((c) => c && MBID_RE.test(String(c.id || ''))) : [];
-  if (list.length === 0) return null;
+function recordingMatchesAlbum(recording, albumTitle) {
+  const normAlbum = normalizeText(albumTitle);
+  if (!normAlbum) return false;
+  const releases = Array.isArray(recording?.releases) ? recording.releases : [];
+  return releases.some((rel) => normalizeText(rel?.title) === normAlbum);
+}
 
-  const normalizedIsrc = String(isrc || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
+function disambiguateCandidates(candidates, { albumTitle = '', durationMs = 0 }) {
+  if (candidates.length === 0) return { recording: null, matchStatus: 'no_match' };
+  if (candidates.length === 1) return { recording: candidates[0], matchStatus: 'matched' };
+
   const wantedDuration = Number(durationMs) || 0;
   const durationDiff = (rec) => {
     const len = Number(rec.length) || 0;
     return wantedDuration > 0 && len > 0 ? Math.abs(wantedDuration - len) : Infinity;
   };
 
-  if (isIsrcLookup && normalizedIsrc) {
-    const matchingIsrc = list.filter((rec) => {
-      const recIsrcs = (rec.isrcs || []).map((v) => String(v).replace(/[^a-z0-9]/gi, '').toUpperCase());
-      return recIsrcs.length === 0 || recIsrcs.includes(normalizedIsrc);
-    });
-    if (matchingIsrc.length === 1) return matchingIsrc[0];
-    if (matchingIsrc.length > 1) {
-      // Disambiguate strictly by title + credited artist + duration when multiple recordings share an ISRC
-      const refined = matchingIsrc.filter((rec) =>
-        confidentRecordingMatch({ ...rec, score: Number(rec.score) || 100 }, { isrc: '', title, artists, durationMs })
-      );
-      if (refined.length === 1) return refined[0];
-      if (refined.length > 1) {
-        const distinctTitles = new Set(refined.map((r) => normalizeText(r.title)));
-        const distinctArtists = new Set(refined.map((r) => normalizeText(extractArtistCredit(r))));
-        if (distinctTitles.size === 1 && distinctArtists.size === 1) {
-          refined.sort((a, b) => durationDiff(a) - durationDiff(b));
-          return refined[0];
-        }
-      }
-      return null; // Ambiguous ISRC collision
+  // 1. Check for a strictly unique release/album match
+  if (albumTitle) {
+    const albumMatched = candidates.filter((rec) => recordingMatchesAlbum(rec, albumTitle));
+    if (albumMatched.length === 1) {
+      return { recording: albumMatched[0], matchStatus: 'matched' };
     }
-    return null;
   }
 
-  const confident = list.filter((rec) => confidentRecordingMatch(rec, { isrc, title, artists, durationMs }));
-  if (confident.length === 0) return null;
-  if (confident.length === 1) return confident[0];
-
-  confident.sort((a, b) => {
+  // 2. Sort by score desc, then duration proximity asc
+  const sorted = [...candidates].sort((a, b) => {
     const scoreDiff = (Number(b.score) || 0) - (Number(a.score) || 0);
     if (scoreDiff !== 0) return scoreDiff;
     return durationDiff(a) - durationDiff(b);
   });
 
-  const [first, second] = confident;
+  const [first, second] = sorted;
   const firstScore = Number(first.score) || 0;
   const secondScore = Number(second.score) || 0;
-  if (firstScore - secondScore >= 5) return first;
+  if (firstScore - secondScore >= 5) {
+    return { recording: first, matchStatus: 'matched' };
+  }
 
-  const sameTitle = normalizeText(first.title) === normalizeText(second.title);
+  // 3. Require clear duration separation (<= 2000ms vs >= 3000ms farther) on same title+artist
+  const sameTitle = normalizeTitleForMatching(first.title) === normalizeTitleForMatching(second.title);
   const sameArtist = normalizeText(extractArtistCredit(first)) === normalizeText(extractArtistCredit(second));
   if (sameTitle && sameArtist) {
     const d1 = durationDiff(first);
     const d2 = durationDiff(second);
     if (Number.isFinite(d1) && Number.isFinite(d2) && d1 <= 2000 && d2 - d1 >= 3000) {
-      return first;
+      return { recording: first, matchStatus: 'matched' };
     }
   }
-  return null;
+
+  // Ambiguous tie — do NOT arbitrarily pick candidates[0]
+  return { recording: null, matchStatus: 'ambiguous' };
+}
+
+function selectUnambiguousRecordingDetailed(candidates, { isrc, title, artists, albumTitle = '', durationMs }, isIsrcLookup = false) {
+  const list = Array.isArray(candidates) ? candidates.filter((c) => c && MBID_RE.test(String(c.id || ''))) : [];
+  if (list.length === 0) return { recording: null, matchStatus: 'no_match' };
+
+  const normalizedIsrc = String(isrc || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
+
+  if (isIsrcLookup && normalizedIsrc) {
+    // Missing candidate ISRC is NEVER treated as ISRC proof!
+    const explicitIsrcMatches = list.filter((rec) => {
+      const recIsrcs = (rec.isrcs || []).map((v) => String(v).replace(/[^a-z0-9]/gi, '').toUpperCase());
+      if (!recIsrcs.includes(normalizedIsrc)) return false;
+      if (title && hasVersionMismatch({ title }, { title: rec.title, artists: extractArtistCredit(rec) })) {
+        return false;
+      }
+      return true;
+    });
+
+    if (explicitIsrcMatches.length === 1) {
+      return { recording: explicitIsrcMatches[0], matchStatus: 'matched' };
+    }
+
+    if (explicitIsrcMatches.length > 1) {
+      const refined = explicitIsrcMatches.filter((rec) =>
+        confidentRecordingMatch({ ...rec, score: Number(rec.score) || 100 }, { isrc: '', title, artists, durationMs })
+      );
+      if (refined.length === 1) return { recording: refined[0], matchStatus: 'matched' };
+      if (refined.length > 1) {
+        return disambiguateCandidates(refined, { albumTitle, durationMs });
+      }
+      return { recording: null, matchStatus: 'ambiguous' };
+    }
+
+    // Candidates omitting `isrcs` require full strict title + artist + duration corroboration AND uniqueness
+    const omittedIsrcMatches = list.filter((rec) => {
+      const recIsrcs = Array.isArray(rec.isrcs) ? rec.isrcs : [];
+      if (recIsrcs.length > 0) return false;
+      if (!title || !artists || artists.length === 0) return false;
+      return confidentRecordingMatch({ ...rec, score: Number(rec.score) || 100 }, { isrc: '', title, artists, durationMs });
+    });
+
+    if (omittedIsrcMatches.length === 0) return { recording: null, matchStatus: 'no_match' };
+    return disambiguateCandidates(omittedIsrcMatches, { albumTitle, durationMs });
+  }
+
+  const confident = list.filter((rec) => confidentRecordingMatch(rec, { isrc, title, artists, durationMs }));
+  if (confident.length === 0) return { recording: null, matchStatus: 'no_match' };
+  return disambiguateCandidates(confident, { albumTitle, durationMs });
+}
+
+function selectUnambiguousRecording(candidates, meta, isIsrcLookup = false) {
+  return selectUnambiguousRecordingDetailed(candidates, meta, isIsrcLookup).recording;
 }
 
 function preserveReleaseDate(rawDate) {
@@ -476,10 +713,33 @@ function resetMusicBrainzCreditsCache() {
   localFallbackNextSlotAt = 0;
 }
 
+function buildMbDiagnostic(status, reason) {
+  return { provider: 'MusicBrainz', status, reason };
+}
+
+function errorKindToDiagnostic(errorKind) {
+  if (errorKind === 'rate_limited') {
+    return buildMbDiagnostic('rate_limited', 'MusicBrainz rate limit reached; try again shortly.');
+  }
+  if (errorKind === 'timeout') {
+    return buildMbDiagnostic('timeout', 'MusicBrainz request timed out.');
+  }
+  if (errorKind === 'unavailable') {
+    return buildMbDiagnostic('unavailable', 'MusicBrainz is temporarily unavailable.');
+  }
+  return buildMbDiagnostic('error', 'MusicBrainz metadata lookup failed.');
+}
+
 async function lookupMusicBrainzCredits(metadata = {}) {
   const contact = String(process.env.MUSICBRAINZ_CONTACT || '').trim();
   if (!contact) {
-    return { credits: [], sources: [], partial: false, status: 'empty' };
+    return {
+      credits: [],
+      sources: [],
+      partial: false,
+      status: 'empty',
+      diagnostic: buildMbDiagnostic('unconfigured', 'MusicBrainz contact is not configured.'),
+    };
   }
 
   const isrc = String(metadata.isrc || '').trim();
@@ -491,10 +751,16 @@ async function lookupMusicBrainzCredits(metadata = {}) {
   const albumTitle = String(metadata.albumTitle || metadata.album_title || '').trim();
 
   if (!isrc && (!title || artists.length === 0)) {
-    return { credits: [], sources: [], partial: false, status: 'empty' };
+    return {
+      credits: [],
+      sources: [],
+      partial: false,
+      status: 'empty',
+      diagnostic: buildMbDiagnostic('no_match', 'Insufficient track metadata for MusicBrainz lookup.'),
+    };
   }
 
-  const key = `credits:${cacheKeyFor({ isrc, title, artists })}:${Math.round(durationMs / 1000)}`;
+  const key = `credits:${cacheKeyFor({ isrc, title, artists, albumTitle })}:${Math.round(durationMs / 1000)}`;
   if (!metadata.skipCache) {
     const cached = getCachedCredits(key);
     if (cached !== undefined) return cached;
@@ -502,28 +768,37 @@ async function lookupMusicBrainzCredits(metadata = {}) {
   if (creditsInFlight.has(key)) return creditsInFlight.get(key);
 
   const work = (async () => {
+    const deadlineAt = Date.now() + CREDITS_DEADLINE_MS;
     let matchedRecording = null;
-    let searchError = false;
+    let matchStatus = 'no_match';
+    let searchErrorKind = null;
+    let queriesIssued = 0;
 
+    // Query round 1: ISRC lookup if available
     if (isrc) {
       const cleanIsrc = isrc.replace(/[^a-z0-9]/gi, '').toUpperCase();
       if (cleanIsrc) {
+        queriesIssued += 1;
         const res = await fetchMusicBrainzJson(
           `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(`isrc:${cleanIsrc}`)}&fmt=json&limit=5`
         );
         if (!res.ok) {
-          searchError = true;
+          searchErrorKind = res.errorKind || 'unavailable';
         } else {
-          matchedRecording = selectUnambiguousRecording(
+          const selection = selectUnambiguousRecordingDetailed(
             res.data?.recordings,
-            { isrc: cleanIsrc, title, artists, durationMs },
+            { isrc: cleanIsrc, title, artists, albumTitle, durationMs },
             true
           );
+          matchedRecording = selection.recording;
+          matchStatus = selection.matchStatus;
         }
       }
     }
 
-    if (!matchedRecording && !searchError && title && artists.length > 0) {
+    // Query round 2 (bounded to max 2 search queries total, stop immediately on search error or deadline)
+    if (!matchedRecording && !searchErrorKind && queriesIssued < 2 && Date.now() < deadlineAt && title && artists.length > 0) {
+      queriesIssued += 1;
       const escapedTitle = title.replace(/["\\]/g, ' ');
       const primaryArtist = artists[0].replace(/["\\]/g, ' ');
       const query = `recording:"${escapedTitle}" AND artist:"${primaryArtist}"`;
@@ -531,20 +806,70 @@ async function lookupMusicBrainzCredits(metadata = {}) {
         `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&fmt=json&limit=5`
       );
       if (!res.ok) {
-        searchError = true;
+        searchErrorKind = res.errorKind || 'unavailable';
       } else {
-        matchedRecording = selectUnambiguousRecording(
+        const selection = selectUnambiguousRecordingDetailed(
           res.data?.recordings,
-          { isrc, title, artists, durationMs },
+          { isrc, title, artists, albumTitle, durationMs },
           false
         );
+        matchedRecording = selection.recording;
+        if (selection.matchStatus === 'ambiguous' || matchStatus !== 'ambiguous') {
+          matchStatus = selection.matchStatus;
+        }
+      }
+    }
+
+    // Optional second query when ISRC was absent and raw title/artist query had 0 matches (e.g. accented/edition/comma artists)
+    if (!matchedRecording && !searchErrorKind && queriesIssued < 2 && Date.now() < deadlineAt && title && artists.length > 0) {
+      const cleanedTitle = normalizeTitleForMatching(title);
+      const firstSplitArtist = artists[0].split(/\s*(?:,|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b)\s*/i)[0]?.trim() || artists[0];
+      const changed = (cleanedTitle && cleanedTitle !== normalizeText(title))
+        || (firstSplitArtist && firstSplitArtist !== artists[0]);
+      if (changed) {
+        queriesIssued += 1;
+        const query = `recording:"${cleanedTitle.replace(/["\\]/g, ' ')}" AND artist:"${firstSplitArtist.replace(/["\\]/g, ' ')}"`;
+        const res = await fetchMusicBrainzJson(
+          `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&fmt=json&limit=5`
+        );
+        if (!res.ok) {
+          searchErrorKind = res.errorKind || 'unavailable';
+        } else {
+          const selection = selectUnambiguousRecordingDetailed(
+            res.data?.recordings,
+            { isrc, title, artists, albumTitle, durationMs },
+            false
+          );
+          matchedRecording = selection.recording;
+          if (selection.matchStatus === 'ambiguous' || matchStatus !== 'ambiguous') {
+            matchStatus = selection.matchStatus;
+          }
+        }
       }
     }
 
     if (!matchedRecording) {
-      const result = searchError
-        ? { credits: [], sources: [], partial: true, status: 'partial' }
-        : { credits: [], sources: [], partial: false, status: 'empty' };
+      if (searchErrorKind) {
+        const result = {
+          credits: [],
+          sources: [],
+          partial: true,
+          status: 'partial',
+          diagnostic: errorKindToDiagnostic(searchErrorKind),
+        };
+        if (!metadata.skipCache) setCachedCredits(key, result, CREDITS_NEGATIVE_TTL_MS);
+        return result;
+      }
+      const diagnostic = matchStatus === 'ambiguous'
+        ? buildMbDiagnostic('ambiguous', 'Multiple MusicBrainz recordings matched without a unique disambiguation.')
+        : buildMbDiagnostic('no_match', 'No confident MusicBrainz recording match found.');
+      const result = {
+        credits: [],
+        sources: [],
+        partial: false,
+        status: 'empty',
+        diagnostic,
+      };
       if (!metadata.skipCache) setCachedCredits(key, result, CREDITS_NEGATIVE_TTL_MS);
       return result;
     }
@@ -552,7 +877,13 @@ async function lookupMusicBrainzCredits(metadata = {}) {
     const recordingId = String(matchedRecording.id);
     const recordingUrl = `https://musicbrainz.org/recording/${recordingId}`;
     if (!isSafeHttpsUrl(recordingUrl)) {
-      const empty = { credits: [], sources: [], partial: false, status: 'empty' };
+      const empty = {
+        credits: [],
+        sources: [],
+        partial: false,
+        status: 'empty',
+        diagnostic: buildMbDiagnostic('error', 'MusicBrainz returned an invalid recording reference.'),
+      };
       if (!metadata.skipCache) setCachedCredits(key, empty, CREDITS_NEGATIVE_TTL_MS);
       return empty;
     }
@@ -567,6 +898,7 @@ async function lookupMusicBrainzCredits(metadata = {}) {
         sources: [{ provider: 'MusicBrainz', url: recordingUrl }],
         partial: true,
         status: 'partial',
+        diagnostic: errorKindToDiagnostic(detailRes.errorKind || 'unavailable'),
       };
       if (!metadata.skipCache) setCachedCredits(key, partialResult, CREDITS_NEGATIVE_TTL_MS);
       return partialResult;
@@ -652,6 +984,11 @@ async function lookupMusicBrainzCredits(metadata = {}) {
     const sources = [...sourcesMap.values()];
     const hasData = credits.length > 0 || Boolean(release);
     const status = partial ? 'partial' : (hasData ? 'complete' : 'empty');
+    const diagnostic = partial
+      ? buildMbDiagnostic('partial', 'MusicBrainz recording found, but release label details were incomplete.')
+      : (hasData
+          ? buildMbDiagnostic('ok', 'MusicBrainz recording credits matched.')
+          : buildMbDiagnostic('no_match', 'MusicBrainz recording contained no credited relationships.'));
 
     const result = {
       credits,
@@ -659,6 +996,7 @@ async function lookupMusicBrainzCredits(metadata = {}) {
       sources,
       partial,
       status,
+      diagnostic,
     };
     if (!metadata.skipCache) {
       setCachedCredits(key, result, hasData ? CREDITS_POSITIVE_TTL_MS : CREDITS_NEGATIVE_TTL_MS);
@@ -682,6 +1020,8 @@ function scheduleTrackGenreEnrichment(masterTrackId, metadata) {
 module.exports = {
   cacheKeyFor,
   confidentRecordingMatch,
+  selectUnambiguousRecording,
+  selectUnambiguousRecordingDetailed,
   chooseGenre,
   lookupMusicBrainzGenre,
   lookupMusicBrainzCredits,

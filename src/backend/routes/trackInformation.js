@@ -14,6 +14,9 @@ router.get('/:kind/:id/credits', optionalAuth, async (req, res, next) => {
       id: req.params.id,
       userId: req.user?.user_id || null,
     });
+    if (req.user || result.body?.track?.is_local_upload) {
+      res.setHeader('Cache-Control', 'private, no-store');
+    }
     return res.status(result.statusCode).json(result.body);
   } catch (err) {
     next(err);

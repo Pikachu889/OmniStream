@@ -74,3 +74,63 @@ test('search result entity buttons drill into the selected provider entity', asy
   assert.match(view, /onOpenEntity\(entityPayload\)/);
   assert.match(view, /provider_status/);
 });
+
+test('sidebar rail controls expose expansion state and the mobile drawer has responsive navigation affordances', async () => {
+  const [sidebar, shell] = await Promise.all([
+    read('client/src/components/LibrarySidebar.jsx'),
+    read('client/src/styles/shell.css'),
+  ]);
+  assert.match(sidebar, /aria-label=\{toggleLabel\}/);
+  assert.match(sidebar, /aria-expanded=\{toggleExpanded\}/);
+  assert.match(sidebar, /aria-controls="library-sidebar"/);
+  assert.match(sidebar, /const isDrawerMode = isTablet \|\| isMobile/);
+  assert.match(sidebar, /const isModalDrawer = isDrawerMode && drawerOpen/);
+  assert.match(sidebar, /aria-modal=\{isModalDrawer \? 'true' : undefined\}/);
+  assert.match(sidebar, /role=\{isModalDrawer \? 'dialog' : undefined\}/);
+  assert.match(sidebar, /if \(!isModalDrawer\) return undefined;[\s\S]*?addEventListener\('keydown', containTabFocus\)/);
+  assert.match(sidebar, /aria-label="Close library drawer"/);
+  assert.match(sidebar, /sidebar-backdrop/);
+  assert.match(shell, /@media \(max-width: 1023px\)[\s\S]*?\.library-sidebar\.is-drawer-open/);
+  assert.match(shell, /@media \(max-width: 767px\)[\s\S]*?\.library-sidebar\.is-drawer-open/);
+  assert.match(shell, /\.library-sidebar:not\(\.is-drawer-open\) \{\s*display: none;/);
+  assert.match(shell, /width: min\(296px, 86vw\)/);
+});
+
+test('automatic track-end routing rejects stale events and requires the current audio owner', async () => {
+  const app = await read('client/src/App.jsx');
+  const start = app.indexOf('onTrackEnded={(eventIdentity, eventSourceGen) => {');
+  const end = app.indexOf('\n          onPlaybackStateChange=', start);
+  assert.ok(start >= 0 && end > start, 'track-ended handler must exist');
+  const handler = app.slice(start, end);
+  assert.match(handler, /eventSourceGen !== playSessionRef\.current\.sessionId/);
+  assert.match(handler, /eventIdentity !== playbackIdentityRef\.current/);
+  assert.match(handler, /!ownershipRef\.current\?\.isAudioOwner\?\.\(\)/);
+  assert.match(handler, /handledEndKeysRef\.current\.has\(fenceKey\)/);
+  assert.match(handler, /handledEndKeysRef\.current\.add\(fenceKey\)/);
+  assert.match(handler, /handleStepQueue\(1, true, true\)/);
+
+  assert.match(app, /window\.addEventListener\('pagehide', handlePageHide\)/);
+  assert.match(app, /flushOccurrenceSync\(\{ force: true, keepalive: true \}\)/);
+  assert.match(app, /ownershipRef\.current\?\.yieldOwnership\(\)/);
+
+  const manualNextStart = app.indexOf('async function handleStepQueue(');
+  const manualNextEnd = app.indexOf('\n  async function ', manualNextStart + 10);
+  const stepHandler = app.slice(manualNextStart, manualNextEnd);
+  assert.match(stepHandler, /flushOutgoingOccurrence\(\);[\s\S]*?sendPlaybackFeedback\('completed'/);
+  assert.match(stepHandler, /flushOutgoingOccurrence\(\);[\s\S]*?sendPlaybackFeedback\('skipped'/);
+
+  const playbackToggleStart = app.indexOf('async function togglePlayback()');
+  const playbackToggleEnd = app.indexOf('\n  async function ', playbackToggleStart + 10);
+  const toggleHandler = app.slice(playbackToggleStart, playbackToggleEnd);
+  assert.match(toggleHandler, /flushOccurrenceSync\(\{ force: true \}\);[\s\S]*?setIsPlaying\(false\)/);
+});
+
+test('artist discography pagination deduplicates items added in the same response page', async () => {
+  const artist = await read('client/src/components/ArtistView.jsx');
+  const mergeStart = artist.indexOf('const seen = new Set(prev.map((t) => getTrackKey(t)))');
+  const mergeEnd = artist.indexOf('\n      });', mergeStart);
+  assert.ok(mergeStart >= 0 && mergeEnd > mergeStart, 'append merge must keep a stable track-key set');
+  const merge = artist.slice(mergeStart, mergeEnd);
+  assert.match(merge, /seen\.add\(getTrackKey\(t\)\)/,
+    'every accepted page item must be added to the set before the next item is checked');
+});

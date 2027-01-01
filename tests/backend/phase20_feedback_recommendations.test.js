@@ -406,6 +406,80 @@ test('Phase 20: personalized recommendations use completions and skips and space
   }
 });
 
+test('recommendation shelves keep unheard discovery separate from artist picks and explicit library items', async () => {
+  const { pool } = makeRecommendationPool({
+    signals: { likedRows: [{ master_track_id: 1, liked_at: new Date().toISOString() }] },
+    meta: [{
+      master_track_id: 1,
+      genre_id: 1,
+      genre_name: 'Pop',
+      artist_pairs: '1::Sun',
+    }],
+    candidates: [
+      candidateRow({ id: 1, title: 'Liked Seed', artist: 'Sun', artistId: 1, plays: 90 }),
+      candidateRow({ id: 2, title: 'Unheard from Sun', artist: 'Sun', artistId: 1, plays: 80 }),
+      candidateRow({ id: 3, title: 'Unheard from Moon', artist: 'Moon', artistId: 2, plays: 70 }),
+    ],
+  });
+  db.setPool(pool);
+  try {
+    const result = await withEnv({
+      SPOTIFY_CLIENT_ID: '',
+      SPOTIFY_CLIENT_SECRET: '',
+      SPOTIFY_REDIRECT_URI: '',
+      YOUTUBE_API_KEY: '',
+    }, () => getRecommendations({ userId: 7, limit: 6 }));
+    const byId = Object.fromEntries(result.shelves.map((shelf) => [
+      shelf.id,
+      shelf.items.map((entry) => entry.track.master_track_id),
+    ]));
+    assert.deepEqual(byId.for_you, [3], 'discovery favors unheard tracks outside known artists');
+    assert.deepEqual(byId.artist_picks, [2], 'artist picks include unheard tracks from known artists');
+    assert.deepEqual(byId.from_library_and_blends, [1], 'played/liked library members stay in their own shelf');
+    const flattened = Object.values(byId).flat();
+    assert.equal(new Set(flattened).size, flattened.length, 'the same track never appears in multiple shelves');
+  } finally {
+    db.setPool(null);
+  }
+});
+
+test('autoQueue falls back to safe catalog candidates when personalized shelves have no eligible items', async () => {
+  const now = new Date().toISOString();
+  const { pool } = makeRecommendationPool({
+    signals: {
+      historyRows: [{
+        master_track_id: 10,
+        source_used: 'Spotify',
+        external_id: SPOTIFY_ID,
+        duration_listened_seconds: 200,
+        played_at: now,
+      }],
+    },
+    meta: [{
+      master_track_id: 10,
+      genre_id: 1,
+      genre_name: 'Pop',
+      artist_pairs: '10::Known',
+    }],
+    candidates: [
+      candidateRow({ id: 10, title: 'Already Heard', artist: 'Known', artistId: 10, plays: 90 }),
+    ],
+  });
+  db.setPool(pool);
+  try {
+    const result = await withEnv({
+      SPOTIFY_CLIENT_ID: '',
+      SPOTIFY_CLIENT_SECRET: '',
+      SPOTIFY_REDIRECT_URI: '',
+      YOUTUBE_API_KEY: '',
+    }, () => getRecommendations({ userId: 7, limit: 6 }));
+    assert.ok(result.shelves.every((shelf) => shelf.items.length === 0));
+    assert.deepEqual(result.autoQueue.map((entry) => entry.track.master_track_id), [10]);
+  } finally {
+    db.setPool(null);
+  }
+});
+
 test('Phase 20: partial signal DB failure silently falls back to cold_start and HTTP sets private no-store', async () => {
   const { pool } = makeRecommendationPool({
     failSignals: true,

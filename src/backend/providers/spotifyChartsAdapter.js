@@ -264,10 +264,14 @@ function runChartPython(chartKey, { timeoutMs, signal } = {}) {
           finish(fail('invalid_response'));
           return;
         }
+        const retryAfter = Number.isInteger(parsed.retry_after_seconds) && parsed.retry_after_seconds > 0
+          ? parsed.retry_after_seconds
+          : null;
         finish({
           ok: parsed.ok === true,
           rate_limited: parsed.rate_limited === true,
           error: typeof parsed.error === 'string' ? parsed.error : null,
+          ...(retryAfter !== null ? { retry_after_seconds: retryAfter } : {}),
           title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : null,
           source_url: typeof parsed.source_url === 'string' && isSafeSpotifyUrl(parsed.source_url)
             ? parsed.source_url.trim()
@@ -311,10 +315,12 @@ async function fetchSpotifyChart(region, timeframe, options = {}) {
   }
 
   if (Date.now() < cooldownUntil) {
+    const remainingSec = Math.max(1, Math.ceil((cooldownUntil - Date.now()) / 1000));
     return {
       ok: false,
       rateLimited: true,
       error: 'rate_limited',
+      retry_after_seconds: remainingSec,
       title: scope.defaultTitle,
       sourceUrl: scope.sourceUrl,
       asOf: new Date().toISOString(),
@@ -328,13 +334,17 @@ async function fetchSpotifyChart(region, timeframe, options = {}) {
     slotAcquired = true;
     const outcome = await runChartPython(scope.chartKey, options);
     if (outcome.rate_limited) {
-      cooldownUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+      const cooldownMs = outcome.retry_after_seconds
+        ? Math.min(Math.max(outcome.retry_after_seconds * 1000, 10_000), 10 * 60 * 1000)
+        : RATE_LIMIT_COOLDOWN_MS;
+      cooldownUntil = Date.now() + cooldownMs;
     }
     if (!outcome.ok) {
       return {
         ok: false,
         rateLimited: outcome.rate_limited,
         error: outcome.error || 'lookup_failed',
+        ...(outcome.retry_after_seconds ? { retry_after_seconds: outcome.retry_after_seconds } : {}),
         title: outcome.title || scope.defaultTitle,
         sourceUrl: outcome.source_url || scope.sourceUrl,
         asOf: outcome.as_of,
@@ -342,8 +352,9 @@ async function fetchSpotifyChart(region, timeframe, options = {}) {
       };
     }
 
+    const rawItems = outcome.items.slice(0, MAX_ITEMS);
     const items = [];
-    for (const raw of outcome.items.slice(0, MAX_ITEMS)) {
+    for (const raw of rawItems) {
       const extId = String(raw?.external_id || '').trim();
       const title = String(raw?.title || '').trim();
       if (!SPOTIFY_TRACK_ID_RE.test(extId) || !title) continue;
@@ -370,8 +381,15 @@ async function fetchSpotifyChart(region, timeframe, options = {}) {
         }),
       };
 
+      const rawRank = Number(raw?.rank);
+      const rawPos = Number(raw?.position);
+      const rank = Number.isInteger(rawRank) && rawRank > 0
+        ? rawRank
+        : (Number.isInteger(rawPos) && rawPos > 0 ? rawPos : items.length + 1);
+
       const item = {
-        rank: items.length + 1,
+        rank,
+        ...(Number.isInteger(rawPos) && rawPos > 0 ? { position: rawPos } : {}),
         track,
       };
 
@@ -384,6 +402,17 @@ async function fetchSpotifyChart(region, timeframe, options = {}) {
       }
 
       items.push(item);
+    }
+
+    if (rawItems.length > 0 && items.length === 0) {
+      return {
+        ok: false,
+        error: 'invalid_chart_rows',
+        title: outcome.title || scope.defaultTitle,
+        sourceUrl: outcome.source_url || scope.sourceUrl,
+        asOf: outcome.as_of,
+        items: [],
+      };
     }
 
     return {

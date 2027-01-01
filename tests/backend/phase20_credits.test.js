@@ -6,11 +6,13 @@ const db = require('../../src/backend/config/db');
 const app = require('../../src/backend/app');
 const { signToken } = require('../../src/backend/middleware/auth');
 const { setMockPoolWithActiveUsers } = require('./helpers/mockPool');
+const spotifyAdapter = require('../../src/backend/providers/spotifyAdapter');
 const {
   validateTrackTarget,
   resolveTrackIdentity,
   getTrackCredits,
   getTrackLyrics,
+  resetTrackInformationCaches,
 } = require('../../src/backend/services/trackInformationService');
 const {
   lookupMusicBrainzCredits,
@@ -315,6 +317,161 @@ test('Phase 20: credits sanitize unsafe source URLs and propagate partial status
     fetchMock.restore();
     resetMusicBrainzCreditsCache();
     db.setPool(null);
+  }
+});
+
+test('Spotify credits require a verified source, expose real artwork, and preserve missing/error diagnostics', async () => {
+  const original = {
+    isConfigured: spotifyAdapter.isConfigured,
+    verifySource: spotifyAdapter.verifySource,
+    getTrackMetadata: spotifyAdapter.getTrackMetadata,
+  };
+  spotifyAdapter.isConfigured = () => true;
+  spotifyAdapter.verifySource = async () => ({
+    title: 'Verified Song',
+    artists: ['Verified Artist'],
+    duration_ms: 180000,
+    canonical_url: `https://open.spotify.com/track/${SPOTIFY_ID}`,
+    playable: true,
+  });
+  spotifyAdapter.getTrackMetadata = async () => ({
+    title: 'Verified Song',
+    artists: ['Verified Artist'],
+    artist_details: [{ name: 'Verified Artist', url: 'https://open.spotify.com/artist/artist-id' }],
+    artwork_url: 'https://i.scdn.co/image/verified-cover',
+    album_title: 'Verified Album',
+    album_url: 'https://open.spotify.com/album/album-id',
+    release_date: '2024-07-12',
+    labels: ['Verified Label'],
+    canonical_url: `https://open.spotify.com/track/${SPOTIFY_ID}`,
+  });
+  db.setPool(makePool(() => []));
+
+  try {
+    await withEnv({ MUSICBRAINZ_CONTACT: '', GENIUS_CLIENT_ACCESS_TOKEN: '' }, async () => {
+      const complete = await getTrackCredits({ kind: 'Spotify', id: SPOTIFY_ID });
+      assert.equal(complete.statusCode, 200);
+      assert.equal(complete.body.status, 'complete');
+      assert.equal(complete.body.track.artwork_url, 'https://i.scdn.co/image/verified-cover');
+      assert.equal(complete.body.release.artwork_url, 'https://i.scdn.co/image/verified-cover');
+      assert.deepEqual(complete.body.credits.map(({ role, name }) => ({ role, name })), [
+        { role: 'Primary Artist', name: 'Verified Artist' },
+      ]);
+      assert.ok(complete.body.diagnostics.some((entry) => entry.provider === 'Spotify' && entry.status === 'ok'));
+
+      spotifyAdapter.verifySource = async () => null;
+      const missing = await getTrackCredits({ kind: 'Spotify', id: SPOTIFY_ID });
+      assert.equal(missing.statusCode, 404, 'an unverified provider ID is not shown as a metadata match');
+
+      spotifyAdapter.verifySource = async () => ({
+        title: 'Verified Song',
+        artists: ['Verified Artist'],
+        duration_ms: 180000,
+        canonical_url: `https://open.spotify.com/track/${SPOTIFY_ID}`,
+        playable: true,
+      });
+      spotifyAdapter.getTrackMetadata = async () => {
+        const error = new Error('upstream timeout with secret');
+        error.code = 'TIMEOUT';
+        throw error;
+      };
+      const unavailable = await getTrackCredits({ kind: 'Spotify', id: SPOTIFY_ID });
+      assert.equal(unavailable.statusCode, 200);
+      assert.equal(unavailable.body.status, 'partial');
+      assert.ok(unavailable.body.diagnostics.some((entry) => entry.provider === 'Spotify' && entry.status === 'timeout'));
+      assert.equal(JSON.stringify(unavailable.body).includes('secret'), false);
+    });
+  } finally {
+    spotifyAdapter.isConfigured = original.isConfigured;
+    spotifyAdapter.verifySource = original.verifySource;
+    spotifyAdapter.getTrackMetadata = original.getTrackMetadata;
+    db.setPool(null);
+  }
+});
+
+test('Genius credits use only a confident title-and-artist match and report no-match and upstream failure states', async () => {
+  const originalFetch = global.fetch;
+  const fetchCalls = [];
+  db.setPool(makePool(tracksById([
+    localTrackRow(81, {
+      title: 'Matched Local Song',
+      artwork_url: null,
+      cover_art_url: null,
+      album_title: null,
+      artist_names: 'Mock Artist',
+    }),
+    localTrackRow(82, { title: 'Missing Local Song', artist_names: 'Mock Artist' }),
+    localTrackRow(83, { title: 'Error Local Song', artist_names: 'Mock Artist' }),
+  ])));
+  global.fetch = async (url, options) => {
+    const parsed = new URL(String(url));
+    fetchCalls.push({ parsed, options });
+    if (parsed.pathname === '/search') {
+      if (parsed.searchParams.get('q') === 'Error Local Song Mock Artist') {
+        return new Response('upstream error detail must not be exposed', { status: 503 });
+      }
+      if (parsed.searchParams.get('q') === 'Missing Local Song Mock Artist') {
+        return new Response(JSON.stringify({ response: { hits: [] } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        response: {
+          hits: [
+            { result: { id: 123, title: 'Matched Local Song', primary_artist: { name: 'Mock Artist' } } },
+            { result: { id: 124, title: 'Matched Local Song (Live)', primary_artist: { name: 'Unrelated Artist' } } },
+          ],
+        },
+      }), { status: 200 });
+    }
+    if (parsed.pathname === '/songs/123') {
+      return new Response(JSON.stringify({
+        response: {
+          song: {
+            url: 'https://genius.com/Mock-artist-matched-local-song-lyrics',
+            primary_artist: { name: 'Mock Artist' },
+            featured_artists: [{ name: 'Guest Artist' }],
+            producer_artists: [{ name: 'Mock Producer' }],
+            writer_artists: [{ name: 'Mock Writer' }],
+            song_art_image_url: 'https://images.genius.com/mock-cover.jpg',
+            album: {
+              name: 'Mock Album',
+              url: 'https://genius.com/albums/Mock-artist/Mock-album',
+            },
+            release_date: '2024-07-12',
+          },
+        },
+      }), { status: 200 });
+    }
+    throw new Error(`Unexpected mocked Genius URL: ${parsed.href}`);
+  };
+
+  try {
+    await withEnv({ MUSICBRAINZ_CONTACT: '', GENIUS_CLIENT_ACCESS_TOKEN: 'local-genius-token' }, async () => {
+      const matched = await getTrackCredits({ kind: 'local', id: '81' });
+      assert.equal(matched.statusCode, 200);
+      assert.equal(matched.body.status, 'complete', JSON.stringify(matched.body));
+      assert.equal(matched.body.track.artwork_url, 'https://images.genius.com/mock-cover.jpg');
+      assert.deepEqual(matched.body.credits.map(({ role, name }) => `${role}:${name}`), [
+        'Primary Artist:Mock Artist',
+        'Featured Artist:Guest Artist',
+        'Producer:Mock Producer',
+        'Songwriter:Mock Writer',
+      ]);
+      assert.ok(matched.body.diagnostics.some((entry) => entry.provider === 'Genius' && entry.status === 'ok'));
+      assert.ok(fetchCalls.every(({ options }) => options.headers.Authorization === 'Bearer local-genius-token'));
+
+      const missing = await getTrackCredits({ kind: 'local', id: '82' });
+      assert.equal(missing.body.status, 'empty');
+      assert.ok(missing.body.diagnostics.some((entry) => entry.provider === 'Genius' && entry.status === 'no_match'));
+
+      const failed = await getTrackCredits({ kind: 'local', id: '83' });
+      assert.equal(failed.body.status, 'partial');
+      assert.ok(failed.body.diagnostics.some((entry) => entry.provider === 'Genius' && entry.status === 'unavailable'));
+      assert.equal(JSON.stringify(failed.body).includes('upstream error detail'), false);
+    });
+  } finally {
+    global.fetch = originalFetch;
+    db.setPool(null);
+    resetTrackInformationCaches();
   }
 });
 

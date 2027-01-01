@@ -208,6 +208,7 @@ function normalizeYouTubeChannelEntity(item) {
   return {
     key: `${PROVIDER}:channel:${channelId}`,
     kind: 'channel',
+    catalog_kind: 'channel_videos',
     name,
     title: name,
     artists: [name],
@@ -369,17 +370,21 @@ async function getChannelTracksPage(channelId, options = {}) {
     ),
   ]);
 
+  const channelNote = 'Showing music videos uploaded to this YouTube channel (YouTube does not expose studio album discographies).';
+
   const channelItem = channelsData?.items?.[0];
   if (!channelItem) {
     return {
       entity: null,
       notFound: true,
       tracks: [],
+      top_tracks: [],
       albums: [],
       next_cursor: null,
       availability: {
         status: 'unavailable',
         reason: 'YouTube channel not found',
+        note: channelNote,
         retry_after_seconds: null,
         recovery: '',
       },
@@ -395,11 +400,13 @@ async function getChannelTracksPage(channelId, options = {}) {
     return {
       entity,
       tracks: [],
+      top_tracks: [],
       albums: [],
       next_cursor: searchData?.nextPageToken ? String(searchData.nextPageToken) : null,
       availability: {
         status: 'available',
         reason: null,
+        note: channelNote,
         retry_after_seconds: null,
         recovery: '',
       },
@@ -428,11 +435,13 @@ async function getChannelTracksPage(channelId, options = {}) {
   return {
     entity,
     tracks,
+    top_tracks: [],
     albums: [],
     next_cursor: searchData?.nextPageToken ? String(searchData.nextPageToken) : null,
     availability: {
       status: 'available',
       reason: null,
+      note: channelNote,
       retry_after_seconds: null,
       recovery: '',
     },

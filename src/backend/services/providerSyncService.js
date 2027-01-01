@@ -1,6 +1,12 @@
 const db = require('../config/db');
 const { decryptToken, encryptToken } = require('./tokenCrypto');
 const { getProviderAdapter, ProviderError, normalizeArtworkUrl } = require('../providers');
+const { normalizeCanonicalGenre } = require('../providers/baseAdapter');
+const {
+  isGenreSourceEnumError,
+  resolveGenreId,
+  applyVerifiedProviderGenre,
+} = require('./catalogMaterializer');
 const spotifyAdapter = require('../providers/spotifyAdapter');
 const youtubeAdapter = require('../providers/youtubeAdapter');
 const { getSearchTrie } = require('./dsaRegistry');
@@ -569,14 +575,61 @@ async function importProviderPlaylistPage(
           outcome = 'matched_fuzzy';
         } else {
           const durationSec = Math.max(Math.round((Number(item.duration_ms) || 0) / 1000), 1);
-          const [trackRes] = await connection.execute(
-            `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, genre_source, artwork_url)
-             VALUES (?, ?, ?, ?, 'Active', FALSE, 'unknown', ?)`, 
-            [importedGenreId, item.title.slice(0, 255), durationSec, item.isrc || null, artworkUrl]
-          );
-          masterTrackId = trackRes.insertId;
+          const verifiedProviderGenre = normalizeCanonicalGenre(verification?.genre_name || item?.genre_name);
+          const verifiedProviderGenreRef = verifiedProviderGenre
+            ? String(verification?.genre_reference || item?.genre_reference || `${platform.toLowerCase()}:${item.external_id}`).slice(0, 64)
+            : null;
+          let insertedWithProviderGenre = false;
+          if (verifiedProviderGenre) {
+            const provGenreId = await resolveGenreId(connection, verifiedProviderGenre);
+            if (provGenreId) {
+              let trackRes;
+              try {
+                [trackRes] = await connection.execute(
+                  `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, genre_source, artwork_url)
+                   VALUES (?, ?, ?, ?, 'Active', FALSE, 'provider', ?)`,
+                  [provGenreId, item.title.slice(0, 255), durationSec, item.isrc || null, artworkUrl]
+                );
+              } catch (err) {
+                if (!isGenreSourceEnumError(err)) throw err;
+                [trackRes] = await connection.execute(
+                  `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, genre_source, artwork_url)
+                   VALUES (?, ?, ?, ?, 'Active', FALSE, 'preserved', ?)`,
+                  [provGenreId, item.title.slice(0, 255), durationSec, item.isrc || null, artworkUrl]
+                );
+              }
+              masterTrackId = trackRes.insertId;
+              insertedWithProviderGenre = true;
+              await connection.execute(
+                `INSERT INTO Track_Metadata_Provenance
+                  (master_track_id, field_name, field_value, source_name, source_recording_id, match_score)
+                 VALUES (?, 'genre', ?, ?, ?, 100.00)
+                 ON DUPLICATE KEY UPDATE field_value = VALUES(field_value), match_score = VALUES(match_score), created_at = NOW()`,
+                [masterTrackId, verifiedProviderGenre, platform, verifiedProviderGenreRef]
+              ).catch(() => {});
+            }
+          }
+          if (!insertedWithProviderGenre) {
+            const [trackRes] = await connection.execute(
+              `INSERT INTO Master_Tracks (genre_id, title, duration_seconds, isrc_code, status, is_demo, genre_source, artwork_url)
+               VALUES (?, ?, ?, ?, 'Active', FALSE, 'unknown', ?)`,
+              [importedGenreId, item.title.slice(0, 255), durationSec, item.isrc || null, artworkUrl]
+            );
+            masterTrackId = trackRes.insertId;
+          }
           outcome = 'imported_new';
         }
+      }
+
+      const itemProviderGenre = normalizeCanonicalGenre(verification?.genre_name || item?.genre_name);
+      let appliedImportProviderGenre = outcome === 'imported_new' && Boolean(itemProviderGenre);
+      if (outcome !== 'imported_new' && itemProviderGenre) {
+        appliedImportProviderGenre = await applyVerifiedProviderGenre(connection, {
+          masterTrackId,
+          provider: platform,
+          genreName: itemProviderGenre,
+          genreReference: verification?.genre_reference || item?.genre_reference || `${platform.toLowerCase()}:${item.external_id}`,
+        });
       }
 
       if (artworkUrl && outcome !== 'imported_new') {
@@ -651,15 +704,18 @@ async function importProviderPlaylistPage(
         [omniPlaylistId, masterTrackId, userId, orderIdx]
       );
 
-      genreEnrichmentJobs.push({
-        masterTrackId,
-        metadata: {
-          title: item.title,
-          artists: item.artists,
-          isrc: item.isrc,
-          duration_ms: item.duration_ms,
-        },
-      });
+      if (!appliedImportProviderGenre) {
+        genreEnrichmentJobs.push({
+          masterTrackId,
+          metadata: {
+            title: item.title,
+            artists: item.artists,
+            album_title: item.album_title || null,
+            isrc: item.isrc,
+            duration_ms: item.duration_ms,
+          },
+        });
+      }
       processed += 1;
       perItemResults.push({
         external_id: item.external_id,

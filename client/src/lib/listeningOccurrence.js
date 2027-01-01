@@ -43,17 +43,40 @@ export function isQualifiedListen(measuredSeconds, durationSeconds = 0, options 
 export function createOccurrenceState({
   occurrenceId = generateOccurrenceId(),
   measuredSeconds = 0,
+  ackedDurationSeconds = 0,
+  acceptedIdentity = null,
+  accountScope = '',
+  userId = null,
+  lastSyncedAt = 0,
   track = null,
   stream = null,
   isPreview = false,
   sourceFallback = false,
   feedbackSent = false,
 } = {}) {
+  const normalizedAcceptedIdentity = acceptedIdentity && typeof acceptedIdentity === 'object'
+    ? {
+        masterTrackId: acceptedIdentity.masterTrackId != null && Number.isInteger(Number(acceptedIdentity.masterTrackId))
+          ? Number(acceptedIdentity.masterTrackId)
+          : null,
+        sourceUsed: String(acceptedIdentity.sourceUsed || ''),
+        externalId: acceptedIdentity.externalId ? String(acceptedIdentity.externalId) : '',
+      }
+    : null;
+  const resolvedArtworkRaw = track?._kind === 'live' ? track?.artwork_url : track?.cover_art_url;
+  const safeArtwork = resolvedArtworkRaw && !String(resolvedArtworkRaw).includes('cdn.omnistream.local')
+    ? (sanitizeSessionUrl(resolvedArtworkRaw) || '')
+    : '';
   return {
     occurrenceId,
     measuredSeconds: Math.max(Number(measuredSeconds) || 0, 0),
+    ackedDurationSeconds: Math.max(Number(ackedDurationSeconds) || 0, 0),
+    acceptedIdentity: normalizedAcceptedIdentity,
+    accountScope: accountScope != null && String(accountScope).trim() !== '' ? String(accountScope).trim() : (userId != null ? String(userId) : ''),
+    userId: userId ?? null,
+    lastSyncedAt: Number(lastSyncedAt) || 0,
     lastPositionSeconds: null,
-    submitted: false,
+    submitted: Boolean(normalizedAcceptedIdentity),
     submitting: false,
     feedbackSent: Boolean(feedbackSent),
     feedbackSubmitting: false,
@@ -64,8 +87,57 @@ export function createOccurrenceState({
     externalId: stream?.external_track_id || track?.external_id || '',
     trackTitle: track?.title || '',
     trackArtists: Array.isArray(track?.artists) ? track.artists.join(', ') : (track?.artists || ''),
-    artworkUrl: sanitizeSessionUrl(track?._kind === 'live' ? track?.artwork_url : track?.cover_art_url) || '',
+    artworkUrl: safeArtwork,
     durationSeconds: getKnownTrackDurationSeconds(track),
+  };
+}
+
+export function shouldSyncOccurrenceDuration(state, { force = false, minDeltaSeconds = 15 } = {}) {
+  if (!state?.occurrenceId || state.isPreview) return false;
+  const rounded = Math.round(Number(state.measuredSeconds) || 0);
+  if (rounded <= 0) return false;
+  const acked = Math.max(Number(state.ackedDurationSeconds) || 0, 0);
+  if (rounded <= acked) return false;
+  if (!state.acceptedIdentity) {
+    return isQualifiedListen(state.measuredSeconds, state.durationSeconds, { isPreview: state.isPreview });
+  }
+  if (force) return true;
+  const minDelta = Math.max(1, Number(minDeltaSeconds) || 15);
+  return rounded - acked >= minDelta;
+}
+
+export function buildOccurrenceUpdatePayload(state, track, stream, { updateOnly = false } = {}) {
+  if (!state?.occurrenceId) return null;
+  const locked = state.acceptedIdentity || null;
+  const sourceUsed = locked?.sourceUsed || stream?.platform || state.sourceUsed || track?.provider || '';
+  if (!sourceUsed) return null;
+  const masterTrackId = locked
+    ? locked.masterTrackId
+    : (track?.master_track_id != null ? Number(track.master_track_id) : state.masterTrackId);
+  const externalId = locked
+    ? (locked.externalId || undefined)
+    : (stream?.external_track_id || track?.external_id || state.externalId || undefined);
+  const durationSeconds = Math.max(1, Math.round(Number(state.measuredSeconds) || 0));
+  const title = track?.title || state.trackTitle || undefined;
+  const artistsRaw = track?.artists ?? state.trackArtists;
+  const artists = Array.isArray(artistsRaw) ? artistsRaw.join(', ') : (artistsRaw || undefined);
+  const artworkRaw = track?._kind === 'live'
+    ? (track?.artwork_url || state.artworkUrl)
+    : (track?.cover_art_url || track?.artwork_url || state.artworkUrl);
+  const artworkUrl = artworkRaw && !String(artworkRaw).includes('cdn.omnistream.local')
+    ? (sanitizeSessionUrl(artworkRaw) || undefined)
+    : undefined;
+
+  return {
+    occurrence_id: state.occurrenceId,
+    ...(masterTrackId != null && Number.isInteger(masterTrackId) ? { master_track_id: masterTrackId } : {}),
+    source_used: sourceUsed,
+    ...(externalId ? { external_id: String(externalId) } : {}),
+    duration_listened_seconds: durationSeconds,
+    update_only: Boolean(updateOnly),
+    ...(title ? { track_title: String(title).slice(0, 255) } : {}),
+    ...(artists ? { track_artists: String(artists).slice(0, 255) } : {}),
+    ...(artworkUrl ? { artwork_url: artworkUrl } : {}),
   };
 }
 

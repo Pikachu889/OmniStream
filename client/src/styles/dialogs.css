@@ -497,3 +497,74 @@ select.field {
   padding-top: 0.75rem;
   border-top: 1px solid var(--color-line);
 }
+.credits-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 0.5rem;
+  margin: 0;
+}
+.credits-meta-item {
+  padding: 0.55rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--color-line);
+  background: var(--color-ink-deep);
+  min-width: 0;
+}
+.credits-meta-label {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-muted);
+}
+.credits-meta-value {
+  margin-top: 0.15rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--color-paper);
+  overflow-wrap: anywhere;
+}
+.credits-meta-attr {
+  display: inline;
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--color-muted);
+}
+.credits-diagnostics-section {
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--color-line);
+}
+.credits-diagnostics {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.credits-diag-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--color-line);
+  background: var(--color-ink-deep);
+}
+.credits-diag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.credits-diag-provider {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--color-paper);
+}
+.credits-diag-reason {
+  font-size: 0.72rem;
+  line-height: 1.4;
+  color: var(--color-secondary);
+  overflow-wrap: anywhere;
+}

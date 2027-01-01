@@ -8,6 +8,7 @@ import {
   PlayIcon,
   QueueIcon,
   RefreshIcon,
+  SidebarIcon,
   SignalBars,
   SyncIcon,
   UploadIcon,
@@ -55,6 +56,9 @@ export default function HomeView({
   onOpenAuth,
   onOpenUpload,
   onOpenSync,
+  onOpenLibraryDrawer,
+  libraryDrawerOpen = false,
+  libraryTriggerRef,
   onBlendWithUser,
   onRetryAll,
   onLikeError,
@@ -118,7 +122,21 @@ export default function HomeView({
     <div className="center-inner home-hero-wash">
       {/* Mobile-only top greeting bar */}
       <div className="mobile-home-top">
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
+          {onOpenLibraryDrawer && (
+            <button
+              ref={libraryTriggerRef}
+              type="button"
+              onClick={onOpenLibraryDrawer}
+              className="icon-btn icon-btn-sm"
+              aria-label="Open library sidebar"
+              aria-expanded={libraryDrawerOpen}
+              aria-controls="library-sidebar"
+              title="Library"
+            >
+              <SidebarIcon width={16} height={16} />
+            </button>
+          )}
           {auth?.user ? (
             <span className="avatar" aria-hidden="true">
               {username.slice(0, 2)}
@@ -326,17 +344,46 @@ export default function HomeView({
             </div>
           )}
 
+          {recommendations?.source_status && typeof recommendations.source_status === 'object' && (
+            (() => {
+              const entries = Object.entries(recommendations.source_status)
+                .filter(([, value]) => value && typeof value === 'object' && value.status && value.status !== 'ok');
+              if (entries.length === 0) return null;
+              return (
+                <div className="flex flex-wrap gap-1.5 mb-2" role="status" aria-label="Recommendation source status">
+                  {entries.map(([sourceName, info]) => (
+                    <span key={sourceName} className="badge badge-demo">
+                      {sourceName}: {String(info.status).replace(/_/g, ' ')}
+                      {info.reason ? ` · ${String(info.reason).slice(0, 80)}` : ''}
+                    </span>
+                  ))}
+                </div>
+              );
+            })()
+          )}
+
           {(recommendations?.shelves || []).map((shelf) => {
             const shelfItems = Array.isArray(shelf.items) ? shelf.items : [];
-            if (shelfItems.length === 0) return null;
+            const hasShelfNotice = shelfItems.length === 0 && (shelf.empty_reason || (shelf.status && shelf.status !== 'ok'));
+            if (shelfItems.length === 0 && !hasShelfNotice) return null;
             return (
               <div key={shelf.id || shelf.title} className="rec-shelf">
                 <div className="rec-shelf-head">
-                  <h3 className="text-sm font-bold text-paper">{shelf.title}</h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-bold text-paper">{shelf.title}</h3>
+                    {shelf.status && shelf.status !== 'ok' && (
+                      <span className="badge badge-muted">{String(shelf.status).replace(/_/g, ' ')}</span>
+                    )}
+                  </div>
                   {shelf.subtitle && (
                     <p className="text-xs text-muted">{shelf.subtitle}</p>
                   )}
                 </div>
+                {shelfItems.length === 0 ? (
+                  <p className="alert alert-info text-xs" role="status">
+                    {shelf.empty_reason || 'No recommendations are available for this shelf right now.'}
+                  </p>
+                ) : (
                 <div className="media-grid">
                   {shelfItems.map((entry, idx) => {
                     const recTrack = entry?.track;
@@ -421,6 +468,7 @@ export default function HomeView({
                     );
                   })}
                 </div>
+                )}
               </div>
             );
           })}
@@ -550,7 +598,11 @@ export default function HomeView({
                 key={artist.name}
                 type="button"
                 className="media-card items-center text-center"
-                onClick={() => onSelectArtist(artist.name)}
+                onClick={() => onSelectArtist(artist.name, {
+                  master_track_id: artist.tracks?.[0]?.master_track_id ?? null,
+                  provider: artist.tracks?.[0]?.provider || '',
+                  external_id: artist.tracks?.[0]?.external_id || '',
+                })}
               >
                 <div className="media-card-art">
                   <TrackArtwork
@@ -708,7 +760,11 @@ export default function HomeView({
                         {primaryArtist !== 'Unknown artist' ? (
                           <button
                             type="button"
-                            onClick={() => onSelectArtist(primaryArtist)}
+                            onClick={() => onSelectArtist(primaryArtist, {
+                              master_track_id: track.master_track_id ?? null,
+                              provider: track.provider || '',
+                              external_id: track.external_id || '',
+                            })}
                             className="track-artist-link"
                           >
                             {artistsText}

@@ -107,13 +107,15 @@ function LocalAudio({
   stopSignal = 0,
   onEnded,
   onPlaybackStateChange,
+  onAutoplayBlocked,
   onProgress,
 }) {
   const audioRef = useRef(null);
   const seekAppliedRef = useRef(false);
+  const endedRef = useRef(false);
   const lastReplayRef = useRef(replayToken);
-  const handlersRef = useRef({ onEnded, onPlaybackStateChange, onProgress, onSeekApplied, playbackIdentity, sourceGeneration });
-  handlersRef.current = { onEnded, onPlaybackStateChange, onProgress, onSeekApplied, playbackIdentity, sourceGeneration };
+  const handlersRef = useRef({ onEnded, onPlaybackStateChange, onAutoplayBlocked, onProgress, onSeekApplied, playbackIdentity, sourceGeneration });
+  handlersRef.current = { onEnded, onPlaybackStateChange, onAutoplayBlocked, onProgress, onSeekApplied, playbackIdentity, sourceGeneration };
 
   useEffect(() => {
     if (!stopSignal) return;
@@ -124,6 +126,7 @@ function LocalAudio({
 
   useEffect(() => {
     seekAppliedRef.current = false;
+    endedRef.current = false;
   }, [src, sourceGeneration]);
 
   useEffect(() => {
@@ -138,7 +141,12 @@ function LocalAudio({
     const audio = audioRef.current;
     if (!audio) return;
     if (isPlaying) {
-      audio.play().catch(() => handlersRef.current.onPlaybackStateChange?.(false, handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration));
+      audio.play().catch((err) => {
+        if (err?.name === 'NotAllowedError') {
+          handlersRef.current.onAutoplayBlocked?.(handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+        }
+        handlersRef.current.onPlaybackStateChange?.(false, handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+      });
     } else {
       audio.pause();
     }
@@ -148,9 +156,16 @@ function LocalAudio({
     const audio = audioRef.current;
     if (!audio || replayToken === lastReplayRef.current) return;
     lastReplayRef.current = replayToken;
+    endedRef.current = false;
     try {
       audio.currentTime = 0;
-      if (isPlaying) audio.play().catch(() => {});
+      if (isPlaying) {
+        audio.play().catch((err) => {
+          if (err?.name === 'NotAllowedError') {
+            handlersRef.current.onAutoplayBlocked?.(handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+          }
+        });
+      }
     } catch {
       // Ignore seek errors before metadata
     }
@@ -187,6 +202,26 @@ function LocalAudio({
     });
   }
 
+  function handleEnded() {
+    if (endedRef.current) return;
+    endedRef.current = true;
+    const audio = audioRef.current;
+    if (audio) {
+      const dur = Number.isFinite(audio.duration) ? Number(audio.duration) : 0;
+      const pos = Number(audio.currentTime) || dur || 0;
+      handlersRef.current.onProgress?.({
+        positionSeconds: pos,
+        durationSeconds: dur,
+        playbackIdentity: handlersRef.current.playbackIdentity,
+        sourceGeneration: handlersRef.current.sourceGeneration,
+        adapter: 'html5_audio',
+        adapterPlaying: false,
+        isPreview: false,
+      });
+    }
+    handlersRef.current.onEnded?.(handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+  }
+
   return (
     <div className="audio-frame">
       <audio
@@ -196,8 +231,11 @@ function LocalAudio({
         src={src}
         onLoadedMetadata={handleLoadedMetadata}
         onTimeUpdate={handleTimeUpdate}
-        onEnded={() => handlersRef.current.onEnded?.(handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration)}
-        onPlay={() => handlersRef.current.onPlaybackStateChange?.(true, handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration)}
+        onEnded={handleEnded}
+        onPlay={() => {
+          endedRef.current = false;
+          handlersRef.current.onPlaybackStateChange?.(true, handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
+        }}
         onPause={() => handlersRef.current.onPlaybackStateChange?.(false, handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration)}
       >
         Your browser can&apos;t play this audio file.
@@ -252,6 +290,40 @@ function YouTubePlayer({
   mutedRef.current = muted;
   initialSeekRef.current = initialSeekSeconds;
   handlersRef.current = { onEnded, onPlaybackStateChange, onEmbedFailure, onProgress, onSeekApplied, playbackIdentity, sourceGeneration };
+
+  function stopProgressPolling() {
+    if (progressTimerRef.current) {
+      window.clearInterval(progressTimerRef.current);
+      progressTimerRef.current = 0;
+    }
+  }
+
+  function startProgressPolling(isCancelled) {
+    stopProgressPolling();
+    progressTimerRef.current = window.setInterval(() => {
+      if (isCancelled?.() || !playerRef.current) {
+        stopProgressPolling();
+        return;
+      }
+      try {
+        const pos = Number(playerRef.current.getCurrentTime?.()) || 0;
+        const dur = Number(playerRef.current.getDuration?.()) || 0;
+        const state = playerRef.current.getPlayerState?.();
+        const adapterPlaying = window.YT?.PlayerState?.PLAYING != null && state === window.YT.PlayerState.PLAYING;
+        handlersRef.current.onProgress?.({
+          positionSeconds: pos,
+          durationSeconds: dur,
+          playbackIdentity: handlersRef.current.playbackIdentity,
+          sourceGeneration: handlersRef.current.sourceGeneration,
+          adapter: 'youtube_iframe',
+          adapterPlaying,
+          isPreview: false,
+        });
+      } catch {
+        // Ignore polling error
+      }
+    }, 1000);
+  }
 
   function clearPlayTimers() {
     playTimersRef.current.forEach((id) => window.clearTimeout(id));
@@ -317,32 +389,13 @@ function YouTubePlayer({
                 handlersRef.current.onSeekApplied?.(handlersRef.current.sourceGeneration);
               }
               if (isPlayingRef.current) schedulePlay(target);
-              if (progressTimerRef.current) window.clearInterval(progressTimerRef.current);
-              progressTimerRef.current = window.setInterval(() => {
-                if (cancelled || !playerRef.current) return;
-                try {
-                  const pos = Number(playerRef.current.getCurrentTime?.()) || 0;
-                  const dur = Number(playerRef.current.getDuration?.()) || 0;
-                  const state = playerRef.current.getPlayerState?.();
-                  const adapterPlaying = window.YT?.PlayerState?.PLAYING != null && state === window.YT.PlayerState.PLAYING;
-                  handlersRef.current.onProgress?.({
-                    positionSeconds: pos,
-                    durationSeconds: dur,
-                    playbackIdentity: handlersRef.current.playbackIdentity,
-                    sourceGeneration: handlersRef.current.sourceGeneration,
-                    adapter: 'youtube_iframe',
-                    adapterPlaying,
-                    isPreview: false,
-                  });
-                } catch {
-                  // Ignore polling error
-                }
-              }, 1000);
+              // Progress polling restarts on actual YT.PlayerState.PLAYING
             },
             onError: (event) => {
               if (cancelled || reportedFailureRef.current) return;
               const code = Number(event?.data);
               if (!YOUTUBE_ERROR_CODES.has(code)) return;
+              stopProgressPolling();
               reportedFailureRef.current = true;
               handlersRef.current.onEmbedFailure?.('embed_error', {
                 playbackIdentity: handlersRef.current.playbackIdentity,
@@ -360,14 +413,32 @@ function YouTubePlayer({
               if (event.data === states.PLAYING) {
                 endedRef.current = false;
                 hasStartedRef.current = true;
+                startProgressPolling(() => cancelled);
                 handlersRef.current.onPlaybackStateChange?.(true, identity, gen);
               } else if (event.data === states.CUED && isPlayingRef.current) {
                 event.target.playVideo?.();
               } else if (event.data === states.PAUSED && hasStartedRef.current && !endedRef.current) {
+                stopProgressPolling();
                 if (Date.now() < ignorePauseUntilRef.current && isPlayingRef.current) return;
                 handlersRef.current.onPlaybackStateChange?.(false, identity, gen);
               } else if (event.data === states.ENDED && !endedRef.current) {
                 endedRef.current = true;
+                stopProgressPolling();
+                try {
+                  const pos = Number(playerRef.current?.getCurrentTime?.()) || 0;
+                  const dur = Number(playerRef.current?.getDuration?.()) || 0;
+                  handlersRef.current.onProgress?.({
+                    positionSeconds: dur > 0 ? Math.max(pos, dur) : pos,
+                    durationSeconds: dur,
+                    playbackIdentity: identity,
+                    sourceGeneration: gen,
+                    adapter: 'youtube_iframe',
+                    adapterPlaying: false,
+                    isPreview: false,
+                  });
+                } catch {
+                  // Ignore terminal sample error
+                }
                 handlersRef.current.onEnded?.(identity, gen);
               }
             },
@@ -381,10 +452,7 @@ function YouTubePlayer({
     return () => {
       cancelled = true;
       clearPlayTimers();
-      if (progressTimerRef.current) {
-        window.clearInterval(progressTimerRef.current);
-        progressTimerRef.current = 0;
-      }
+      stopProgressPolling();
       playerRef.current?.destroy?.();
       playerRef.current = null;
       readyRef.current = false;
@@ -424,10 +492,7 @@ function YouTubePlayer({
     if (!stopSignal) return;
     isPlayingRef.current = false;
     clearPlayTimers();
-    if (progressTimerRef.current) {
-      window.clearInterval(progressTimerRef.current);
-      progressTimerRef.current = 0;
-    }
+    stopProgressPolling();
     try {
       playerRef.current?.pauseVideo?.();
       playerRef.current?.stopVideo?.();
@@ -475,6 +540,7 @@ function SpotifyPlayer({
   stopSignal = 0,
   onEnded,
   onPlaybackStateChange,
+  onAutoplayBlocked,
   onEmbedFailure,
   onProgress,
   onRetryPlayback,
@@ -487,6 +553,7 @@ function SpotifyPlayer({
   const handlersRef = useRef({ onEnded, onPlaybackStateChange, onEmbedFailure, onProgress, playbackIdentity, sourceGeneration });
   const trackKnownDurationRef = useRef(0);
   const lastPositionRef = useRef(0);
+  const lastPlayingUpdateAtRef = useRef(0);
   const endedRef = useRef(false);
   const hasStartedRef = useRef(false);
   const isReadyRef = useRef(false);
@@ -531,6 +598,30 @@ function SpotifyPlayer({
     ignorePauseUntilRef.current = now + 2200;
     spotifyAutoStartRef.current = true;
     startSpotifyPlayback(controllerRef.current);
+  }
+
+  function scheduleUriSettle(capturedGen) {
+    window.clearTimeout(playTimerRef.current);
+    clearKickTimers();
+    playTimerRef.current = window.setTimeout(() => {
+      if (handlersRef.current.sourceGeneration !== capturedGen) return;
+      awaitingUriRef.current = false;
+      endedRef.current = false;
+      lastPositionRef.current = 0;
+      lastPlayingUpdateAtRef.current = 0;
+      if (!isPlayingRef.current) return;
+      spotifyAutoStartRef.current = true;
+      kickCountRef.current = 0;
+      lastKickAtRef.current = 0;
+      kickPlay();
+      const t1 = window.setTimeout(() => {
+        if (handlersRef.current.sourceGeneration === capturedGen) kickPlay();
+      }, 500);
+      const t2 = window.setTimeout(() => {
+        if (handlersRef.current.sourceGeneration === capturedGen) kickPlay();
+      }, 1100);
+      kickTimersRef.current.push(t1, t2);
+    }, 250);
   }
 
   useEffect(() => {
@@ -579,6 +670,7 @@ function SpotifyPlayer({
               awaitingUriRef.current = true;
               kickCountRef.current = 0;
               controller.loadUri(desired);
+              scheduleUriSettle(handlersRef.current.sourceGeneration);
               return true;
             };
             controller.addListener('playback_started', () => {
@@ -599,13 +691,26 @@ function SpotifyPlayer({
               const currentId = spotifyIdRef.current;
               const uriMatches = !playingUri || (currentId && String(playingUri).includes(currentId));
               if (!uriMatches) return;
+              const position = Number(data.position) || 0;
+              const duration = Number(data.duration) || 0;
+              const paused = typeof data.isPaused === 'boolean'
+                ? data.isPaused
+                : typeof data.paused === 'boolean'
+                  ? data.paused
+                  : typeof data.playing === 'boolean'
+                    ? !data.playing
+                    : null;
+
               if (awaitingUriRef.current) {
-                if (!playingUri || !String(playingUri).includes(currentId)) return;
+                const matchedExpectedUri = Boolean(playingUri && String(playingUri).includes(currentId));
+                const settledWithoutUri = !playingUri && duration > 0 && position < 3000 && paused === false;
+                if (!matchedExpectedUri && !settledWithoutUri) return;
                 awaitingUriRef.current = false;
                 endedRef.current = false;
                 hasStartedRef.current = false;
                 spotifyAutoStartRef.current = true;
                 lastPositionRef.current = 0;
+                lastPlayingUpdateAtRef.current = 0;
                 kickCountRef.current = 0;
                 lastKickAtRef.current = 0;
                 const capturedGen = handlersRef.current.sourceGeneration;
@@ -616,40 +721,51 @@ function SpotifyPlayer({
               }
               if (endedRef.current) return;
 
-              const position = Number(data.position) || 0;
-              const duration = Number(data.duration) || 0;
-              const paused = typeof data.isPaused === 'boolean'
-                ? data.isPaused
-                : typeof data.paused === 'boolean'
-                  ? data.paused
-                  : typeof data.playing === 'boolean'
-                    ? !data.playing
-                    : null;
-              const atEnd = duration > 0 && position >= duration - 900;
-              const wrappedToStart = duration > 0
-                && lastPositionRef.current >= duration - 1200
-                && position < 1000;
-              const reachedEnd = (paused === true && atEnd) || wrappedToStart;
               const identity = handlersRef.current.playbackIdentity;
               const gen = handlersRef.current.sourceGeneration;
 
               const durationSeconds = duration > 0 ? duration / 1000 : 0;
               const knownFull = trackKnownDurationRef.current;
               const isPreview = durationSeconds > 0 && durationSeconds <= 31 && knownFull > 45;
+              const nowMs = Date.now();
+              const atEnd = paused === true
+                && lastPlayingUpdateAtRef.current > 0
+                && position >= duration - 1500
+                && lastPositionRef.current >= Math.max(0, duration - 10000);
+              const wrappedToStart = lastPositionRef.current >= Math.max(0, duration - 2500)
+                && position < 1000
+                && lastPlayingUpdateAtRef.current > 0
+                && nowMs - lastPlayingUpdateAtRef.current <= 10000;
+              const reachedEnd = hasStartedRef.current
+                && !isPreview
+                && duration > 0
+                && !awaitingUriRef.current
+                && (atEnd || wrappedToStart);
+
               if (hasStartedRef.current && paused === false) {
+                lastPlayingUpdateAtRef.current = nowMs;
                 handlersRef.current.onProgress?.({
                   positionSeconds: position / 1000,
                   durationSeconds,
                   playbackIdentity: identity,
                   sourceGeneration: gen,
                   adapter: 'spotify_iframe',
-                  adapterPlaying: paused === false && hasStartedRef.current,
+                  adapterPlaying: true,
                   isPreview,
                 });
               }
 
-              if (hasStartedRef.current && reachedEnd) {
+              if (reachedEnd) {
                 endedRef.current = true;
+                handlersRef.current.onProgress?.({
+                  positionSeconds: (wrappedToStart ? duration : position) / 1000,
+                  durationSeconds,
+                  playbackIdentity: identity,
+                  sourceGeneration: gen,
+                  adapter: 'spotify_iframe',
+                  adapterPlaying: false,
+                  isPreview,
+                });
                 lastPositionRef.current = position;
                 handlersRef.current.onEnded?.(identity, gen);
                 return;
@@ -709,6 +825,7 @@ function SpotifyPlayer({
       loadedUriRef.current = '';
       awaitingUriRef.current = false;
       lastPositionRef.current = 0;
+      lastPlayingUpdateAtRef.current = 0;
       endedRef.current = false;
       hasStartedRef.current = false;
       isReadyRef.current = false;
@@ -743,24 +860,7 @@ function SpotifyPlayer({
     window.clearTimeout(playTimerRef.current);
     clearKickTimers();
     if (typeof controller.loadUri === 'function') controller.loadUri(uri);
-    const capturedGen = handlersRef.current.sourceGeneration;
-    playTimerRef.current = window.setTimeout(() => {
-      if (!isPlayingRef.current || handlersRef.current.sourceGeneration !== capturedGen) return;
-      awaitingUriRef.current = false;
-      endedRef.current = false;
-      spotifyAutoStartRef.current = true;
-      lastPositionRef.current = 0;
-      kickCountRef.current = 0;
-      lastKickAtRef.current = 0;
-      kickPlay();
-      const t1 = window.setTimeout(() => {
-        if (handlersRef.current.sourceGeneration === capturedGen) kickPlay();
-      }, 500);
-      const t2 = window.setTimeout(() => {
-        if (handlersRef.current.sourceGeneration === capturedGen) kickPlay();
-      }, 1100);
-      kickTimersRef.current.push(t1, t2);
-    }, 250);
+    scheduleUriSettle(handlersRef.current.sourceGeneration);
 
     return () => {
       window.clearTimeout(playTimerRef.current);
@@ -844,6 +944,7 @@ function SoundCloudPlayer({
   const lastReplayRef = useRef(replayToken);
   const durationMsRef = useRef(0);
   const scPlayingRef = useRef(false);
+  const endedRef = useRef(false);
   const reportedFailureRef = useRef(false);
   const handlersRef = useRef({ onEnded, onPlaybackStateChange, onEmbedFailure, onProgress, onSeekApplied, playbackIdentity, sourceGeneration });
   const [apiFailed, setApiFailed] = useState(false);
@@ -870,6 +971,7 @@ function SoundCloudPlayer({
     let cancelled = false;
     reportedFailureRef.current = false;
     seekAppliedRef.current = false;
+    endedRef.current = false;
     durationMsRef.current = 0;
     loadSoundCloudWidgetApi()
       .then((SC) => {
@@ -904,6 +1006,7 @@ function SoundCloudPlayer({
         });
         widget.bind(SC.Widget.Events.PLAY, () => {
           if (!cancelled) {
+            endedRef.current = false;
             scPlayingRef.current = true;
             handlersRef.current.onPlaybackStateChange?.(true, handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
           }
@@ -931,8 +1034,19 @@ function SoundCloudPlayer({
           });
         }
         widget.bind(SC.Widget.Events.FINISH, () => {
-          if (cancelled) return;
+          if (cancelled || endedRef.current) return;
+          endedRef.current = true;
           scPlayingRef.current = false;
+          const durSec = durationMsRef.current > 0 ? durationMsRef.current / 1000 : 0;
+          handlersRef.current.onProgress?.({
+            positionSeconds: durSec,
+            durationSeconds: durSec,
+            playbackIdentity: handlersRef.current.playbackIdentity,
+            sourceGeneration: handlersRef.current.sourceGeneration,
+            adapter: 'soundcloud_widget',
+            adapterPlaying: false,
+            isPreview: false,
+          });
           handlersRef.current.onEnded?.(handlersRef.current.playbackIdentity, handlersRef.current.sourceGeneration);
         });
         if (SC.Widget.Events.ERROR) {
@@ -974,6 +1088,7 @@ function SoundCloudPlayer({
     const widget = widgetRef.current;
     if (!widget || replayToken === lastReplayRef.current) return;
     lastReplayRef.current = replayToken;
+    endedRef.current = false;
     try {
       widget.seekTo?.(0);
       if (isPlayingRef.current) widget.play();
@@ -1026,6 +1141,7 @@ function ProviderEmbed({
   stopSignal = 0,
   onEnded,
   onPlaybackStateChange,
+  onAutoplayBlocked,
   onEmbedFailure,
   onProgress,
   onRetryPlayback,
@@ -1143,6 +1259,7 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
   sourceGeneration = 0,
   onTrackEnded,
   onPlaybackStateChange,
+  onAutoplayBlocked,
   onProgress,
 }, ref) {
   const [stopSignal, setStopSignal] = useState(0);
@@ -1283,6 +1400,7 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
             stopSignal={stopSignal}
             onEnded={onTrackEnded}
             onPlaybackStateChange={onPlaybackStateChange}
+            onAutoplayBlocked={onAutoplayBlocked}
             onProgress={onProgress}
           />
         ) : (
@@ -1306,6 +1424,7 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
           stopSignal={stopSignal}
           onEnded={onTrackEnded}
           onPlaybackStateChange={onPlaybackStateChange}
+          onAutoplayBlocked={onAutoplayBlocked}
           onEmbedFailure={onEmbedFailure}
           onProgress={onProgress}
           onRetryPlayback={onRetryPlayback}

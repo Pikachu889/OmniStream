@@ -25,10 +25,212 @@ class ProviderError extends Error {
   }
 }
 
+const VALID_GENRE_SOURCES = new Set(['preserved', 'unknown', 'musicbrainz', 'provider']);
+
+const REJECTED_GENRE_VALUES = new Set([
+  'music',
+  'audio',
+  'other',
+  'unknown',
+  'unclassified',
+  'favorite',
+  'favorites',
+  'seen live',
+  'albums i own',
+  'my music',
+  'misc',
+  'miscellaneous',
+  'general',
+  'none',
+  'n a',
+  'na',
+  'null',
+  'undefined',
+  'song',
+  'songs',
+  'track',
+  'tracks',
+  'video',
+  'videos',
+  'podcast',
+  'podcasts',
+  'audiobook',
+  'audiobooks',
+  'entertainment',
+  'people blogs',
+  'film animation',
+]);
+
+const CANONICAL_GENRE_ALIASES = new Map([
+  ['hip hop', 'Hip-Hop'],
+  ['hip-hop', 'Hip-Hop'],
+  ['hiphop', 'Hip-Hop'],
+  ['rap', 'Hip-Hop'],
+  ['r&b', 'R&B'],
+  ['rnb', 'R&B'],
+  ['r and b', 'R&B'],
+  ['rhythm and blues', 'R&B'],
+  ['contemporary r&b', 'R&B'],
+  ['neo soul', 'Neo-Soul'],
+  ['neo-soul', 'Neo-Soul'],
+  ['lo fi', 'Lo-Fi'],
+  ['lo-fi', 'Lo-Fi'],
+  ['lofi', 'Lo-Fi'],
+  ['edm', 'EDM'],
+  ['electronic dance music', 'EDM'],
+  ['k pop', 'K-Pop'],
+  ['k-pop', 'K-Pop'],
+  ['kpop', 'K-Pop'],
+  ['j pop', 'J-Pop'],
+  ['j-pop', 'J-Pop'],
+  ['jpop', 'J-Pop'],
+  ['c pop', 'C-Pop'],
+  ['c-pop', 'C-Pop'],
+  ['synth pop', 'Synth-Pop'],
+  ['synth-pop', 'Synth-Pop'],
+  ['synthpop', 'Synth-Pop'],
+  ['drum and bass', 'Drum & Bass'],
+  ['drum & bass', 'Drum & Bass'],
+  ['dnb', 'Drum & Bass'],
+  ['d&b', 'Drum & Bass'],
+  ['uk garage', 'UK Garage'],
+  ['idms', 'IDM'],
+  ['idm', 'IDM'],
+  ['ebm', 'EBM'],
+  ['post punk', 'Post-Punk'],
+  ['post-punk', 'Post-Punk'],
+  ['post rock', 'Post-Rock'],
+  ['post-rock', 'Post-Rock'],
+  ['alt rock', 'Alternative Rock'],
+  ['alternative rock', 'Alternative Rock'],
+  ['indie rock', 'Indie Rock'],
+  ['indie pop', 'Indie Pop'],
+  ['dream pop', 'Dream Pop'],
+  ['synthwave', 'Synthwave'],
+  ['retrowave', 'Synthwave'],
+  ['pop rock', 'Pop Rock'],
+  ['soft rock', 'Soft Rock'],
+  ['hard rock', 'Hard Rock'],
+  ['classic rock', 'Classic Rock'],
+  ['progressive rock', 'Progressive Rock'],
+  ['prog rock', 'Progressive Rock'],
+  ['psychedelic rock', 'Psychedelic Rock'],
+  ['punk rock', 'Punk Rock'],
+  ['heavy metal', 'Heavy Metal'],
+  ['deep house', 'Deep House'],
+  ['tech house', 'Tech House'],
+  ['progressive house', 'Progressive House'],
+  ['afrobeats', 'Afrobeats'],
+  ['afrobeat', 'Afrobeat'],
+  ['bossa nova', 'Bossa Nova'],
+  ['singer songwriter', 'Singer-Songwriter'],
+  ['singer-songwriter', 'Singer-Songwriter'],
+  ['soundtrack', 'Soundtrack'],
+  ['ost', 'Soundtrack'],
+  ['film score', 'Soundtrack'],
+]);
+
+const UPPERCASE_GENRE_TOKENS = new Set(['edm', 'idm', 'ebm', 'uk', 'us', 'dj', 'mc', 'tv', 'r&b']);
+
+function titleCaseGenreToken(token) {
+  const lower = token.toLowerCase();
+  if (UPPERCASE_GENRE_TOKENS.has(lower)) return lower.toUpperCase();
+  if (lower === 'and' || lower === 'of' || lower === 'the') return lower;
+  return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+
+function normalizeCanonicalGenre(rawValue) {
+  if (typeof rawValue !== 'string') return null;
+  let cleaned = rawValue
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/^#+/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || cleaned.length < 2 || cleaned.length > 80) return null;
+  if (/^https?:\/\//i.test(cleaned) || /^www\./i.test(cleaned)) return null;
+  if (/^\d+$/.test(cleaned)) return null;
+  if (!/[a-zA-Z]/.test(cleaned)) return null;
+
+  const folded = cleaned
+    .toLowerCase()
+    .replace(/[_/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const alphaKey = folded.replace(/[^a-z0-9&-\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!alphaKey || REJECTED_GENRE_VALUES.has(alphaKey) || REJECTED_GENRE_VALUES.has(alphaKey.replace(/-/g, ' '))) {
+    return null;
+  }
+
+  const aliasHit = CANONICAL_GENRE_ALIASES.get(alphaKey) || CANONICAL_GENRE_ALIASES.get(alphaKey.replace(/-/g, ' '));
+  if (aliasHit) return aliasHit;
+
+  // Preserve sensible hyphenation and '&' while title-casing words
+  const formatted = cleaned
+    .split(' ')
+    .filter(Boolean)
+    .map((word, idx) => {
+      if (word === '&') return '&';
+      if (word.includes('-')) {
+        return word
+          .split('-')
+          .filter(Boolean)
+          .map((part) => titleCaseGenreToken(part))
+          .join('-');
+      }
+      const lower = word.toLowerCase();
+      if (idx === 0 && (lower === 'and' || lower === 'of' || lower === 'the')) {
+        return lower.charAt(0).toUpperCase() + lower.slice(1);
+      }
+      return titleCaseGenreToken(word);
+    })
+    .join(' ')
+    .trim()
+    .slice(0, 80);
+
+  if (!formatted || formatted.length < 2) return null;
+  return formatted;
+}
+
+function chooseCanonicalGenre(values) {
+  const list = Array.isArray(values) ? values : [values];
+  const counts = new Map();
+  let order = 0;
+  for (const raw of list) {
+    const candidate = typeof raw === 'object' && raw !== null ? raw.name : raw;
+    const weight = typeof raw === 'object' && raw !== null && Number.isFinite(Number(raw.count))
+      ? Math.max(Number(raw.count), 1)
+      : 1;
+    const official = typeof raw === 'object' && raw !== null ? Boolean(raw.official) : false;
+    const normalized = normalizeCanonicalGenre(candidate);
+    if (!normalized) continue;
+    const key = normalized.toLowerCase();
+    const existing = counts.get(key);
+    if (existing) {
+      existing.score += weight;
+      existing.official = existing.official || official;
+    } else {
+      counts.set(key, { name: normalized, score: weight, official, order: order++ });
+    }
+  }
+  if (counts.size === 0) return null;
+  const ranked = [...counts.values()].sort(
+    (a, b) => Number(b.official) - Number(a.official) || b.score - a.score || a.order - b.order
+  );
+  return ranked[0].name;
+}
+
 function normalizeProviderTrack(raw) {
   if (!raw || !raw.provider || !raw.external_id || !raw.title) {
     throw new TypeError('provider, external_id, and title are required');
   }
+  const canonicalGenre = normalizeCanonicalGenre(raw.genre_name ?? raw.genre);
+  const genreSource = canonicalGenre && VALID_GENRE_SOURCES.has(String(raw.genre_source || ''))
+    ? String(raw.genre_source)
+    : null;
+  const genreRef = canonicalGenre && typeof raw.genre_reference === 'string' && raw.genre_reference.trim()
+    ? raw.genre_reference.trim().slice(0, 64)
+    : null;
+
   return {
     provider: String(raw.provider),
     external_id: String(raw.external_id),
@@ -42,6 +244,9 @@ function normalizeProviderTrack(raw) {
     embed_url: raw.embed_url ? String(raw.embed_url) : null,
     playable: Boolean(raw.playable),
     checked_at: raw.checked_at || new Date().toISOString(),
+    ...(canonicalGenre ? { genre_name: canonicalGenre } : {}),
+    ...(genreSource ? { genre_source: genreSource } : {}),
+    ...(genreRef ? { genre_reference: genreRef } : {}),
   };
 }
 
@@ -570,6 +775,8 @@ function createPlaylistExportWriter(accessToken, refreshAccessToken) {
 
 module.exports = {
   ProviderError,
+  normalizeCanonicalGenre,
+  chooseCanonicalGenre,
   normalizeProviderTrack,
   normalizeArtworkUrl,
   requestProviderJson,

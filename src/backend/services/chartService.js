@@ -157,6 +157,8 @@ async function resolveCachedPanel(cacheKey, fetcher, buildFallbackPanel) {
           ...cached.panel,
           status: 'stale',
           reason: freshPanel?.reason || 'Serving cached chart snapshot while provider is unavailable.',
+          ...(freshPanel?.error_code ? { error_code: freshPanel.error_code } : {}),
+          ...(freshPanel?.retry_after_seconds ? { retry_after_seconds: freshPanel.retry_after_seconds } : {}),
           items: cloneItems(cached.panel.items),
         };
       }
@@ -276,6 +278,30 @@ async function getYouTubePanel(region, timeframe) {
   );
 }
 
+function describeSpotifyChartFailure(errorCode, rateLimited) {
+  if (rateLimited || errorCode === 'rate_limited') {
+    return 'Spotify charts temporarily rate limited.';
+  }
+  switch (errorCode) {
+    case 'metadata_only':
+      return 'Spotify returned playlist metadata without chart tracks.';
+    case 'invalid_chart_rows':
+      return 'Spotify chart entries could not be parsed cleanly.';
+    case 'auth_error':
+      return 'Spotify blocked anonymous access to this chart playlist.';
+    case 'timeout':
+      return 'Spotify chart lookup timed out.';
+    case 'network_error':
+      return 'Unable to reach Spotify charts upstream.';
+    case 'package_unavailable':
+      return 'Spotify chart worker dependency is not installed in the configured Python environment.';
+    case 'not_found':
+      return 'Spotify editorial chart playlist was not found.';
+    default:
+      return 'Unable to load Spotify editorial chart.';
+  }
+}
+
 async function getSpotifyPanel(region, timeframe) {
   const scope = { region, timeframe };
   const resolvedScope = spotifyChartsAdapter.resolveChartScope(region, timeframe);
@@ -312,9 +338,11 @@ async function getSpotifyPanel(region, timeframe) {
     async () => {
       const outcome = await spotifyChartsAdapter.fetchSpotifyChart(region, timeframe);
       if (!outcome.ok) {
-        const safeReason = outcome.rateLimited
-          ? 'Spotify charts temporarily rate limited.'
-          : 'Unable to load Spotify editorial chart.';
+        const errorCode = typeof outcome.error === 'string' && outcome.error ? outcome.error : 'lookup_failed';
+        const safeReason = describeSpotifyChartFailure(errorCode, outcome.rateLimited);
+        const retryAfter = Number.isInteger(outcome.retry_after_seconds) && outcome.retry_after_seconds > 0
+          ? outcome.retry_after_seconds
+          : null;
         return {
           provider: 'Spotify',
           kind: 'spotify_editorial_playlist',
@@ -323,6 +351,8 @@ async function getSpotifyPanel(region, timeframe) {
           scope,
           sourceUrl: outcome.sourceUrl || resolvedScope.sourceUrl,
           reason: safeReason,
+          error_code: errorCode,
+          ...(retryAfter !== null ? { retry_after_seconds: retryAfter } : {}),
           items: [],
         };
       }

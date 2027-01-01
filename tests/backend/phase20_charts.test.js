@@ -168,6 +168,16 @@ test('Phase 20: Spotify chart Python worker enforces allowlist, caps tracks, and
   assert.equal(partial.items[0].rank, 1);
   assert.equal(partial.items[1].rank, 2);
 
+  const wrapped = runChartWorker('top-50-usa', 'wrapped');
+  assert.equal(wrapped.ok, true);
+  assert.deepEqual(wrapped.items.map((item) => [item.rank, item.position]), [[1, 1], [4, 4]],
+    '3.9.2 PlaylistTrack wrappers retain published position while local/null entries are omitted');
+  assert.deepEqual(wrapped.items.map((item) => item.external_id), [
+    'AbCdEfGhIjKlMnOpQrSt01',
+    'AbCdEfGhIjKlMnOpQrSt03',
+  ]);
+  assert.ok(wrapped.items.every((item) => item.artwork_url.startsWith('https://i.scdn.co/')));
+
   const unsafe = runChartWorker('top-50-usa', 'unsafe');
   assert.equal(unsafe.ok, true);
   assert.equal(unsafe.items.length, 2);
@@ -185,7 +195,13 @@ test('Phase 20: Spotify chart Python worker enforces allowlist, caps tracks, and
   assert.equal(limited.ok, false);
   assert.equal(limited.rate_limited, true);
   assert.equal(limited.error, 'rate_limited');
+  assert.equal(limited.retry_after_seconds, 37);
   assert.equal(JSON.stringify(limited).includes('RateLimitedError'), false);
+
+  const authError = runChartWorker('top-50-usa', 'auth_error');
+  assert.equal(authError.ok, false);
+  assert.equal(authError.error, 'auth_error');
+  assert.equal(JSON.stringify(authError).includes('synthetic'), false);
 
   const statusLimited = runChartWorker('top-50-usa', 'status_429');
   assert.equal(statusLimited.rate_limited, true);

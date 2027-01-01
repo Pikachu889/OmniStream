@@ -113,6 +113,89 @@ async function verifyLiveOfficialSource(platform, externalId, canonicalUrl = nul
   }
 }
 
+async function handleExistingOccurrence(existing, incoming, req, res) {
+  const { masterTrackId, source, externalId, duration, occurrenceId } = incoming;
+
+  // Verify immutable first-accepted identity
+  if (existing.master_track_id != null) {
+    if (masterTrackId == null || Number(masterTrackId) !== Number(existing.master_track_id)) {
+      return res.status(409).json({
+        error: 'Listening occurrence identity conflicts with existing record',
+        code: 'OCCURRENCE_CONFLICT',
+      });
+    }
+    // Check private upload ownership if applicable
+    if (source === 'Local_Upload' || existing.source_used === 'Local_Upload') {
+      const uploadRows = await db.query(
+        `SELECT MAX(lu.owner_id) AS local_upload_owner_id
+         FROM Local_Uploads lu
+         WHERE lu.master_track_id = ?`,
+        [Number(existing.master_track_id)]
+      ).catch(() => []);
+      const ownerId = uploadRows?.[0]?.local_upload_owner_id;
+      if (ownerId == null) {
+        return res.status(404).json({ error: 'Local upload source not found for user' });
+      }
+      if (Number(ownerId) !== Number(req.user.user_id)) {
+        return res.status(403).json({ error: 'Forbidden: cannot update playback for another user\'s private upload' });
+      }
+    }
+  } else {
+    if (
+      masterTrackId != null
+      || String(existing.source_used || '') !== source
+      || String(existing.external_id ?? '') !== String(externalId ?? '')
+    ) {
+      return res.status(409).json({
+        error: 'Listening occurrence identity conflicts with existing record',
+        code: 'OCCURRENCE_CONFLICT',
+      });
+    }
+  }
+
+  const prevDuration = Math.max(0, Number(existing.duration_listened_seconds) || 0);
+  await db.query(
+    `UPDATE Listening_History
+     SET duration_listened_seconds = GREATEST(duration_listened_seconds, ?)
+     WHERE history_id = ? AND user_id = ?`,
+    [duration, existing.history_id, req.user.user_id]
+  );
+
+  let ackedDuration = Math.max(prevDuration, duration);
+  try {
+    const reread = await db.query(
+      `SELECT duration_listened_seconds
+       FROM Listening_History
+       WHERE history_id = ? AND user_id = ?
+       LIMIT 1`,
+      [existing.history_id, req.user.user_id]
+    );
+    if (reread.length && Number.isFinite(Number(reread[0].duration_listened_seconds))) {
+      ackedDuration = Math.max(ackedDuration, Number(reread[0].duration_listened_seconds));
+    }
+  } catch {
+    // Keep monotonic max fallback
+  }
+
+  try {
+    await listening.syncAppOccurrence(req.user.user_id, occurrenceId, {
+      updateExisting: true,
+      durationMs: ackedDuration * 1000,
+    });
+  } catch {
+    // A canonical history sync failure must not fail an accepted listening checkpoint
+  }
+
+  return res.status(200).json({
+    history_id: existing.history_id,
+    master_track_id: existing.master_track_id ?? null,
+    occurrence_id: existing.occurrence_id,
+    duration_listened_seconds: ackedDuration,
+    deduplicated: true,
+    updated: ackedDuration > prevDuration,
+  });
+}
+
 router.post('/', requireAuth, async (req, res, next) => {
   try {
     const rawOccurrenceId = req.body?.occurrence_id;
@@ -183,6 +266,12 @@ router.post('/', requireAuth, async (req, res, next) => {
     const externalId = typeof req.body?.external_id === 'string' && req.body.external_id.trim()
       ? req.body.external_id.trim().slice(0, 255)
       : null;
+    const rawUpdateOnly = req.body?.update_only;
+    if (rawUpdateOnly !== undefined && typeof rawUpdateOnly !== 'boolean') {
+      return res.status(400).json({ error: 'update_only must be a boolean' });
+    }
+    const updateOnly = rawUpdateOnly === true;
+
     const rawMasterTrackId = req.body?.master_track_id;
     let masterTrackId = null;
     if (rawMasterTrackId !== undefined && rawMasterTrackId !== null && rawMasterTrackId !== '') {
@@ -193,20 +282,27 @@ router.post('/', requireAuth, async (req, res, next) => {
       masterTrackId = parsedId;
     }
 
-    // Idempotency fast-path for duplicate (user_id, occurrence_id)
+    // Idempotency & cumulative checkpoint fast-path for existing (user_id, occurrence_id)
     const existingRows = await db.query(
-      `SELECT history_id, master_track_id, occurrence_id
+      `SELECT history_id, master_track_id, source_used, external_id, occurrence_id, duration_listened_seconds
        FROM Listening_History
        WHERE user_id = ? AND occurrence_id = ?
        LIMIT 1`,
       [req.user.user_id, occurrenceId]
     );
     if (existingRows.length) {
-      return res.status(200).json({
-        history_id: existingRows[0].history_id,
-        master_track_id: existingRows[0].master_track_id ?? null,
-        occurrence_id: existingRows[0].occurrence_id,
-        deduplicated: true,
+      return handleExistingOccurrence(
+        existingRows[0],
+        { masterTrackId, source, externalId, duration, occurrenceId },
+        req,
+        res
+      );
+    }
+
+    if (updateOnly) {
+      return res.status(404).json({
+        error: 'Listening occurrence not found',
+        code: 'OCCURRENCE_NOT_FOUND',
       });
     }
 
@@ -302,19 +398,19 @@ router.post('/', requireAuth, async (req, res, next) => {
     } catch (insertErr) {
       if (insertErr?.code === 'ER_DUP_ENTRY') {
         const dupRows = await db.query(
-          `SELECT history_id, master_track_id, occurrence_id
+          `SELECT history_id, master_track_id, source_used, external_id, occurrence_id, duration_listened_seconds
            FROM Listening_History
            WHERE user_id = ? AND occurrence_id = ?
            LIMIT 1`,
           [req.user.user_id, occurrenceId]
         );
         if (dupRows.length) {
-          return res.status(200).json({
-            history_id: dupRows[0].history_id,
-            master_track_id: dupRows[0].master_track_id ?? null,
-            occurrence_id: dupRows[0].occurrence_id,
-            deduplicated: true,
-          });
+          return handleExistingOccurrence(
+            dupRows[0],
+            { masterTrackId, source, externalId, duration, occurrenceId },
+            req,
+            res
+          );
         }
       }
       throw insertErr;
@@ -338,6 +434,7 @@ router.post('/', requireAuth, async (req, res, next) => {
       history_id: insertResult.insertId,
       master_track_id: masterTrackId,
       occurrence_id: occurrenceId,
+      duration_listened_seconds: duration,
       deduplicated: false,
     });
   } catch (err) {
