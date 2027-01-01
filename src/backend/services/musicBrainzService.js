@@ -16,6 +16,10 @@ const MIN_RECORDING_SCORE = 95;
 const CREDITS_POSITIVE_TTL_MS = 6 * 60 * 60 * 1000;
 const CREDITS_NEGATIVE_TTL_MS = 5 * 60 * 1000;
 const CREDITS_DEADLINE_MS = 9_000;
+const MB_RETRY_DELAY_MS = 1200;
+const MB_MAX_REQUEST_ATTEMPTS = 2;
+const MB_RATE_LIMIT_SPACING_MICROSECONDS = 1_100_000;
+const RETRYABLE_MB_STATUSES = new Set([429, 502, 503, 504]);
 const MBID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_PRECISION_RE = /^\d{4}(?:-\d{2}(?:-\d{2})?)?$/;
 const GENERIC_TAGS = new Set(['music', 'favorite', 'favorites', 'seen live', 'albums i own', 'my music', 'unknown']);
@@ -29,6 +33,23 @@ let localFallbackNextSlotAt = 0;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getMusicBrainzRetryDelayMs() {
+  const raw = String(process.env.MUSICBRAINZ_RETRY_DELAY_MS ?? '').trim();
+  if (!raw) return MB_RETRY_DELAY_MS;
+  const configured = Number(raw);
+  return Number.isFinite(configured) && configured >= 0 ? Math.min(configured, 5000) : MB_RETRY_DELAY_MS;
+}
+
+function isRetryableMbStatus(status) {
+  return RETRYABLE_MB_STATUSES.has(Number(status));
+}
+
+function mbHttpErrorKind(status) {
+  if (status === 429 || status === 503) return 'rate_limited';
+  if (status >= 500) return 'unavailable';
+  return 'error';
 }
 
 function normalizeTitleForMatching(rawTitle) {
@@ -240,11 +261,11 @@ async function reserveGlobalRequestSlot() {
     await connection.beginTransaction();
     await connection.execute(
       `UPDATE MusicBrainz_Rate_Limit
-       SET next_allowed_at = GREATEST(UTC_TIMESTAMP(), next_allowed_at) + INTERVAL 1 SECOND
+       SET next_allowed_at = GREATEST(UTC_TIMESTAMP(), next_allowed_at) + INTERVAL ${MB_RATE_LIMIT_SPACING_MICROSECONDS} MICROSECOND
        WHERE singleton_id = 1`
     );
     const [rows] = await connection.execute(
-      `SELECT GREATEST(TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(), next_allowed_at) - 1000000, 0) AS wait_microseconds
+      `SELECT GREATEST(TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(), next_allowed_at) - ${MB_RATE_LIMIT_SPACING_MICROSECONDS}, 0) AS wait_microseconds
        FROM MusicBrainz_Rate_Limit WHERE singleton_id = 1`
     );
     waitMs = Math.ceil(Number(rows[0]?.wait_microseconds || 0) / 1000);
@@ -261,68 +282,38 @@ async function reserveGlobalRequestSlot() {
 async function fetchRecording(query) {
   const contact = String(process.env.MUSICBRAINZ_CONTACT || '').trim();
   if (!contact) return { ok: false, recordings: [], error: 'unconfigured', transient: false };
-  await reserveGlobalRequestSlot();
   const url = `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&fmt=json&limit=5&inc=genres+tags`;
-  try {
-    const response = await fetch(url, {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': `OmniStream/1.0 (https://omni-stream.live; contact: ${contact})`,
-      },
-      signal: AbortSignal.timeout(3500),
-    });
-    if (!response.ok) {
-      const transient = response.status === 429 || response.status >= 500;
-      return {
-        ok: false,
-        recordings: [],
-        error: response.status === 429 ? 'rate_limited' : 'unavailable',
-        transient,
-      };
-    }
-    const data = await response.json();
-    return {
-      ok: true,
-      recordings: Array.isArray(data.recordings) ? data.recordings : [],
-      error: null,
-      transient: false,
-    };
-  } catch (err) {
-    const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
-    return {
-      ok: false,
-      recordings: [],
-      error: timedOut ? 'timeout' : 'network_error',
-      transient: true,
-    };
+  const res = await fetchMusicBrainzJson(url, 3500);
+  if (!res.ok) {
+    const transient = res.errorKind !== 'unconfigured' && res.errorKind !== 'error';
+    return { ok: false, recordings: [], error: res.errorKind || 'unavailable', transient };
   }
+  return {
+    ok: true,
+    recordings: Array.isArray(res.data?.recordings) ? res.data.recordings : [],
+    error: null,
+    transient: false,
+  };
 }
 
 async function searchMusicBrainzArtists(query, limit = 30) {
   const cleanQuery = String(query || '').trim().slice(0, 80);
   if (cleanQuery.length < 2) return [];
 
-  await reserveGlobalRequestSlot();
   const contact = String(process.env.MUSICBRAINZ_CONTACT || '').trim();
   const userAgent = contact
     ? `OmniStream/1.0 (https://omni-stream.live; contact: ${contact})`
     : 'OmniStream/1.0 (https://omni-stream.live)';
   const escapedQuery = cleanQuery.replace(/["\\]/g, '\\$&');
   const url = `https://musicbrainz.org/ws/2/artist?query=${encodeURIComponent(`artist:"${escapedQuery}"`)}&fmt=json&limit=${Math.min(Math.max(Number(limit) || 30, 1), 50)}`;
-  const response = await fetch(url, {
-    headers: {
-      Accept: 'application/json',
-      'User-Agent': userAgent,
-    },
-    signal: AbortSignal.timeout(3500),
-  });
-  if (!response.ok) {
-    const error = new Error(`MusicBrainz artist search returned ${response.status}`);
-    error.status = response.status;
+  const res = await fetchMusicBrainzJson(url, 3500, userAgent);
+  if (!res.ok) {
+    const error = new Error(`MusicBrainz artist search returned ${res.status || 0}`);
+    error.status = res.status || 0;
     throw error;
   }
-  const data = await response.json();
-  if (!Array.isArray(data.artists)) {
+  const data = res.data;
+  if (!Array.isArray(data?.artists)) {
     throw new Error('MusicBrainz artist search returned an invalid response');
   }
   return data.artists
@@ -397,7 +388,12 @@ async function lookupMusicBrainzGenre(metadata = {}) {
 }
 
 async function enrichTrackGenre(masterTrackId, metadata) {
-  const enrichment = await lookupMusicBrainzGenre(metadata);
+  let enrichment = null;
+  try {
+    enrichment = await lookupMusicBrainzGenre(metadata);
+  } catch {
+    enrichment = null;
+  }
   if (enrichment?.genre && enrichment.mbid) {
     const genreName = enrichment.genre.trim().slice(0, 80);
     const existingGenres = await db.query(`SELECT genre_id FROM Genres WHERE LOWER(genre_name) = LOWER(?) LIMIT 1`, [genreName]);
@@ -462,40 +458,81 @@ async function reserveCreditsRequestSlot() {
   }
   const now = Date.now();
   const waitMs = Math.max(0, localFallbackNextSlotAt - now);
-  localFallbackNextSlotAt = Math.max(now, localFallbackNextSlotAt) + 1000;
+  localFallbackNextSlotAt = Math.max(now, localFallbackNextSlotAt) + Math.ceil(MB_RATE_LIMIT_SPACING_MICROSECONDS / 1000);
   if (waitMs > 0) await sleep(waitMs);
 }
 
-async function fetchMusicBrainzJson(url, timeoutMs = 4500) {
-  const userAgent = getMusicBrainzUserAgent();
+async function fetchMusicBrainzJson(url, timeoutMs = 4500, userAgentOverride = null, deadlineAt = null) {
+  const userAgent = userAgentOverride || getMusicBrainzUserAgent();
   if (!userAgent) return { ok: false, status: 0, data: null, unconfigured: true, errorKind: 'unconfigured' };
-  await reserveCreditsRequestSlot();
-  try {
-    const response = await fetch(url, {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': userAgent,
-      },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!response.ok) {
-      let errorKind = 'error';
-      if (response.status === 429) errorKind = 'rate_limited';
-      else if (response.status >= 500) errorKind = 'unavailable';
-      return { ok: false, status: response.status, data: null, errorKind };
+
+  let lastError = null;
+  for (let attempt = 0; attempt < MB_MAX_REQUEST_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) {
+      const retryDelayMs = getMusicBrainzRetryDelayMs();
+      if (deadlineAt && Date.now() + retryDelayMs >= deadlineAt) return lastError;
+      await sleep(retryDelayMs);
     }
-    const data = await response.json();
-    return { ok: true, status: response.status, data, errorKind: null };
-  } catch (err) {
-    const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
-    return {
-      ok: false,
-      status: 0,
-      data: null,
-      networkError: true,
-      errorKind: timedOut ? 'timeout' : 'unavailable',
-    };
+    if (deadlineAt && Date.now() >= deadlineAt) {
+      return { ok: false, status: 0, data: null, errorKind: 'timeout' };
+    }
+    try {
+      await reserveCreditsRequestSlot();
+    } catch {
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        networkError: true,
+        errorKind: 'unavailable',
+      };
+    }
+    if (deadlineAt && Date.now() >= deadlineAt) {
+      return { ok: false, status: 0, data: null, errorKind: 'timeout' };
+    }
+    try {
+      const requestTimeoutMs = deadlineAt
+        ? Math.max(250, Math.min(timeoutMs, deadlineAt - Date.now()))
+        : timeoutMs;
+      const response = await fetch(url, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': userAgent,
+        },
+        signal: AbortSignal.timeout(requestTimeoutMs),
+      });
+      if (response.ok) {
+        let data;
+        try {
+          data = await response.json();
+        } catch {
+          return { ok: false, status: response.status, data: null, errorKind: 'unavailable' };
+        }
+        return { ok: true, status: response.status, data, errorKind: null };
+      }
+      await response.text().catch(() => {});
+      lastError = {
+        ok: false,
+        status: response.status,
+        data: null,
+        errorKind: mbHttpErrorKind(response.status),
+      };
+      if (!isRetryableMbStatus(response.status) || attempt === MB_MAX_REQUEST_ATTEMPTS - 1) {
+        return lastError;
+      }
+    } catch (err) {
+      const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+      lastError = {
+        ok: false,
+        status: 0,
+        data: null,
+        networkError: true,
+        errorKind: timedOut ? 'timeout' : 'unavailable',
+      };
+      if (timedOut || attempt === MB_MAX_REQUEST_ATTEMPTS - 1) return lastError;
+    }
   }
+  return lastError;
 }
 
 function formatRelationRole(rawType, attributes = []) {
@@ -719,7 +756,7 @@ function buildMbDiagnostic(status, reason) {
 
 function errorKindToDiagnostic(errorKind) {
   if (errorKind === 'rate_limited') {
-    return buildMbDiagnostic('rate_limited', 'MusicBrainz rate limit reached; try again shortly.');
+    return buildMbDiagnostic('rate_limited', 'MusicBrainz is busy or rate-limited; try again shortly.');
   }
   if (errorKind === 'timeout') {
     return buildMbDiagnostic('timeout', 'MusicBrainz request timed out.');
@@ -780,7 +817,10 @@ async function lookupMusicBrainzCredits(metadata = {}) {
       if (cleanIsrc) {
         queriesIssued += 1;
         const res = await fetchMusicBrainzJson(
-          `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(`isrc:${cleanIsrc}`)}&fmt=json&limit=5`
+          `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(`isrc:${cleanIsrc}`)}&fmt=json&limit=5`,
+          4500,
+          null,
+          deadlineAt
         );
         if (!res.ok) {
           searchErrorKind = res.errorKind || 'unavailable';
@@ -803,7 +843,10 @@ async function lookupMusicBrainzCredits(metadata = {}) {
       const primaryArtist = artists[0].replace(/["\\]/g, ' ');
       const query = `recording:"${escapedTitle}" AND artist:"${primaryArtist}"`;
       const res = await fetchMusicBrainzJson(
-        `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&fmt=json&limit=5`
+        `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&fmt=json&limit=5`,
+        4500,
+        null,
+        deadlineAt
       );
       if (!res.ok) {
         searchErrorKind = res.errorKind || 'unavailable';
@@ -830,7 +873,10 @@ async function lookupMusicBrainzCredits(metadata = {}) {
         queriesIssued += 1;
         const query = `recording:"${cleanedTitle.replace(/["\\]/g, ' ')}" AND artist:"${firstSplitArtist.replace(/["\\]/g, ' ')}"`;
         const res = await fetchMusicBrainzJson(
-          `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&fmt=json&limit=5`
+          `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&fmt=json&limit=5`,
+          4500,
+          null,
+          deadlineAt
         );
         if (!res.ok) {
           searchErrorKind = res.errorKind || 'unavailable';
@@ -850,15 +896,13 @@ async function lookupMusicBrainzCredits(metadata = {}) {
 
     if (!matchedRecording) {
       if (searchErrorKind) {
-        const result = {
+        return {
           credits: [],
           sources: [],
           partial: true,
           status: 'partial',
           diagnostic: errorKindToDiagnostic(searchErrorKind),
         };
-        if (!metadata.skipCache) setCachedCredits(key, result, CREDITS_NEGATIVE_TTL_MS);
-        return result;
       }
       const diagnostic = matchStatus === 'ambiguous'
         ? buildMbDiagnostic('ambiguous', 'Multiple MusicBrainz recordings matched without a unique disambiguation.')
@@ -889,19 +933,20 @@ async function lookupMusicBrainzCredits(metadata = {}) {
     }
 
     const detailRes = await fetchMusicBrainzJson(
-      `https://musicbrainz.org/ws/2/recording/${encodeURIComponent(recordingId)}?inc=artist-credits+artist-rels+work-rels+work-level-rels+releases+isrcs&fmt=json`
+      `https://musicbrainz.org/ws/2/recording/${encodeURIComponent(recordingId)}?inc=artist-credits+artist-rels+work-rels+work-level-rels+releases+isrcs&fmt=json`,
+      4500,
+      null,
+      deadlineAt
     );
 
     if (!detailRes.ok || !detailRes.data) {
-      const partialResult = {
+      return {
         credits: [],
         sources: [{ provider: 'MusicBrainz', url: recordingUrl }],
         partial: true,
         status: 'partial',
         diagnostic: errorKindToDiagnostic(detailRes.errorKind || 'unavailable'),
       };
-      if (!metadata.skipCache) setCachedCredits(key, partialResult, CREDITS_NEGATIVE_TTL_MS);
-      return partialResult;
     }
 
     const detail = detailRes.data;
@@ -962,7 +1007,10 @@ async function lookupMusicBrainzCredits(metadata = {}) {
         let labels = extractLabelsFromRelease(chosenRelease);
         if (labels.length === 0 && !Array.isArray(chosenRelease['label-info'])) {
           const releaseDetail = await fetchMusicBrainzJson(
-            `https://musicbrainz.org/ws/2/release/${encodeURIComponent(releaseId)}?inc=labels&fmt=json`
+            `https://musicbrainz.org/ws/2/release/${encodeURIComponent(releaseId)}?inc=labels&fmt=json`,
+            4500,
+            null,
+            deadlineAt
           );
           if (releaseDetail.ok && releaseDetail.data) {
             labels = extractLabelsFromRelease(releaseDetail.data);
@@ -998,7 +1046,7 @@ async function lookupMusicBrainzCredits(metadata = {}) {
       status,
       diagnostic,
     };
-    if (!metadata.skipCache) {
+    if (!metadata.skipCache && !partial) {
       setCachedCredits(key, result, hasData ? CREDITS_POSITIVE_TTL_MS : CREDITS_NEGATIVE_TTL_MS);
     }
     return result;

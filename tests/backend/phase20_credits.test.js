@@ -19,6 +19,7 @@ const {
   resetMusicBrainzCreditsCache,
 } = require('../../src/backend/services/musicBrainzService');
 const { resetLyricsServiceState } = require('../../src/backend/services/lyricsService');
+const { lookupDiscogsCredits, resetDiscogsCache } = require('../../src/backend/services/discogsService');
 
 const MBID = '11111111-2222-3333-4444-555555555555';
 const WORK_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -232,7 +233,7 @@ test('Phase 20: MusicBrainz credits waterfall covers complete, cached, partial, 
       assert.equal(fetchMock.calls.length, 0);
     });
 
-    await withEnv({ MUSICBRAINZ_CONTACT: 'ops@example.test' }, async () => {
+    await withEnv({ MUSICBRAINZ_CONTACT: 'ops@example.test', MUSICBRAINZ_RETRY_DELAY_MS: '0' }, async () => {
       const result = await lookupMusicBrainzCredits({
         isrc: ISRC,
         title: 'Mock Song',
@@ -268,9 +269,10 @@ test('Phase 20: MusicBrainz credits waterfall covers complete, cached, partial, 
         artists: ['Mock Artist'],
         durationMs: 190000,
       });
-      assert.equal(fetchMock.calls.length, 1);
+      assert.equal(fetchMock.calls.length, 2, 'a busy MusicBrainz response is retried once');
       assert.equal(searchFailed.status, 'partial');
       assert.equal(searchFailed.partial, true);
+      assert.equal(searchFailed.diagnostic.status, 'rate_limited');
 
       const contact = fetchMock.calls[0].options.headers['User-Agent'];
       assert.match(contact, /ops@example\.test/);
@@ -515,5 +517,313 @@ test('Phase 20: track information HTTP endpoints validate input and enforce priv
     }));
   } finally {
     db.setPool(null);
+  }
+});
+
+test('MusicBrainz retries a busy 503 response once and returns recovered credits', async () => {
+  resetMusicBrainzCreditsCache();
+  db.setPool(makePool(() => []));
+  const originalFetch = global.fetch;
+  const calls = [];
+  global.fetch = async (url) => {
+    const target = String(url);
+    calls.push(target);
+    if (target.includes('/ws/2/recording?query=')) {
+      if (calls.length === 1) {
+        return new Response(JSON.stringify({ error: 'The MusicBrainz web server is currently busy. Please try again later.' }), { status: 503 });
+      }
+      return new Response(JSON.stringify({
+        recordings: [{
+          id: MBID,
+          title: 'Recovered Song',
+          score: 100,
+          length: 180000,
+          isrcs: [ISRC],
+          'artist-credit': [{ name: 'Mock Artist' }],
+        }],
+      }), { status: 200 });
+    }
+    if (target.includes(`/ws/2/recording/${MBID}?`)) {
+      return new Response(JSON.stringify({
+        id: MBID,
+        title: 'Recovered Song',
+        'artist-credit': [{ name: 'Mock Artist' }],
+        relations: [{ type: 'producer', artist: { name: 'Mock Producer' } }],
+        releases: [{
+          id: RELEASE_ID,
+          title: 'Recovered Album',
+          status: 'Official',
+          date: '2024-02-03',
+          'label-info': [{ label: { name: 'Recovered Label' } }],
+        }],
+      }), { status: 200 });
+    }
+    throw new Error(`Unexpected mocked MusicBrainz URL: ${target}`);
+  };
+
+  try {
+    await withEnv({ MUSICBRAINZ_CONTACT: 'ops@example.test', MUSICBRAINZ_RETRY_DELAY_MS: '0' }, async () => {
+      const result = await lookupMusicBrainzCredits({
+        isrc: ISRC,
+        title: 'Recovered Song',
+        artists: ['Mock Artist'],
+        durationMs: 180000,
+      });
+      assert.equal(result.status, 'complete');
+      assert.equal(result.partial, false);
+      assert.equal(result.diagnostic.status, 'ok');
+      assert.ok(result.credits.some((c) => c.role === 'Producer' && c.name === 'Mock Producer'));
+      assert.deepEqual(result.release.labels, ['Recovered Label']);
+      assert.equal(calls.filter((u) => u.includes('/ws/2/recording?query=')).length, 2);
+      assert.equal(calls.filter((u) => u.includes(`/ws/2/recording/${MBID}?`)).length, 1);
+    });
+  } finally {
+    global.fetch = originalFetch;
+    resetMusicBrainzCreditsCache();
+    db.setPool(null);
+  }
+});
+
+test('MusicBrainz busy failures are not cached so Retry can recover immediately', async () => {
+  resetMusicBrainzCreditsCache();
+  db.setPool(makePool(() => []));
+  const originalFetch = global.fetch;
+  let calls = 0;
+  global.fetch = async () => {
+    calls += 1;
+    return new Response('{}', { status: 503 });
+  };
+
+  try {
+    await withEnv({ MUSICBRAINZ_CONTACT: 'ops@example.test', MUSICBRAINZ_RETRY_DELAY_MS: '0' }, async () => {
+      const first = await lookupMusicBrainzCredits({ title: 'Busy Song', artists: ['Mock Artist'] });
+      assert.equal(first.status, 'partial');
+      assert.equal(first.partial, true);
+      assert.equal(first.diagnostic.status, 'rate_limited');
+      assert.equal(calls, 2, 'one initial request plus one retry');
+
+      const second = await lookupMusicBrainzCredits({ title: 'Busy Song', artists: ['Mock Artist'] });
+      assert.equal(second.status, 'partial');
+      assert.equal(calls, 4, 'a transient failure must not be served from cache');
+    });
+  } finally {
+    global.fetch = originalFetch;
+    resetMusicBrainzCreditsCache();
+    db.setPool(null);
+  }
+});
+
+test('Discogs credits return matched release details, mapped roles, and cache success', async () => {
+  const originalFetch = global.fetch;
+  const calls = [];
+  resetDiscogsCache();
+  global.fetch = async (url, options) => {
+    calls.push({ url: String(url), options });
+    if (String(url).includes('/database/search?')) {
+      return new Response(JSON.stringify({
+        results: [{ id: 4242, title: 'Mock Artist - Mock Album', format: ['CD', 'Compilation'] }],
+      }), { status: 200 });
+    }
+    if (String(url) === 'https://api.discogs.com/releases/4242') {
+      return new Response(JSON.stringify({
+        id: 4242,
+        title: 'Mock Album',
+        released: '2017-11-00',
+        year: 2017,
+        genres: ['Pop'],
+        styles: ['Bollywood'],
+        labels: [{ name: 'Mock Label' }, { name: '[no label]' }],
+        artists: [{ name: 'Mock Artist' }],
+        extraartists: [
+          { name: 'Release Producer', role: 'Producer' },
+          { name: 'Track Only Producer', role: 'Producer', tracks: 'A1' },
+        ],
+        tracklist: [
+          { type_: 'track', position: 'A1', title: 'Another Song', duration: '', artists: [{ name: 'Mock Artist' }] },
+          {
+            type_: 'track',
+            position: 'A2',
+            title: 'Mock Song',
+            duration: '',
+            artists: [{ name: 'Mock Artist' }],
+            extraartists: [
+              { name: 'Mock Composer', role: 'Music By, Composed By' },
+              { name: 'Mock Lyricist', role: 'Lyrics By' },
+              { name: 'Mock Producer', role: 'Producer' },
+              { name: 'Guest Singer', role: 'Featuring' },
+              { name: 'Backing Singer', role: 'Vocals [Additional]' },
+            ],
+          },
+        ],
+      }), { status: 200 });
+    }
+    throw new Error(`Unexpected mocked Discogs URL: ${url}`);
+  };
+
+  try {
+    await withEnv({ DISCOGS_ACCESS_TOKEN: 'local-discogs-token' }, async () => {
+      const metadata = { title: 'Mock Song', artists: ['Mock Artist'], albumTitle: 'Mock Album', durationMs: 200000 };
+      const result = await lookupDiscogsCredits(metadata);
+      assert.equal(result.status, 'complete');
+      assert.equal(result.partial, false);
+      assert.equal(result.diagnostic.status, 'ok');
+      assert.equal(result.diagnostic.provider, 'Discogs');
+
+      const roles = result.credits.map((c) => `${c.role}:${c.name}`);
+      assert.ok(roles.includes('Primary Artist:Mock Artist'));
+      assert.ok(roles.includes('Producer:Release Producer'));
+      assert.ok(roles.includes('Producer:Mock Producer'));
+      assert.ok(roles.includes('Composer:Mock Composer'));
+      assert.ok(roles.includes('Lyricist:Mock Lyricist'));
+      assert.ok(roles.includes('Featured Artist:Guest Singer'));
+      assert.ok(roles.includes('Vocals:Backing Singer'));
+      assert.ok(!roles.some((r) => r.includes('Track Only Producer')));
+      assert.equal(
+        result.credits.filter((c) => c.role === 'Composer' && c.name === 'Mock Composer').length,
+        1,
+        'duplicate mapped roles are deduplicated'
+      );
+      assert.deepEqual(result.release, {
+        title: 'Mock Album',
+        date: '2017-11',
+        labels: ['Mock Label'],
+        source: { provider: 'Discogs', url: 'https://www.discogs.com/release/4242' },
+      });
+      assert.deepEqual(result.sources, [{ provider: 'Discogs', url: 'https://www.discogs.com/release/4242' }]);
+      assert.ok(calls.every(({ url }) => url.startsWith('https://api.discogs.com/')));
+      assert.ok(calls.every(({ options }) => options.headers.Authorization === 'Discogs token=local-discogs-token'));
+
+      const callsBeforeCache = calls.length;
+      const cached = await lookupDiscogsCredits(metadata);
+      assert.deepEqual(cached, result);
+      assert.equal(calls.length, callsBeforeCache, 'successful Discogs credits are cached');
+    });
+  } finally {
+    global.fetch = originalFetch;
+    resetDiscogsCache();
+  }
+});
+
+test('Credits merge Discogs metadata when MusicBrainz is busy and expose both diagnostics', async () => {
+  resetMusicBrainzCreditsCache();
+  resetDiscogsCache();
+  setMockPoolWithActiveUsers(db, makePool(tracksById([
+    localTrackRow(91, {
+      title: 'Integration Song',
+      artist_names: 'Mock Artist',
+      album_title: 'Mock Album',
+      duration_seconds: 180,
+    }),
+  ])));
+  const originalFetch = global.fetch;
+  const calls = [];
+  global.fetch = async (url, options) => {
+    const target = String(url);
+    calls.push({ url: target, options });
+    if (target.startsWith('https://musicbrainz.org/')) {
+      return new Response(JSON.stringify({ error: 'The MusicBrainz web server is currently busy. Please try again later.' }), { status: 503 });
+    }
+    if (target.startsWith('https://api.discogs.com/database/search?')) {
+      return new Response(JSON.stringify({
+        results: [{ id: 5151, title: 'Mock Artist - Mock Album', format: ['CD', 'Compilation'] }],
+      }), { status: 200 });
+    }
+    if (target === 'https://api.discogs.com/releases/5151') {
+      return new Response(JSON.stringify({
+        id: 5151,
+        title: 'Mock Album',
+        released: '2023-05-06',
+        labels: [{ name: 'Integration Label' }],
+        genres: ['Pop'],
+        artists: [{ name: 'Mock Artist' }],
+        tracklist: [{
+          type_: 'track',
+          position: '1',
+          title: 'Integration Song',
+          duration: '3:00',
+          artists: [{ name: 'Mock Artist' }],
+          extraartists: [{ name: 'Integration Producer', role: 'Producer' }],
+        }],
+      }), { status: 200 });
+    }
+    throw new Error(`Unexpected mocked URL: ${target}`);
+  };
+
+  try {
+    await withEnv({
+      MUSICBRAINZ_CONTACT: 'ops@example.test',
+      MUSICBRAINZ_RETRY_DELAY_MS: '0',
+      GENIUS_CLIENT_ACCESS_TOKEN: '',
+      DISCOGS_ACCESS_TOKEN: 'local-discogs-token',
+    }, async () => {
+      const result = await getTrackCredits({ kind: 'local', id: '91' });
+      assert.equal(result.statusCode, 200);
+      assert.equal(result.body.status, 'partial', 'MusicBrainz error preserves partial status');
+      const diagnostics = new Map(result.body.diagnostics.map((d) => [d.provider, d]));
+      assert.equal(diagnostics.get('MusicBrainz').status, 'rate_limited');
+      assert.equal(diagnostics.get('Discogs').status, 'ok');
+      assert.equal(diagnostics.get('Genius').status, 'unconfigured');
+
+      assert.ok(result.body.credits.some((c) => c.role === 'Producer' && c.name === 'Integration Producer'));
+      assert.ok(result.body.credits.every((c) => c.source.provider === 'Discogs' || c.source.provider === 'MusicBrainz'));
+      assert.equal(result.body.release.title, 'Mock Album');
+      assert.equal(result.body.release.date, '2023-05-06');
+      assert.deepEqual(result.body.release.labels, ['Integration Label']);
+      assert.equal(result.body.release.source.provider, 'Discogs');
+      assert.deepEqual(result.body.sources, [{ provider: 'Discogs', url: 'https://www.discogs.com/release/5151' }]);
+
+      assert.equal(calls.filter(({ url }) => url.startsWith('https://musicbrainz.org/')).length, 2, 'MusicBrainz 503 is retried once');
+      assert.equal(calls.filter(({ url }) => url.startsWith('https://api.discogs.com/')).length, 2);
+    });
+  } finally {
+    global.fetch = originalFetch;
+    resetMusicBrainzCreditsCache();
+    resetDiscogsCache();
+    db.setPool(null);
+  }
+});
+
+test('Discogs credits report unconfigured, auth, and rate-limit states without negative-caching transient failures', async () => {
+  const originalFetch = global.fetch;
+  resetDiscogsCache();
+
+  try {
+    await withEnv({ DISCOGS_ACCESS_TOKEN: '' }, async () => {
+      let called = 0;
+      global.fetch = async () => {
+        called += 1;
+        return new Response('{}', { status: 200 });
+      };
+      const unconfigured = await lookupDiscogsCredits({ title: 'Configured Song', artists: ['Mock Artist'] });
+      assert.equal(unconfigured.diagnostic.status, 'unconfigured');
+      assert.equal(called, 0);
+    });
+
+    await withEnv({ DISCOGS_ACCESS_TOKEN: 'local-discogs-token' }, async () => {
+      let calls = 0;
+      global.fetch = async () => {
+        calls += 1;
+        return new Response('{}', { status: 401 });
+      };
+      const rejected = await lookupDiscogsCredits({ title: 'Rejected Token Song', artists: ['Mock Artist'] });
+      assert.equal(rejected.status, 'partial');
+      assert.equal(rejected.partial, true);
+      assert.equal(rejected.diagnostic.status, 'error');
+      assert.match(rejected.diagnostic.reason, /rejected/);
+      assert.equal(calls, 1);
+
+      resetDiscogsCache();
+      global.fetch = async () => {
+        calls += 1;
+        return new Response('{}', { status: 429 });
+      };
+      const limited = await lookupDiscogsCredits({ title: 'Rate Limited Song', artists: ['Mock Artist'] });
+      assert.equal(limited.status, 'partial');
+      assert.equal(limited.diagnostic.status, 'rate_limited');
+      assert.equal(calls, 2);
+    });
+  } finally {
+    global.fetch = originalFetch;
+    resetDiscogsCache();
   }
 });

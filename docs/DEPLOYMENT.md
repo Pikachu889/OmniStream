@@ -160,7 +160,7 @@ Configure all provider and API credentials exclusively in the Render backend Web
 | Variable Name | Requirement | Purpose |
 | --- | --- | --- |
 | `MUSICBRAINZ_CONTACT` | Required for MusicBrainz features | Identifying contact email/URL required for MusicBrainz genre enrichment and track credits (`/api/track-information/:kind/:id/credits`). |
-| `DISCOGS_ACCESS_TOKEN` | Optional (backend-only) | Personal Discogs API token for server-side fallback genre classification when official provider and MusicBrainz genres are unavailable. Sent strictly via `Authorization: Discogs token=...` to `https://api.discogs.com` (never in `VITE_*` or URLs). |
+| `DISCOGS_ACCESS_TOKEN` | Optional (backend-only) | Personal Discogs API token for server-side release and credits metadata enrichment in track credits, plus fallback genre classification when official provider and MusicBrainz genres are unavailable. Sent strictly via `Authorization: Discogs token=...` to `https://api.discogs.com` (never in `VITE_*` or URLs). |
 | `LRCLIB_APP_ID` | Optional | Identifying LRCLIB application ID header (`Lrclib-App-Id`) for text-only synced/plain lyrics lookups. Anonymous documented requests still work when unset. |
 | `LRCLIB_API_KEY` | Conditional (server-type registered LRCLIB app only) | Sent only when configured for a server-type registered LRCLIB app; leave blank for anonymous documented access. |
 | `GENIUS_CLIENT_ACCESS_TOKEN` | Required only for Genius lyrics features | Enables official Genius API `link_only` search fallback and (when `GENIUS_LYRICS_ENABLED=true`) the pinned `genius-lyrics` text fallback. |

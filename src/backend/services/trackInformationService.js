@@ -9,7 +9,7 @@ const {
   tokenOverlapRatio,
   hasVersionMismatch,
 } = require('./trackMatcher');
-const { buildDiscogsReleaseUrl, parseDiscogsReleaseId } = require('./discogsService');
+const { buildDiscogsReleaseUrl, parseDiscogsReleaseId, lookupDiscogsCredits } = require('./discogsService');
 
 const VALID_KINDS = new Set(['local', 'Spotify', 'YouTube', 'SoundCloud']);
 const ID_PATTERNS = {
@@ -824,7 +824,7 @@ async function lookupGeniusCredits(lookupMeta) {
   return result;
 }
 
-function mergeCreditsPayload(track, { mbResult, providerResult, geniusResult }) {
+function mergeCreditsPayload(track, { mbResult, discogsResult, providerResult, geniusResult }) {
   const seenCreditKeys = new Set();
   const safeCredits = [];
   const sourcesMap = new Map();
@@ -848,17 +848,19 @@ function mergeCreditsPayload(track, { mbResult, providerResult, geniusResult }) 
     });
   };
 
-  // Precedence: MusicBrainz -> Genius -> official streaming provider
+  // Precedence: MusicBrainz -> Discogs -> Genius -> official streaming provider
   for (const c of Array.isArray(mbResult?.credits) ? mbResult.credits : []) addCredit(c);
+  for (const c of Array.isArray(discogsResult?.credits) ? discogsResult.credits : []) addCredit(c);
   for (const c of Array.isArray(geniusResult?.credits) ? geniusResult.credits : []) addCredit(c);
   for (const c of Array.isArray(providerResult?.credits) ? providerResult.credits : []) addCredit(c);
 
   for (const s of Array.isArray(mbResult?.sources) ? mbResult.sources : []) addSource(s);
+  for (const s of Array.isArray(discogsResult?.sources) ? discogsResult.sources : []) addSource(s);
   for (const s of Array.isArray(geniusResult?.sources) ? geniusResult.sources : []) addSource(s);
   for (const s of Array.isArray(providerResult?.sources) ? providerResult.sources : []) addSource(s);
 
-  // Merge release details preferring MusicBrainz, enriched with provider/Genius artwork/labels/date
-  const candidateReleases = [mbResult?.release, providerResult?.release, geniusResult?.release].filter(
+  // Merge release details preferring MusicBrainz, then Discogs, enriched with provider/Genius artwork/labels/date
+  const candidateReleases = [mbResult?.release, discogsResult?.release, providerResult?.release, geniusResult?.release].filter(
     (rel) => rel && rel.title && rel.source?.provider && isSafeHttpsUrl(rel.source.url)
   );
   let safeRelease;
@@ -895,10 +897,13 @@ function mergeCreditsPayload(track, { mbResult, providerResult, geniusResult }) 
   const diagnostics = [];
   if (providerResult?.diagnostic) diagnostics.push(providerResult.diagnostic);
   if (mbResult?.diagnostic) diagnostics.push(mbResult.diagnostic);
+  if (discogsResult?.diagnostic) diagnostics.push(discogsResult.diagnostic);
   if (geniusResult?.diagnostic) diagnostics.push(geniusResult.diagnostic);
 
   const partial = Boolean(
     mbResult?.partial
+    || discogsResult?.partial
+    || discogsResult?.transientError
     || providerResult?.transientError
     || geniusResult?.transientError
   );
@@ -948,17 +953,18 @@ async function getTrackCredits({ kind, id, userId = null }) {
     };
   }
 
-  // Run official provider metadata enrichment first so ISRC/albumTitle/artwork are available to MusicBrainz/Genius
+  // Run official provider metadata enrichment first so ISRC/albumTitle/artwork are available to MusicBrainz/Discogs/Genius
   const providerResult = await enrichOfficialProviderCredits(resolved);
 
-  const [mbResult, geniusResult] = await Promise.all([
+  const [mbResult, discogsResult, geniusResult] = await Promise.all([
     lookupMusicBrainzCredits(resolved.lookupMeta),
+    lookupDiscogsCredits(resolved.lookupMeta),
     lookupGeniusCredits(resolved.lookupMeta),
   ]);
 
   return {
     statusCode: 200,
-    body: mergeCreditsPayload(resolved.track, { mbResult, providerResult, geniusResult }),
+    body: mergeCreditsPayload(resolved.track, { mbResult, discogsResult, providerResult, geniusResult }),
   };
 }
 
