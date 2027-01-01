@@ -46,13 +46,13 @@ const HISTORY_METRICS = [
   ['plays', 'Plays'],
   ['distinct_songs', 'Distinct songs'],
   ['listened_ms', 'Measured listening time'],
-  ['plays_with_known_time', 'Plays with known time'],
 ];
 const timestamp = (value) => value ? new Date(value).toLocaleString() : '—';
 const knownTime = (ms) => ms == null ? 'Time not reported' : formatMilliseconds(ms);
 const metricValue = (row, key) => key === 'listened_ms'
   ? (row.plays_with_known_time ? knownTime(row[key]) : '—')
   : formatCount(row[key]);
+const hasIncompleteTime = (row) => Number(row?.plays_with_known_time) < Number(row?.plays);
 
 function SpotifySync({ status, busy, onToggle, onConnect }) {
   return (
@@ -177,45 +177,90 @@ function ListenStats({ token, onPlayTrack, onOpenProviderSync, connectionsRevisi
           {summaryError} <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSummaryRevision((value) => value + 1)}>Retry summary</button>
         </div>
       )}
-      {summary && (
-        <>
-          <dl className="listening-kpis">
-            {HISTORY_METRICS.map(([key, name]) => (
-              <div key={key}><dt>{name}</dt><dd>{metricValue(summary.total, key)}</dd></div>
-            ))}
-          </dl>
-          {summary.total.plays_with_known_time < summary.total.plays && (
-            <p className="field-hint">Some plays have no reported duration. Measured listening time includes only plays with a reported duration.</p>
-          )}
-          {summary.providers.length > 0 && (
-            <div className="listening-table" tabIndex={0} role="region" aria-label="Scroll per-provider listening stats">
-              <table>
-                <caption>Listening by provider</caption>
-                <thead><tr><th scope="col">Provider</th>{HISTORY_METRICS.map(([key, name]) => <th scope="col" key={key}>{name}</th>)}</tr></thead>
-                <tbody>
-                  {summary.providers.map((row) => (
-                    <tr key={row.provider}><th scope="row">{row.provider}</th>{HISTORY_METRICS.map(([key]) => <td key={key}>{metricValue(row, key)}</td>)}</tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-          <SpotifySync status={summary.spotify_sync} busy={syncBusy} onToggle={toggleSync} onConnect={onOpenProviderSync} />
-          {syncError && <p className="alert alert-error" role="alert">{syncError}</p>}
-          <details className="result-panel">
-            <summary className="result-panel-title">Source coverage</summary>
-            <dl className="listening-details mt-2">
-              {Object.entries(PROVENANCE).map(([key, name]) => {
-                const coverage = summary.source_coverage[key];
-                const plays = typeof coverage === 'number' ? coverage : coverage?.plays ?? coverage?.count;
-                const description = typeof coverage === 'string' ? coverage : coverage?.description;
-                return <div key={key}><dt>{name}</dt><dd>{description || (plays != null ? `${formatCount(plays)} plays` : 'Coverage not reported')}</dd></div>;
-              })}
+      {summary && (() => {
+        const summedProviderDistinct = summary.providers.reduce((sum, row) => sum + (Number(row.distinct_songs) || 0), 0);
+        const hasDistinctOverlap = summedProviderDistinct > (Number(summary.total.distinct_songs) || 0);
+        const totalIncomplete = hasIncompleteTime(summary.total);
+        const anyProviderIncomplete = summary.providers.some(hasIncompleteTime);
+        return (
+          <>
+            <dl className="listening-kpis">
+              {HISTORY_METRICS.map(([key, name]) => (
+                <div key={key}>
+                  <dt>{name}</dt>
+                  <dd>
+                    {metricValue(summary.total, key)}
+                    {key === 'listened_ms' && totalIncomplete && (
+                      <span className="kpi-coverage-detail block">
+                        Known for {formatCount(summary.total.plays_with_known_time)} of {formatCount(summary.total.plays)} plays
+                      </span>
+                    )}
+                  </dd>
+                </div>
+              ))}
             </dl>
-            <p className="field-hint mt-2">{typeof summary.source_coverage.youtube === 'string' ? summary.source_coverage.youtube : 'The YouTube Data API does not expose watch history. YouTube plays recorded in OmniStream can appear here.'}</p>
-          </details>
-        </>
-      )}
+            {hasDistinctOverlap && (
+              <p className="field-hint">
+                Some songs were played on more than one provider, so the combined total ({formatCount(summary.total.distinct_songs)} distinct songs) is lower than the sum across provider rows ({formatCount(summedProviderDistinct)}).
+              </p>
+            )}
+            {totalIncomplete && (
+              <p className="field-hint">
+                Some plays have no reported duration. Measured listening time includes only the {formatCount(summary.total.plays_with_known_time)} of {formatCount(summary.total.plays)} plays with a reported duration.
+              </p>
+            )}
+            {summary.providers.length > 0 && (
+              <div className="listening-table" tabIndex={0} role="region" aria-label="Scroll per-provider listening stats">
+                <table>
+                  <caption>Listening by provider</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Provider</th>
+                      {HISTORY_METRICS.map(([key, name]) => <th scope="col" key={key}>{name}</th>)}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {summary.providers.map((row) => (
+                      <tr key={row.provider}>
+                        <th scope="row">{row.provider}</th>
+                        {HISTORY_METRICS.map(([key]) => (
+                          <td key={key}>
+                            {metricValue(row, key)}
+                            {key === 'listened_ms' && hasIncompleteTime(row) && (
+                              <span className="table-coverage-detail block">
+                                {formatCount(row.plays_with_known_time)} / {formatCount(row.plays)} with known time
+                              </span>
+                            )}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {anyProviderIncomplete && (
+                  <p className="field-hint mt-1.5">
+                    Coverage details appear on rows where some plays are missing duration telemetry.
+                  </p>
+                )}
+              </div>
+            )}
+            <SpotifySync status={summary.spotify_sync} busy={syncBusy} onToggle={toggleSync} onConnect={onOpenProviderSync} />
+            {syncError && <p className="alert alert-error" role="alert">{syncError}</p>}
+            <details className="result-panel">
+              <summary className="result-panel-title">Source coverage</summary>
+              <dl className="listening-details mt-2">
+                {Object.entries(PROVENANCE).map(([key, name]) => {
+                  const coverage = summary.source_coverage[key];
+                  const plays = typeof coverage === 'number' ? coverage : coverage?.plays ?? coverage?.count;
+                  const description = typeof coverage === 'string' ? coverage : coverage?.description;
+                  return <div key={key}><dt>{name}</dt><dd>{description || (plays != null ? `${formatCount(plays)} plays` : 'Coverage not reported')}</dd></div>;
+                })}
+              </dl>
+              <p className="field-hint mt-2">{typeof summary.source_coverage.youtube === 'string' ? summary.source_coverage.youtube : 'The YouTube Data API does not expose watch history. YouTube plays recorded in OmniStream can appear here.'}</p>
+            </details>
+          </>
+        );
+      })()}
       <section className="result-panel form-stack">
         <h3 className="result-panel-title">Recorded listens</h3>
         <div className="listening-filters">

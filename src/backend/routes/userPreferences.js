@@ -1,6 +1,7 @@
 const express = require('express');
 const db = require('../config/db');
 const { requireAuth } = require('../middleware/auth');
+const { privateResponse } = require('../services/listeningHistoryService');
 const { recordAuditLog } = require('../services/operationalSafety');
 const { requestEmailChange, confirmEmailChange } = require('../services/emailChange');
 const { ADAPTERS } = require('../providers');
@@ -15,6 +16,7 @@ const {
 } = require('../services/mediaStorage');
 
 const router = express.Router();
+router.use(privateResponse);
 router.use(requireAuth);
 
 async function deleteAvatarIfUnreferenced(storageKey) {

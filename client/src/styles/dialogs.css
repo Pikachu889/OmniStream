@@ -13,8 +13,9 @@
 .field::placeholder {
   color: var(--color-muted);
 }
-.field:focus {
-  outline: none;
+.field:focus-visible {
+  outline: 2px solid var(--color-signal);
+  outline-offset: 1px;
   border-color: var(--color-signal);
 }
 .field-label {
@@ -75,9 +76,11 @@ select.field {
   justify-content: center;
   padding: max(0.75rem, env(safe-area-inset-top)) max(0.75rem, env(safe-area-inset-right)) max(0.75rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-left));
   background: rgba(3, 5, 8, 0.8);
-  overflow-y: auto;
+  overflow: hidden;
 }
 .dialog-panel {
+  display: flex;
+  flex-direction: column;
   width: 100%;
   max-width: 38rem;
   max-height: min(90dvh, 54rem);

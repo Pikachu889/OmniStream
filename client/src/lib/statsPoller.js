@@ -46,6 +46,8 @@ export function createStatsPoller({
 } = {}) {
   let activeKey = '';
   let activeDescriptor = null;
+  let activeDynamicKey = '';
+  let activeDynamicDescriptor = null;
   const scopes = new Map(); // scopeId -> Map<key, descriptor>
   const targets = new Map(); // key -> target state
   const pendingPriorityLocal = new Map(); // key -> { descriptor, seq }
@@ -82,15 +84,22 @@ export function createStatsPoller({
     return target;
   }
 
+  function isActiveKey(key) {
+    return Boolean(key && (key === activeKey || key === activeDynamicKey));
+  }
+
   function getTrackedMap() {
     const map = new Map();
     if (activeKey && activeDescriptor) {
       map.set(activeKey, { descriptor: activeDescriptor, isActive: true });
     }
+    if (activeDynamicKey && activeDynamicDescriptor && !map.has(activeDynamicKey)) {
+      map.set(activeDynamicKey, { descriptor: activeDynamicDescriptor, isActive: true });
+    }
     for (const scopeMap of scopes.values()) {
       for (const [k, desc] of scopeMap.entries()) {
         if (!map.has(k)) {
-          map.set(k, { descriptor: desc, isActive: k === activeKey });
+          map.set(k, { descriptor: desc, isActive: isActiveKey(k) });
         }
       }
     }
@@ -120,7 +129,7 @@ export function createStatsPoller({
       for (const [k, entry] of pendingPriorityLocal.entries()) {
         if (!entry?.descriptor) continue;
         ensureTarget(k, entry.descriptor);
-        batch.push({ key: k, descriptor: entry.descriptor, isActive: k === activeKey, priority: true, prioritySeq: entry.seq });
+        batch.push({ key: k, descriptor: entry.descriptor, isActive: isActiveKey(k), priority: true, prioritySeq: entry.seq });
         added.add(k);
         if (batch.length >= MAX_BATCH_SIZE) return batch;
       }
@@ -167,7 +176,7 @@ export function createStatsPoller({
         ? Array.from(pendingPriorityLocal.entries()).slice(0, MAX_BATCH_SIZE).map(([key, entry]) => ({
             key,
             descriptor: entry.descriptor,
-            isActive: key === activeKey,
+            isActive: isActiveKey(key),
             priority: true,
             prioritySeq: entry.seq,
           }))
@@ -246,7 +255,7 @@ export function createStatsPoller({
         matchedKeys.add(k);
         const existing = targets.get(k);
         if (!existing) continue;
-        const isActive = k === activeKey;
+        const isActive = isActiveKey(k);
         if (!isReported) {
           existing.lastLocalAt = at;
           existing.nextLocalAt = at + (isActive ? localActiveIntervalMs : localListIntervalMs);
@@ -301,7 +310,7 @@ export function createStatsPoller({
     for (const k of matchedKeys) {
       const target = targets.get(k);
       if (!target) continue;
-      const isActive = k === activeKey;
+      const isActive = isActiveKey(k);
       if (!isReported) {
         if (target.lastLocalAt < at) {
           target.lastLocalAt = at;
@@ -388,7 +397,7 @@ export function createStatsPoller({
       const batch = Array.from(pendingPriorityLocal.entries()).slice(0, MAX_BATCH_SIZE).map(([key, entry]) => ({
         key,
         descriptor: entry.descriptor,
-        isActive: key === activeKey,
+        isActive: isActiveKey(key),
         priority: true,
         prioritySeq: entry.seq,
       }));
@@ -410,6 +419,30 @@ export function createStatsPoller({
       const target = ensureTarget(nextKey, nextDesc);
       if (changed) {
         // Active track change allows immediate due-check against active interval
+        if (target.lastLocalAt + localActiveIntervalMs <= at) target.nextLocalAt = 0;
+        if (target.nextReportedAt <= at) target.nextReportedAt = Math.min(target.nextReportedAt, at);
+      }
+    }
+    pruneUnusedTargets();
+    if (changed && trigger && visible) {
+      return dispatchDue({ at });
+    }
+    return { local: [], reported: [] };
+  }
+
+  function setActiveDynamicTarget(source, { trigger = false, at = now() } = {}) {
+    const provider = String(source?.platform || source?.provider || '').trim();
+    const externalId = String(source?.external_track_id || source?.external_id || '').trim();
+    const valid = Boolean(provider && externalId && provider !== 'Local_Upload');
+    const candidateKey = valid ? `live:${provider}:${externalId}` : '';
+    const nextKey = candidateKey && candidateKey !== activeKey ? candidateKey : '';
+    const nextDesc = nextKey ? { provider, external_id: externalId } : null;
+    const changed = nextKey !== activeDynamicKey;
+    activeDynamicKey = nextKey;
+    activeDynamicDescriptor = nextDesc;
+    if (nextKey && nextDesc) {
+      const target = ensureTarget(nextKey, nextDesc);
+      if (changed) {
         if (target.lastLocalAt + localActiveIntervalMs <= at) target.nextLocalAt = 0;
         if (target.nextReportedAt <= at) target.nextReportedAt = Math.min(target.nextReportedAt, at);
       }
@@ -493,6 +526,8 @@ export function createStatsPoller({
   function clear() {
     activeKey = '';
     activeDescriptor = null;
+    activeDynamicKey = '';
+    activeDynamicDescriptor = null;
     scopes.clear();
     targets.clear();
     pendingPriorityLocal.clear();
@@ -508,6 +543,7 @@ export function createStatsPoller({
 
   return {
     setActiveTrack,
+    setActiveDynamicTarget,
     registerScope,
     setVisible,
     handleFocus,

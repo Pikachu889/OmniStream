@@ -19,6 +19,20 @@ export function formatDuration(seconds) {
   return `${mins}:${secs}`;
 }
 
+export function formatCatalogDuration(seconds, fallback = '') {
+  if (seconds === null || seconds === undefined || seconds === '') return fallback;
+  const numeric = Number(seconds);
+  if (!Number.isFinite(numeric) || numeric <= 0) return fallback;
+  return formatDuration(numeric);
+}
+
+export function formatCatalogMilliseconds(ms, fallback = '') {
+  if (ms === null || ms === undefined || ms === '') return fallback;
+  const numeric = Number(ms);
+  if (!Number.isFinite(numeric) || numeric <= 0) return fallback;
+  return formatDuration(Math.round(numeric / 1000));
+}
+
 export function formatLongDuration(seconds) {
   const total = Math.max(Math.round(Number(seconds) || 0), 0);
   if (total < 60) return 'under a minute';

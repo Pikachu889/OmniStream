@@ -247,22 +247,26 @@ test('Phase 22: App.jsx decouples source discovery from playback generation, wir
   assert.match(app, /onMilestonesUnlocked=\{captureMilestonesSafe\}/);
 });
 
-test('Phase 22: NowPlayingPanel and AudioPlayer never inject hardcoded providers and show loading/unavailable honesty', async () => {
+test('Phase 22: NowPlayingPanel owns source dropdown/diagnostics and neither player hardcodes providers', async () => {
   const [np, player] = await Promise.all([
     read('client/src/components/NowPlayingPanel.jsx'),
     read('client/src/components/AudioPlayer.jsx'),
   ]);
 
   for (const [name, src] of [['NowPlayingPanel', np], ['AudioPlayer', player]]) {
-    assert.match(src, /deriveSourceDropdownOptions/, `${name} must derive options from sourceDiscovery helper`);
     assert.doesNotMatch(src, /<option value="Spotify">Spotify<\/option>/, `${name} must not hardcode Spotify option`);
     assert.doesNotMatch(src, /<option value="YouTube">YouTube<\/option>/, `${name} must not hardcode YouTube option`);
     assert.doesNotMatch(src, /<option value="SoundCloud">SoundCloud<\/option>/, `${name} must not hardcode SoundCloud option`);
     assert.doesNotMatch(src, /\['Spotify',\s*'YouTube',\s*'SoundCloud'\]/, `${name} must not inject hardcoded provider lists`);
-    assert.match(src, /unavailablePreferred/, `${name} must surface unavailable preferred option disabled`);
-    assert.match(src, /Checking sources…/, `${name} must show restrained loading indication`);
-    assert.match(src, /Use Auto source/, `${name} must keep Auto source recovery`);
   }
+
+  // Inspector owns source selection & discovery diagnostics; dock does not duplicate #preferred-platform
+  assert.match(np, /deriveSourceDropdownOptions/, 'NowPlayingPanel must derive options from sourceDiscovery helper');
+  assert.match(np, /id="np-preferred-platform"/, 'NowPlayingPanel must own source selector');
+  assert.match(np, /unavailablePreferred/, 'NowPlayingPanel must surface unavailable preferred option disabled');
+  assert.match(np, /Checking sources…/, 'NowPlayingPanel must show restrained loading indication');
+  assert.match(np, /Use Auto source/, 'NowPlayingPanel must keep Auto source recovery');
+  assert.doesNotMatch(player, /id="preferred-platform"/, 'AudioPlayer dock must not duplicate source dropdown');
 
   assert.match(np, /onMilestonesUnlocked=\{onMilestonesUnlocked\}/);
   assert.match(np, /30-second previews/);

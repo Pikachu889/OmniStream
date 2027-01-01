@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { addUserArtistInterests, fetchArtistSuggestions, fetchArtists } from '../api';
 import TrackArtwork from './ui/TrackArtwork';
 import ProviderMark from './ui/ProviderMark';
-import { formatDuration } from '../lib/format';
+import { formatCatalogDuration } from '../lib/format';
 
 const GUEST_KEY = 'omnistream_guest_artist_choices_v1';
 const GUEST_DONE_KEY = 'omnistream_guest_artist_picker_done_v1';
@@ -234,7 +234,11 @@ export default function GuestArtistPicker({ auth, onPlayTrack, onCatalogSearch, 
                   <TrackArtwork src={track.cover_art_url} title={track.title} artists={track.artists} size={42} />
                   <button type="button" className="track-title-btn min-w-0 flex-1 text-left" onClick={() => onPlayTrack?.(track)}>
                     <span className="block truncate">{track.title}</span>
-                    <span className="field-hint block truncate">{track.artists} · {track.genre_name} · {formatDuration(track.duration_seconds)}</span>
+                    <span className="field-hint block truncate">
+                      {track.artists}
+                      {track.genre_name ? ` · ${track.genre_name}` : ''}
+                      {formatCatalogDuration(track.duration_seconds) ? ` · ${formatCatalogDuration(track.duration_seconds)}` : ''}
+                    </span>
                   </button>
                   <span className="flex gap-1" aria-label={`${track.available_sources} verified sources`}>
                     {String(track.verified_platforms || '').split(',').filter(Boolean).map((platform) => <ProviderMark key={platform} platform={platform} showLabel={false} />)}

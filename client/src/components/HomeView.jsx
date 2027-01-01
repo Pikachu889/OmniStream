@@ -13,7 +13,7 @@ import {
   SyncIcon,
   UploadIcon,
 } from './ui/Icons';
-import { formatCount, formatDuration, formatLongDuration, playlistTypeLabel } from '../lib/format';
+import { formatCatalogDuration, formatCount, formatLongDuration, playlistTypeLabel } from '../lib/format';
 import GuestArtistPicker from './GuestArtistPicker';
 import SuggestionShelf from './SuggestionShelf';
 
@@ -156,24 +156,6 @@ export default function HomeView({
           </div>
         </div>
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={onOpenUpload}
-            className="icon-btn"
-            aria-label="Upload audio"
-            title="Upload audio"
-          >
-            <UploadIcon width={16} height={16} />
-          </button>
-          <button
-            type="button"
-            onClick={onOpenSync}
-            className="icon-btn"
-            aria-label="Import or export playlists"
-            title="Sync"
-          >
-            <SyncIcon width={16} height={16} />
-          </button>
           {!auth?.user && (
             <button type="button" onClick={onOpenAuth} className="btn btn-primary btn-sm">
               Sign in
@@ -794,7 +776,7 @@ export default function HomeView({
                       <span className="text-muted">—</span>
                     )}
                   </div>
-                  <span className="track-time">{formatDuration(track.duration_seconds)}</span>
+                  <span className="track-time">{formatCatalogDuration(track.duration_seconds, '—')}</span>
 
                   <div className="flex items-center justify-end gap-0.5">
                     <LikeButton

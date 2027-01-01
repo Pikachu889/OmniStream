@@ -1,10 +1,8 @@
-import { useEffect, useRef } from 'react';
 import { providerLabel } from './ui/ProviderMark';
 import TrackArtwork from './ui/TrackArtwork';
 import LikeButton from './ui/LikeButton';
 import {
   ExpandIcon,
-  ExternalIcon,
   PanelRightIcon,
   QueueIcon,
   PauseIcon,
@@ -16,7 +14,8 @@ import {
   VolumeIcon,
 } from './ui/Icons';
 import { displayArtists, formatDuration } from '../lib/format';
-import { deriveSourceDropdownOptions } from '../lib/sourceDiscovery';
+import { resolveUnifiedPlaybackStatus } from '../lib/playbackStateMachine';
+import { useEffect, useRef, useState } from 'react';
 
 export default function AudioPlayer({
   track,
@@ -28,7 +27,6 @@ export default function AudioPlayer({
   localAudioSrc,
   localNotice,
   preferredPlatform,
-  sources = [],
   sourceDiscovery = null,
   onChangePlatform,
   onRetryPlayback,
@@ -36,7 +34,6 @@ export default function AudioPlayer({
   stageExpanded,
   onToggleRightPanel,
   onToggleExpand,
-  onOpenCredits,
   isPlaying,
   onTogglePlay,
   canGoPrev,
@@ -54,6 +51,9 @@ export default function AudioPlayer({
   onToggleMute,
   positionSeconds = 0,
   durationSeconds = 0,
+  canSeek = false,
+  seekReason = '',
+  onSeek,
   restoredPaused = false,
   observedState = 'idle',
   observedReason = '',
@@ -74,6 +74,27 @@ export default function AudioPlayer({
   const volumeStateRef = useRef({ effectiveVolume, supportsVolume, onVolumeChange });
   volumeStateRef.current = { effectiveVolume, supportsVolume, onVolumeChange };
 
+  // Transient local scrubber drag state: confirmed display position ONLY moves from adapter samples!
+  const [scrubValue, setScrubValue] = useState(null);
+  const isScrubbingRef = useRef(false);
+  const trackIdentityRef = useRef('');
+  const currentTrackIdentity = `${track?.master_track_id || track?.external_id || ''}|${platform}|${stream?.external_track_id || ''}`;
+
+  useEffect(() => {
+    if (trackIdentityRef.current !== currentTrackIdentity) {
+      trackIdentityRef.current = currentTrackIdentity;
+      isScrubbingRef.current = false;
+      setScrubValue(null);
+    }
+  }, [currentTrackIdentity]);
+
+  useEffect(() => {
+    if (!canSeek && isScrubbingRef.current) {
+      isScrubbingRef.current = false;
+      setScrubValue(null);
+    }
+  }, [canSeek]);
+
   useEffect(() => {
     const el = volumeWrapRef.current;
     if (!el || !supportsVolume || !onVolumeChange) return undefined;
@@ -88,86 +109,51 @@ export default function AudioPlayer({
     el.addEventListener('wheel', handleWheel, { passive: false });
     return () => el.removeEventListener('wheel', handleWheel);
   }, [supportsVolume, onVolumeChange]);
-  const openUrl =
-    stream?.canonical_url ||
-    (stream?.stream_uri?.startsWith('http') ? stream.stream_uri : null) ||
-    fallbackExhausted?.openUrl ||
-    null;
-  const openPlatform = platform || fallbackExhausted?.openPlatform || '';
+
   const artists = displayArtists(track?.artists);
-  const {
-    options: sourceOptions,
-    defaultPlatform,
-    unavailablePreferred,
-    unavailableProviders,
-  } = deriveSourceDropdownOptions({
-    discovery: sourceDiscovery,
-    fallbackSources: sources,
-    preferredPlatform,
-  });
   const isDiscoveringSources = sourceDiscovery?.status === 'loading';
   const sourceDiscoveryError = sourceDiscovery?.status === 'error'
     ? (sourceDiscovery.error || 'Could not check sources.')
     : '';
-  const unavailableNames = unavailableProviders
-    .map((entry) => providerLabel(entry.platform) || entry.platform.replace('_', ' '))
-    .join(', ');
+  const { text: statusText, tone: statusTone } = resolveUnifiedPlaybackStatus({
+    track,
+    stream,
+    loading,
+    fallbackLoading,
+    error,
+    fallbackExhausted,
+    localAudioSrc,
+    localNotice,
+    hasEmbed,
+    supportsVolume,
+    unexpectedMute,
+    observedState,
+    observedReason,
+    isPlaying,
+    restoredPaused,
+    preferredPlatform,
+    isDiscoveringSources,
+    sourceDiscoveryError,
+    platformLabel: platform ? providerLabel(platform) : '',
+  });
 
-  let statusText = 'Choose a track to start listening.';
-  let statusTone = '';
-  if (track) {
-    if (fallbackLoading) {
-      statusText = 'Finding alternate source…';
-    } else if (loading) {
-      statusText = 'Finding a source…';
-    } else if (fallbackExhausted) {
-      statusText = fallbackExhausted.message || 'No alternate playable source found.';
-      statusTone = 'is-error';
-    } else if (error) {
-      statusText = error;
-      statusTone = 'is-error';
-    } else if (!stream) {
-      statusText = 'No source resolved yet.';
-      statusTone = 'is-warn';
-    } else if (observedState === 'autoplay_blocked') {
-      statusText = 'Tap to play · browser blocked autoplay.';
-      statusTone = 'is-warn';
-    } else if (supportsVolume && unexpectedMute === true) {
-      statusText = `Muted unexpectedly · ${providerLabel(platform)}`;
-      statusTone = 'is-warn';
-    } else if (observedState === 'stalled' || observedState === 'recovering' || observedState === 'error') {
-      statusText = observedReason || 'Playback stalled.';
-      statusTone = 'is-warn';
-    } else if (isDiscoveringSources) {
-      statusText = `Checking sources… (${providerLabel(platform) || 'active'})`;
-    } else if (sourceDiscoveryError) {
-      statusText = sourceDiscoveryError;
-      statusTone = 'is-warn';
-    } else if (isLocal) {
-      statusText = localAudioSrc
-        ? (restoredPaused ? 'Session restored paused · press Play to resume.' : 'Your upload is ready in Now Playing.')
-        : localNotice || 'Preparing your upload…';
-      if (!localAudioSrc) statusTone = 'is-warn';
-    } else if (hasEmbed) {
-      if (observedState === 'buffering') {
-        statusText = `Buffering · ${providerLabel(platform)}`;
-      } else if (restoredPaused && !isPlaying) {
-        statusText = `Restored paused · ${providerLabel(platform)}`;
-      } else if (preferredPlatform) {
-        statusText = `Manual source · ${providerLabel(platform)}`;
-      } else if (stream.fallback_triggered) {
-        statusText = stream.fallback_from_platform
-          ? `Switched from ${providerLabel(stream.fallback_from_platform) || stream.fallback_from_platform} to ${providerLabel(platform) || platform}.`
-          : `Fallback source ready in ${providerLabel(platform)}.`;
-      } else {
-        statusText = observedState === 'playing'
-          ? `Playing in ${providerLabel(platform)}`
-          : `Ready in the ${providerLabel(platform)} player.`;
-      }
-    } else {
-      statusText = 'No in-room player for this source.';
-      statusTone = 'is-warn';
-    }
+  const safeDuration = Number.isFinite(Number(durationSeconds)) && Number(durationSeconds) > 0
+    ? Number(durationSeconds)
+    : 0;
+  const safePosition = Number.isFinite(Number(positionSeconds)) && Number(positionSeconds) >= 0
+    ? (safeDuration > 0 ? Math.min(Number(positionSeconds), safeDuration) : Number(positionSeconds))
+    : 0;
+  const interactiveSeek = Boolean(canSeek && safeDuration > 0 && typeof onSeek === 'function');
+  const displayPosition = isScrubbingRef.current && scrubValue != null ? scrubValue : safePosition;
+  const progressPct = safeDuration > 0 ? Math.min(100, Math.max(0, (displayPosition / safeDuration) * 100)) : 0;
+
+  function commitScrub(value) {
+    const num = Number(value);
+    isScrubbingRef.current = false;
+    setScrubValue(null);
+    if (!interactiveSeek || !Number.isFinite(num)) return;
+    const clamped = Math.min(Math.max(num, 0), safeDuration);
+    onSeek(clamped);
   }
 
   const repeatLabel =
@@ -215,9 +201,6 @@ export default function AudioPlayer({
             </div>
             <p className="dock-sub">
               {track ? artists : 'Search or select a track from your library.'}
-              {track && durationSeconds > 0
-                ? ` · ${formatDuration(positionSeconds)} / ${formatDuration(durationSeconds)}`
-                : ''}
             </p>
             <p className={`dock-status ${statusTone}`.trim()} aria-live="polite">
               {statusText}
@@ -234,129 +217,142 @@ export default function AudioPlayer({
           )}
         </div>
 
-        <div className="dock-transport">
-          {onToggleShuffle && (
-            <button
-              type="button"
-              onClick={onToggleShuffle}
-              aria-pressed={shuffle}
-              className="icon-btn icon-btn-sm dock-mode-btn"
-              aria-label={shuffle ? 'Disable shuffle' : 'Enable shuffle'}
-              title={shuffle ? 'Shuffle on' : 'Shuffle off'}
-            >
-              <ShuffleIcon />
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={onPrev}
-            disabled={!canGoPrev}
-            className="icon-btn icon-btn-sm"
-            aria-label="Previous track in queue"
-            title="Previous in queue"
-          >
-            <SkipBackIcon />
-          </button>
-
-          <button
-            type="button"
-            onClick={onTogglePlay}
-            disabled={!track}
-            className="icon-btn icon-btn-sm"
-            aria-label={isPlaying ? 'Pause playback' : 'Start playback'}
-            title={isPlaying ? 'Pause' : 'Play'}
-          >
-            {isPlaying ? <PauseIcon /> : <PlayIcon />}
-          </button>
-
-          <button
-            type="button"
-            onClick={onNext}
-            disabled={!canGoNext}
-            className="icon-btn icon-btn-sm"
-            aria-label="Next track in queue"
-            title="Next in queue"
-          >
-            <SkipForwardIcon />
-          </button>
-
-          {onCycleRepeat && (
-            <button
-              type="button"
-              onClick={onCycleRepeat}
-              aria-pressed={repeatMode !== 'off'}
-              className="icon-btn icon-btn-sm dock-mode-btn"
-              aria-label={repeatLabel}
-              title={repeatLabel}
-            >
-              <RepeatIcon mode={repeatMode} />
-            </button>
-          )}
-
-          <label htmlFor="preferred-platform" className="visually-hidden">
-            Preferred source
-          </label>
-          <select
-            id="preferred-platform"
-            value={preferredPlatform}
-            onChange={(event) => onChangePlatform(event.target.value)}
-            className="field dock-source-select"
-            disabled={!track}
-            aria-busy={isDiscoveringSources || undefined}
-            title={
-              isDiscoveringSources
-                ? 'Checking available sources…'
-                : unavailableNames
-                  ? `Unavailable: ${unavailableNames}`
-                  : undefined
-            }
-          >
-            <option value="">
-              {defaultPlatform
-                ? `Auto source (${providerLabel(defaultPlatform) || defaultPlatform})`
-                : 'Auto source'}
-            </option>
-            {sourceOptions.map((source) => (
-              <option key={source.platform} value={source.platform}>
-                {providerLabel(source.platform) || source.platform.replace('_', ' ')}
-              </option>
-            ))}
-            {unavailablePreferred && (
-              <option value={preferredPlatform} disabled>
-                {providerLabel(preferredPlatform) || preferredPlatform.replace('_', ' ')} · unavailable
-              </option>
+        <div className="dock-center-col">
+          <div className="dock-transport">
+            {onToggleShuffle && (
+              <button
+                type="button"
+                onClick={onToggleShuffle}
+                aria-pressed={shuffle}
+                className="icon-btn icon-btn-sm dock-mode-btn"
+                aria-label={shuffle ? 'Disable shuffle' : 'Enable shuffle'}
+                title={shuffle ? 'Shuffle on' : 'Shuffle off'}
+              >
+                <ShuffleIcon />
+              </button>
             )}
-          </select>
 
-          <button
-            type="button"
-            onClick={() => onToggleRightPanel('now-playing')}
-            className="icon-btn icon-btn-sm md:hidden"
-            aria-label="Open Now Playing and Queue"
-            title="Now Playing"
-          >
-            <PanelRightIcon width={15} height={15} />
-          </button>
-
-          {(fallbackExhausted || error) && onRetryPlayback && (
             <button
               type="button"
-              onClick={onRetryPlayback}
-              className="btn btn-secondary btn-sm"
+              onClick={onPrev}
+              disabled={!canGoPrev}
+              className="icon-btn icon-btn-sm"
+              aria-label="Previous track in queue"
+              title="Previous in queue"
             >
-              Retry
+              <SkipBackIcon />
             </button>
-          )}
 
-          {(error || unavailablePreferred) && preferredPlatform && (
             <button
               type="button"
-              onClick={() => onChangePlatform('')}
-              className="btn btn-secondary btn-sm"
+              onClick={onTogglePlay}
+              disabled={!track}
+              className="icon-btn icon-btn-sm dock-play-btn"
+              aria-label={isPlaying ? 'Pause playback' : 'Start playback'}
+              title={isPlaying ? 'Pause' : 'Play'}
             >
-              Use Auto source
+              {isPlaying ? <PauseIcon /> : <PlayIcon />}
             </button>
+
+            <button
+              type="button"
+              onClick={onNext}
+              disabled={!canGoNext}
+              className="icon-btn icon-btn-sm"
+              aria-label="Next track in queue"
+              title="Next in queue"
+            >
+              <SkipForwardIcon />
+            </button>
+
+            {onCycleRepeat && (
+              <button
+                type="button"
+                onClick={onCycleRepeat}
+                aria-pressed={repeatMode !== 'off'}
+                className="icon-btn icon-btn-sm dock-mode-btn"
+                aria-label={repeatLabel}
+                title={repeatLabel}
+              >
+                <RepeatIcon mode={repeatMode} />
+              </button>
+            )}
+
+            {(fallbackExhausted || error) && onRetryPlayback && (
+              <button
+                type="button"
+                onClick={onRetryPlayback}
+                className="btn btn-secondary btn-sm"
+              >
+                Retry
+              </button>
+            )}
+
+            {error && preferredPlatform && onChangePlatform && (
+              <button
+                type="button"
+                onClick={() => onChangePlatform('')}
+                className="btn btn-secondary btn-sm"
+              >
+                Use Auto source
+              </button>
+            )}
+          </div>
+
+          {track && (
+            <div className="dock-progress-row">
+              <span className="dock-time tabular" aria-label="Elapsed time">
+                {formatDuration(displayPosition)}
+              </span>
+              {interactiveSeek ? (
+                <input
+                  type="range"
+                  className="dock-seek-slider"
+                  min={0}
+                  max={safeDuration}
+                  step={0.5}
+                  value={displayPosition}
+                  aria-label="Seek playback position"
+                  aria-valuetext={`${formatDuration(displayPosition)} of ${formatDuration(safeDuration)}`}
+                  onPointerDown={() => { isScrubbingRef.current = true; }}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (isScrubbingRef.current) {
+                      setScrubValue(val);
+                    } else {
+                      commitScrub(val);
+                    }
+                  }}
+                  onPointerUp={(e) => commitScrub(e.currentTarget.value)}
+                  onPointerCancel={() => {
+                    isScrubbingRef.current = false;
+                    setScrubValue(null);
+                  }}
+                  onBlur={() => {
+                    if (isScrubbingRef.current) {
+                      isScrubbingRef.current = false;
+                      setScrubValue(null);
+                    }
+                  }}
+                />
+              ) : (
+                <div
+                  className="dock-progress-readonly"
+                  role={safeDuration > 0 ? 'progressbar' : undefined}
+                  aria-label={seekReason || 'Playback progress (read-only)'}
+                  aria-valuemin={safeDuration > 0 ? 0 : undefined}
+                  aria-valuemax={safeDuration > 0 ? Math.round(safeDuration) : undefined}
+                  aria-valuenow={safeDuration > 0 ? Math.round(safePosition) : undefined}
+                  aria-valuetext={safeDuration > 0 ? `${formatDuration(safePosition)} of ${formatDuration(safeDuration)}` : undefined}
+                  title={seekReason || (safeDuration > 0 ? 'Seeking unavailable for this source state' : 'Duration unknown')}
+                >
+                  <span className="dock-progress-fill" style={{ width: `${progressPct}%` }} />
+                </div>
+              )}
+              <span className="dock-time tabular" aria-label="Track duration">
+                {safeDuration > 0 ? formatDuration(safeDuration) : '—'}
+              </span>
+            </div>
           )}
         </div>
 
@@ -395,58 +391,12 @@ export default function AudioPlayer({
             </span>
           )}
 
-          {openUrl && (
-            <a
-              href={openUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="btn btn-secondary btn-sm"
-              aria-label={`Open this track on ${providerLabel(openPlatform) || 'the provider'}`}
-            >
-              <span className="dock-open-label">Open</span>
-              <ExternalIcon />
-            </a>
-          )}
-
-          {track && onOpenCredits && (
-            <button
-              type="button"
-              onClick={() => onOpenCredits(track)}
-              className="btn btn-ghost btn-sm"
-              aria-label={`Song credits for ${track.title}`}
-              title="Song credits"
-            >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="9" />
-                <path d="M12 11v5M12 8h.01" />
-              </svg>
-              <span className="dock-open-label">Credits</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => onToggleRightPanel('lyrics')}
-            aria-pressed={rightPanelMode === 'lyrics'}
-            aria-controls="now-playing-panel"
-            className="btn btn-ghost btn-sm"
-            aria-label="Toggle Lyrics panel"
-            title="Lyrics"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M4 6h16M4 11h12M4 16h9" />
-              <circle cx="18" cy="16" r="2.2" />
-              <path d="M20.2 16V9" />
-            </svg>
-            <span className="dock-open-label">Lyrics</span>
-          </button>
-
           <button
             type="button"
             onClick={() => onToggleRightPanel('now-playing')}
             aria-pressed={rightPanelMode === 'now-playing'}
             aria-controls="now-playing-panel"
-            className="icon-btn"
+            className="icon-btn dock-panel-btn"
             aria-label="Toggle Now Playing panel"
             title="Now Playing"
           >
@@ -458,7 +408,7 @@ export default function AudioPlayer({
             onClick={() => onToggleRightPanel('queue')}
             aria-pressed={rightPanelMode === 'queue'}
             aria-controls="now-playing-panel"
-            className="btn btn-ghost btn-sm"
+            className="btn btn-ghost btn-sm dock-queue-btn"
             aria-label={`Toggle Queue (${queueCount})`}
             title="Queue"
           >
@@ -471,7 +421,7 @@ export default function AudioPlayer({
               type="button"
               onClick={onToggleExpand}
               aria-pressed={stageExpanded}
-              className="icon-btn"
+              className="icon-btn dock-expand-btn"
               aria-label={stageExpanded ? 'Collapse theater stage' : 'Expand theater stage'}
               title={stageExpanded ? 'Collapse stage' : 'Expand stage'}
             >

@@ -93,7 +93,16 @@ function loadSoundCloudWidgetApi() {
   return soundCloudApiPromise;
 }
 
-function LocalAudio({
+function isCommandFenceMatch(currentFence, commandFence) {
+  if (!currentFence || !commandFence) return false;
+  return (
+    String(commandFence.playbackIdentity || '') === String(currentFence.playbackIdentity || '') &&
+    (Number(commandFence.sourceGeneration) || 0) === (Number(currentFence.sourceGeneration) || 0) &&
+    (Number(commandFence.ownerEpoch) || 0) === (Number(currentFence.ownerEpoch) || 0)
+  );
+}
+
+const LocalAudio = forwardRef(function LocalAudio({
   src,
   isPlaying,
   volume = 1,
@@ -111,7 +120,8 @@ function LocalAudio({
   onProgress,
   onStatusChange,
   onMuteState,
-}) {
+  onSeekCapabilityChange,
+}, ref) {
   const audioRef = useRef(null);
   const seekAppliedRef = useRef(false);
   const endedRef = useRef(false);
@@ -126,6 +136,7 @@ function LocalAudio({
     onSeekApplied,
     onStatusChange,
     onMuteState,
+    onSeekCapabilityChange,
     fence,
   });
   handlersRef.current = {
@@ -136,8 +147,40 @@ function LocalAudio({
     onSeekApplied,
     onStatusChange,
     onMuteState,
+    onSeekCapabilityChange,
     fence,
   };
+
+  function emitSeekCapability(canSeek, durationSeconds = 0, reason = '') {
+    handlersRef.current.onSeekCapabilityChange?.({
+      canSeek: Boolean(canSeek && durationSeconds > 0),
+      platform: 'Local_Upload',
+      isPreview: false,
+      durationSeconds: Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : 0,
+      reason: canSeek ? '' : reason,
+      fence: handlersRef.current.fence,
+    });
+  }
+
+  useImperativeHandle(ref, () => ({
+    seekTo(targetSeconds, commandFence) {
+      const f = handlersRef.current.fence;
+      if (!isCommandFenceMatch(f, commandFence)) return false;
+      const audio = audioRef.current;
+      if (!audio || !readyRef.current || audio.readyState < 1) return false;
+      const dur = Number(audio.duration);
+      if (!Number.isFinite(dur) || dur <= 0) return false;
+      const target = Number(targetSeconds);
+      if (!Number.isFinite(target)) return false;
+      const clamped = Math.min(Math.max(target, 0), dur);
+      try {
+        audio.currentTime = clamped;
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  }), []);
 
   useEffect(() => {
     if (!stopSignal) return;
@@ -150,6 +193,7 @@ function LocalAudio({
     seekAppliedRef.current = false;
     endedRef.current = false;
     readyRef.current = false;
+    emitSeekCapability(false, 0, 'Audio is loading…');
   }, [src, fence.sourceGeneration]);
 
   useEffect(() => {
@@ -215,6 +259,8 @@ function LocalAudio({
     if (!audio) return;
     const f = handlersRef.current.fence;
     readyRef.current = true;
+    const loadedDur = Number(audio.duration);
+    emitSeekCapability(audio.readyState >= 1 && Number.isFinite(loadedDur) && loadedDur > 0, loadedDur, 'Duration unknown.');
     handlersRef.current.onStatusChange?.('ready', f);
     if (!seekAppliedRef.current && Number.isFinite(initialSeekSeconds) && initialSeekSeconds > 0) {
       const dur = Number(audio.duration);
@@ -311,6 +357,8 @@ function LocalAudio({
         onLoadedMetadata={handleLoadedMetadata}
         onCanPlay={() => {
           readyRef.current = true;
+          const dur = Number(audioRef.current?.duration);
+          emitSeekCapability(Number.isFinite(dur) && dur > 0, dur, 'Duration unknown.');
           handlersRef.current.onStatusChange?.('ready', handlersRef.current.fence);
         }}
         onWaiting={() => handlersRef.current.onStatusChange?.('buffering', handlersRef.current.fence)}
@@ -344,12 +392,12 @@ function LocalAudio({
       </audio>
     </div>
   );
-}
+});
 
 const YOUTUBE_ERROR_CODES = new Set([2, 5, 100, 101, 150]);
 const SPOTIFY_READY_TIMEOUT_MS = 12000;
 
-function YouTubePlayer({
+const YouTubePlayer = forwardRef(function YouTubePlayer({
   track,
   stream,
   isPlaying,
@@ -368,7 +416,8 @@ function YouTubePlayer({
   onProgress,
   onStatusChange,
   onMuteState,
-}) {
+  onSeekCapabilityChange,
+}, ref) {
   const title = track?.title || 'Selected track';
   const targetRef = useRef(null);
   const playerRef = useRef(null);
@@ -394,9 +443,12 @@ function YouTubePlayer({
     onSeekApplied,
     onStatusChange,
     onMuteState,
+    onSeekCapabilityChange,
     fence,
   });
   const [apiFailed, setApiFailed] = useState(false);
+  const seekConfirmTimerRef = useRef(0);
+  const lastCapDurRef = useRef(0);
   const videoId = stream.external_track_id || track?.external_id;
   const fallbackSrc = `${stream.embed_url}${stream.embed_url.includes('?') ? '&' : '?'}enablejsapi=1&autoplay=${isPlaying ? 1 : 0}&origin=${encodeURIComponent(window.location.origin)}`;
 
@@ -412,8 +464,67 @@ function YouTubePlayer({
     onSeekApplied,
     onStatusChange,
     onMuteState,
+    onSeekCapabilityChange,
     fence,
   };
+
+  function emitYouTubeCapability(canSeek, durationSeconds = 0, reason = '') {
+    lastCapDurRef.current = durationSeconds > 0 ? durationSeconds : 0;
+    handlersRef.current.onSeekCapabilityChange?.({
+      canSeek: Boolean(canSeek && durationSeconds > 0),
+      platform: 'YouTube',
+      isPreview: false,
+      durationSeconds: lastCapDurRef.current,
+      reason: canSeek ? '' : reason,
+      fence: handlersRef.current.fence,
+    });
+  }
+
+  useImperativeHandle(ref, () => ({
+    seekTo(targetSeconds, commandFence) {
+      const f = handlersRef.current.fence;
+      if (!isCommandFenceMatch(f, commandFence)) return false;
+      const player = playerRef.current;
+      if (!player || !readyRef.current) return false;
+      let dur = 0;
+      try { dur = Number(player.getDuration?.()) || 0; } catch { dur = 0; }
+      if (!Number.isFinite(dur) || dur <= 0) return false;
+      const target = Number(targetSeconds);
+      if (!Number.isFinite(target)) return false;
+      const clamped = Math.min(Math.max(target, 0), dur);
+      try {
+        player.seekTo?.(clamped, true);
+        if (seekConfirmTimerRef.current) window.clearTimeout(seekConfirmTimerRef.current);
+        const capturedFence = f;
+        seekConfirmTimerRef.current = window.setTimeout(() => {
+          if (!playerRef.current || !isCommandFenceMatch(handlersRef.current.fence, capturedFence)) return;
+          try {
+            const confirmedPos = Number(playerRef.current.getCurrentTime?.());
+            const confirmedDur = Number(playerRef.current.getDuration?.()) || dur;
+            if (Number.isFinite(confirmedPos) && confirmedPos >= 0) {
+              handlersRef.current.onProgress?.({
+                positionSeconds: confirmedPos,
+                durationSeconds: confirmedDur,
+                playbackIdentity: capturedFence.playbackIdentity,
+                sourceGeneration: capturedFence.sourceGeneration,
+                ownerEpoch: capturedFence.ownerEpoch,
+                fence: capturedFence,
+                adapter: 'youtube_iframe',
+                platform: 'YouTube',
+                adapterReady: readyRef.current,
+                adapterPlaying: false,
+                seekAck: true,
+                isPreview: false,
+              });
+            }
+          } catch {}
+        }, 120);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  }), []);
 
   function stopProgressPolling() {
     if (progressTimerRef.current) {
@@ -523,6 +634,12 @@ function YouTubePlayer({
                 // Ignore volume error
               }
               handlersRef.current.onStatusChange?.('ready', f);
+              try {
+                const readyDur = Number(target.getDuration?.()) || 0;
+                emitYouTubeCapability(readyDur > 0, readyDur, 'Duration unknown.');
+              } catch {
+                emitYouTubeCapability(false, 0, 'Duration unknown.');
+              }
               if (!seekAppliedRef.current && Number.isFinite(initialSeekRef.current) && initialSeekRef.current > 0) {
                 try {
                   target.seekTo?.(initialSeekRef.current, true);
@@ -562,6 +679,12 @@ function YouTubePlayer({
                 endedRef.current = false;
                 hasStartedRef.current = true;
                 readyRef.current = true;
+                try {
+                  const playingDur = Number(playerRef.current?.getDuration?.()) || 0;
+                  if (playingDur > 0 && playingDur !== lastCapDurRef.current) {
+                    emitYouTubeCapability(true, playingDur, '');
+                  }
+                } catch {}
                 startProgressPolling(() => cancelled);
                 handlersRef.current.onStatusChange?.('playing', f);
                 handlersRef.current.onPlaybackStateChange?.(true, f.playbackIdentity, f.sourceGeneration, f);
@@ -613,6 +736,7 @@ function YouTubePlayer({
     return () => {
       cancelled = true;
       clearPlayTimers();
+      if (seekConfirmTimerRef.current) window.clearTimeout(seekConfirmTimerRef.current);
       stopProgressPolling();
       playerRef.current?.destroy?.();
       playerRef.current = null;
@@ -698,9 +822,9 @@ function YouTubePlayer({
       </p>
     </>
   );
-}
+});
 
-function SpotifyPlayer({
+const SpotifyPlayer = forwardRef(function SpotifyPlayer({
   track,
   stream,
   isPlaying,
@@ -714,7 +838,8 @@ function SpotifyPlayer({
   onProgress,
   onStatusChange,
   onRetryPlayback,
-}) {
+  onSeekCapabilityChange,
+}, ref) {
   const title = track?.title || 'Selected track';
   const targetRef = useRef(null);
   const controllerRef = useRef(null);
@@ -727,9 +852,13 @@ function SpotifyPlayer({
     onEmbedFailure,
     onProgress,
     onStatusChange,
+    onSeekCapabilityChange,
     fence,
   });
   const trackKnownDurationRef = useRef(0);
+  const lastDurationSecondsRef = useRef(0);
+  const isPreviewRef = useRef(false);
+  const pendingSeekFenceRef = useRef(null);
   const lastPositionRef = useRef(0);
   const lastPlayingUpdateAtRef = useRef(0);
   const endedRef = useRef(false);
@@ -758,8 +887,61 @@ function SpotifyPlayer({
     onEmbedFailure,
     onProgress,
     onStatusChange,
+    onSeekCapabilityChange,
     fence,
   };
+
+  function emitSpotifyCapability(durationSeconds = lastDurationSecondsRef.current, isPreview = isPreviewRef.current) {
+    const canCallSeek = Boolean(
+      isReadyRef.current &&
+      typeof controllerRef.current?.seek === 'function' &&
+      !isPreview &&
+      durationSeconds > 0
+    );
+    const reason = isPreview
+      ? 'Preview clips cannot be scrubbed.'
+      : typeof controllerRef.current?.seek !== 'function'
+        ? 'Seeking unavailable in Spotify embed.'
+        : durationSeconds <= 0
+          ? 'Duration unknown.'
+          : '';
+    handlersRef.current.onSeekCapabilityChange?.({
+      canSeek: canCallSeek,
+      platform: 'Spotify',
+      isPreview: Boolean(isPreview),
+      durationSeconds: durationSeconds > 0 ? durationSeconds : 0,
+      reason,
+      fence: handlersRef.current.fence,
+    });
+  }
+
+  useImperativeHandle(ref, () => ({
+    seekTo(targetSeconds, commandFence) {
+      const f = handlersRef.current.fence;
+      if (!isCommandFenceMatch(f, commandFence)) return false;
+      const controller = controllerRef.current;
+      if (
+        !isReadyRef.current ||
+        !controller ||
+        typeof controller.seek !== 'function' ||
+        isPreviewRef.current ||
+        lastDurationSecondsRef.current <= 0
+      ) {
+        return false;
+      }
+      const target = Number(targetSeconds);
+      if (!Number.isFinite(target)) return false;
+      const clamped = Math.min(Math.max(target, 0), lastDurationSecondsRef.current);
+      try {
+        pendingSeekFenceRef.current = f;
+        controller.seek(Math.floor(clamped));
+        return true;
+      } catch {
+        pendingSeekFenceRef.current = null;
+        return false;
+      }
+    },
+  }), []);
 
   function clearKickTimers() {
     kickTimersRef.current.forEach((id) => window.clearTimeout(id));
@@ -918,6 +1100,27 @@ function SpotifyPlayer({
               const durationSeconds = duration > 0 ? duration / 1000 : 0;
               const knownFull = trackKnownDurationRef.current;
               const isPreview = durationSeconds > 0 && durationSeconds <= 31 && knownFull > 45;
+              const capChanged = durationSeconds !== lastDurationSecondsRef.current || isPreview !== isPreviewRef.current;
+              lastDurationSecondsRef.current = durationSeconds;
+              isPreviewRef.current = isPreview;
+              if (capChanged) emitSpotifyCapability(durationSeconds, isPreview);
+
+              if (pendingSeekFenceRef.current && isCommandFenceMatch(f, pendingSeekFenceRef.current)) {
+                pendingSeekFenceRef.current = null;
+                handlersRef.current.onProgress?.({
+                  positionSeconds: position / 1000,
+                  durationSeconds,
+                  playbackIdentity: f.playbackIdentity,
+                  sourceGeneration: f.sourceGeneration,
+                  ownerEpoch: f.ownerEpoch,
+                  fence: f,
+                  adapter: 'spotify_iframe',
+                  adapterReady: isReadyRef.current,
+                  adapterPlaying: false,
+                  seekAck: true,
+                  isPreview,
+                });
+              }
               const nowMs = Date.now();
               const atEnd = paused === true
                 && lastPlayingUpdateAtRef.current > 0
@@ -995,6 +1198,7 @@ function SpotifyPlayer({
               kickCountRef.current = 0;
               lastKickAtRef.current = 0;
               handlersRef.current.onStatusChange?.('ready', handlersRef.current.fence);
+              emitSpotifyCapability(lastDurationSecondsRef.current, isPreviewRef.current);
               syncToDesiredTrack();
               if (isPlayingRef.current && !awaitingUriRef.current) kickPlay();
             });
@@ -1035,6 +1239,7 @@ function SpotifyPlayer({
       endedRef.current = false;
       hasStartedRef.current = false;
       isReadyRef.current = false;
+      pendingSeekFenceRef.current = null;
     };
   }, []);
 
@@ -1131,9 +1336,9 @@ function SpotifyPlayer({
       )}
     </div>
   );
-}
+});
 
-function SoundCloudPlayer({
+const SoundCloudPlayer = forwardRef(function SoundCloudPlayer({
   track,
   stream,
   isPlaying,
@@ -1152,7 +1357,8 @@ function SoundCloudPlayer({
   onProgress,
   onStatusChange,
   onMuteState,
-}) {
+  onSeekCapabilityChange,
+}, ref) {
   const iframeRef = useRef(null);
   const widgetRef = useRef(null);
   const readyRef = useRef(false);
@@ -1176,6 +1382,7 @@ function SoundCloudPlayer({
     onSeekApplied,
     onStatusChange,
     onMuteState,
+    onSeekCapabilityChange,
     fence,
   });
   const [apiFailed, setApiFailed] = useState(false);
@@ -1191,8 +1398,64 @@ function SoundCloudPlayer({
     onSeekApplied,
     onStatusChange,
     onMuteState,
+    onSeekCapabilityChange,
     fence,
   };
+
+  function emitSoundCloudCapability(canSeek, durationMs = durationMsRef.current, reason = '') {
+    const durSec = durationMs > 0 ? durationMs / 1000 : 0;
+    handlersRef.current.onSeekCapabilityChange?.({
+      canSeek: Boolean(canSeek && durSec > 0),
+      platform: 'SoundCloud',
+      isPreview: false,
+      durationSeconds: durSec,
+      reason: canSeek ? '' : reason,
+      fence: handlersRef.current.fence,
+    });
+  }
+
+  useImperativeHandle(ref, () => ({
+    seekTo(targetSeconds, commandFence) {
+      const f = handlersRef.current.fence;
+      if (!isCommandFenceMatch(f, commandFence)) return false;
+      const widget = widgetRef.current;
+      if (!widget || !readyRef.current || durationMsRef.current <= 0) return false;
+      const target = Number(targetSeconds);
+      if (!Number.isFinite(target)) return false;
+      const clampedMs = Math.min(Math.max(target * 1000, 0), durationMsRef.current);
+      try {
+        widget.seekTo?.(clampedMs);
+        const capturedFence = f;
+        window.setTimeout(() => {
+          if (!widgetRef.current || !isCommandFenceMatch(handlersRef.current.fence, capturedFence)) return;
+          try {
+            widgetRef.current.getPosition?.((posMs) => {
+              if (!isCommandFenceMatch(handlersRef.current.fence, capturedFence)) return;
+              if (Number.isFinite(posMs) && posMs >= 0) {
+                handlersRef.current.onProgress?.({
+                  positionSeconds: posMs / 1000,
+                  durationSeconds: durationMsRef.current > 0 ? durationMsRef.current / 1000 : 0,
+                  playbackIdentity: capturedFence.playbackIdentity,
+                  sourceGeneration: capturedFence.sourceGeneration,
+                  ownerEpoch: capturedFence.ownerEpoch,
+                  fence: capturedFence,
+                  adapter: 'soundcloud_widget',
+                  platform: 'SoundCloud',
+                  adapterReady: readyRef.current,
+                  adapterPlaying: false,
+                  seekAck: true,
+                  isPreview: false,
+                });
+              }
+            });
+          } catch {}
+        }, 120);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  }), []);
 
   function reportSoundCloudFailure(message) {
     if (reportedFailureRef.current) return;
@@ -1236,12 +1499,37 @@ function SoundCloudPlayer({
           }
           try {
             widget.getDuration?.((ms) => {
-              if (!cancelled && Number.isFinite(ms) && ms > 0) durationMsRef.current = ms;
+              if (!cancelled && Number.isFinite(ms) && ms > 0) {
+                durationMsRef.current = ms;
+                emitSoundCloudCapability(true, ms, '');
+              }
             });
           } catch {
             // Ignore duration error
           }
           handlersRef.current.onStatusChange?.('ready', f);
+          if (SC.Widget.Events.SEEK) {
+            widget.bind(SC.Widget.Events.SEEK, (event) => {
+              if (cancelled) return;
+              const cf = handlersRef.current.fence;
+              const posMs = Number(event?.currentPosition);
+              if (!Number.isFinite(posMs) || posMs < 0) return;
+              handlersRef.current.onProgress?.({
+                positionSeconds: posMs / 1000,
+                durationSeconds: durationMsRef.current > 0 ? durationMsRef.current / 1000 : 0,
+                playbackIdentity: cf.playbackIdentity,
+                sourceGeneration: cf.sourceGeneration,
+                ownerEpoch: cf.ownerEpoch,
+                fence: cf,
+                adapter: 'soundcloud_widget',
+                platform: 'SoundCloud',
+                adapterReady: readyRef.current,
+                adapterPlaying: false,
+                seekAck: true,
+                isPreview: false,
+              });
+            });
+          }
           if (!seekAppliedRef.current && Number.isFinite(initialSeekRef.current) && initialSeekRef.current > 0) {
             try {
               widget.seekTo?.(initialSeekRef.current * 1000);
@@ -1414,7 +1702,7 @@ function SoundCloudPlayer({
       {apiFailed && <span className="visually-hidden">SoundCloud transport controls are unavailable.</span>}
     </div>
   );
-}
+});
 
 function deriveAdapterStableKey(track, stream, retryGeneration = 0) {
   const platform = stream?.platform || '';
@@ -1501,6 +1789,7 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
   onMuteState,
   onStallTick,
   onUnmute,
+  onSeekCapabilityChange,
 }, ref) {
   const [stopSignal, setStopSignal] = useState(0);
   const [resyncToken, setResyncToken] = useState(0);
@@ -1508,11 +1797,35 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
   const [anchorRect, setAnchorRect] = useState(null);
   const hostContainerRef = useRef(null);
   const retainedMediaRef = useRef(null);
+  const activeAdapterRef = useRef(null);
 
   const fence = useMemo(
     () => createAdapterFence({ playbackIdentity, sourceGeneration, ownerEpoch }),
     [playbackIdentity, sourceGeneration, ownerEpoch]
   );
+
+  // Reset seek capability whenever track, stream, or fence changes
+  useEffect(() => {
+    if (!track || !stream || error || fallbackExhausted) {
+      onSeekCapabilityChange?.({
+        canSeek: false,
+        platform: stream?.platform || '',
+        isPreview: false,
+        durationSeconds: 0,
+        reason: error || 'No seekable source ready.',
+        fence,
+      });
+      return;
+    }
+    onSeekCapabilityChange?.({
+      canSeek: false,
+      platform: stream.platform || '',
+      isPreview: false,
+      durationSeconds: 0,
+      reason: 'Waiting for player to finish loading…',
+      fence,
+    });
+  }, [track, stream?.platform, stream?.external_track_id, error, fallbackExhausted, fence, onSeekCapabilityChange]);
 
   // Stall watchdog: only triggers when play intent is active and no error/end/autoplay block
   useEffect(() => {
@@ -1580,7 +1893,13 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
     syncVolume() {
       setVolumeSyncToken((n) => n + 1);
     },
-  }), []);
+    seekTo(targetSeconds, commandFence) {
+      if (!isCommandFenceMatch(fence, commandFence)) return false;
+      const adapter = activeAdapterRef.current;
+      if (!adapter || typeof adapter.seekTo !== 'function') return false;
+      return adapter.seekTo(targetSeconds, commandFence);
+    },
+  }), [fence]);
 
   const currentKey = deriveAdapterStableKey(track, stream, retryGeneration);
   const mediaScope = `${sourceGeneration}:${retryGeneration}`;
@@ -1661,6 +1980,7 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
       <div className="persistent-media-layer">
         {track && mediaStream && isLocal && mediaAudioSrc && (
           <LocalAudio
+            ref={activeAdapterRef}
             key={stableAdapterKey}
             src={mediaAudioSrc}
             isPlaying={isPlaying}
@@ -1679,11 +1999,13 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
             onProgress={onProgress}
             onStatusChange={onStatusChange}
             onMuteState={onMuteState}
+            onSeekCapabilityChange={onSeekCapabilityChange}
           />
         )}
 
         {track && mediaStream && !isLocal && hasEmbed && platform === 'YouTube' && (
           <YouTubePlayer
+            ref={activeAdapterRef}
             key={stableAdapterKey}
             track={track}
             stream={mediaStream}
@@ -1703,11 +2025,13 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
             onProgress={onProgress}
             onStatusChange={onStatusChange}
             onMuteState={onMuteState}
+            onSeekCapabilityChange={onSeekCapabilityChange}
           />
         )}
 
         {track && mediaStream && !isLocal && hasEmbed && platform === 'Spotify' && (
           <SpotifyPlayer
+            ref={activeAdapterRef}
             key={stableAdapterKey}
             track={track}
             stream={mediaStream}
@@ -1722,11 +2046,13 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
             onProgress={onProgress}
             onStatusChange={onStatusChange}
             onRetryPlayback={onRetryPlayback}
+            onSeekCapabilityChange={onSeekCapabilityChange}
           />
         )}
 
         {track && mediaStream && !isLocal && hasEmbed && platform === 'SoundCloud' && (
           <SoundCloudPlayer
+            ref={activeAdapterRef}
             key={stableAdapterKey}
             track={track}
             stream={mediaStream}
@@ -1746,6 +2072,7 @@ const PersistentPlayerHost = forwardRef(function PersistentPlayerHost({
             onProgress={onProgress}
             onStatusChange={onStatusChange}
             onMuteState={onMuteState}
+            onSeekCapabilityChange={onSeekCapabilityChange}
           />
         )}
       </div>

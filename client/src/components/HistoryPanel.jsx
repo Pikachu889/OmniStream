@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { fetchListeningHistory } from '../api';
 import Dialog from './ui/Dialog';
 import TrackArtwork from './ui/TrackArtwork';
+import { CloseIcon } from './ui/Icons';
 import { formatCount, formatDuration } from '../lib/format';
 import ProviderMark from './ui/ProviderMark';
 
@@ -34,7 +35,9 @@ export default function HistoryPanel({ open, onClose, token, onPlayTrack, onOpen
           <p className="dialog-kicker">OmniStream activity</p>
           <h2 id="history-dialog-title" className="dialog-title">Recently played</h2>
         </div>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>Close</button>
+        <button type="button" className="icon-btn" onClick={onClose} aria-label="Close recently played dialog">
+          <CloseIcon />
+        </button>
       </div>
       <div className="dialog-body">
         <p className="field-hint">This list shows OmniStream app plays. Listen stats includes imported plays and identifies which sources report listening duration.</p>

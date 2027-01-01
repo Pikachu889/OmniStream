@@ -8,13 +8,14 @@
   --color-line-strong: rgba(255, 255, 255, 0.16);
   --color-paper: #ffffff;
   --color-secondary: #b3b7be;
-  --color-muted: #8a8f98;
+  --color-muted: #9ca2ac;
   --color-signal: #5dd3df;
   --color-signal-dim: #3d98a3;
   --color-coral: #e08272;
   --color-demo: #d9a45b;
   --color-ok: #68c98a;
   --color-danger: #e27d87;
+  --shell-footer-clearance: 2.25rem;
   --font-display: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
@@ -117,6 +118,18 @@
 }
 .break-anywhere {
   overflow-wrap: anywhere;
+}
+
+@media (max-width: 767px) {
+  :root {
+    --shell-footer-clearance: calc(8.4rem + env(safe-area-inset-bottom));
+  }
+}
+
+@media (max-height: 480px) and (max-width: 900px) {
+  :root {
+    --shell-footer-clearance: calc(6.5rem + env(safe-area-inset-bottom));
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -91,25 +91,35 @@ function buildStatusEntry(provider, externalId, { status, asOf = null, nextCheck
 
 function normalizeCountEntry(provider, externalId, raw) {
   if (!raw || raw.value == null) return null;
+  if (raw.provider && raw.provider !== provider) return null;
+  if (raw.external_id && String(raw.external_id).trim() !== externalId) return null;
   const valStr = String(raw.value).trim();
   if (!DECIMAL_STRING_RE.test(valStr)) return null;
   return {
-    provider: raw.provider || provider,
-    external_id: raw.external_id || externalId,
+    provider,
+    external_id: externalId,
     kind: raw.kind || getDefaultCountKind(provider),
     value: valStr,
     as_of: raw.as_of || new Date(Date.now()).toISOString(),
   };
 }
 
-function canonicalizeSourceExternalId(provider, rawExternalId, streamUri = null) {
+function extractCanonicalExternalId(provider, rawExternalId, streamUri = null) {
+  const trimmed = String(rawExternalId || '').trim();
   if (provider === 'Spotify') {
-    return spotifyAdapter.extractSpotifyTrackId(rawExternalId, streamUri) || String(rawExternalId || '').trim();
+    return spotifyAdapter.extractSpotifyTrackId(trimmed, streamUri || trimmed);
   }
   if (provider === 'YouTube') {
-    return youtubeAdapter.extractYouTubeVideoId(rawExternalId, streamUri) || String(rawExternalId || '').trim();
+    return youtubeAdapter.extractYouTubeVideoId(trimmed, streamUri || trimmed);
   }
-  return String(rawExternalId || '').trim();
+  if (provider === 'SoundCloud') {
+    return /^\d+$/.test(trimmed) ? trimmed : null;
+  }
+  return null;
+}
+
+function canonicalizeSourceExternalId(provider, rawExternalId, streamUri = null) {
+  return extractCanonicalExternalId(provider, rawExternalId, streamUri) || String(rawExternalId || '').trim();
 }
 
 function setProviderCooldown(provider, retryAfterSeconds = null) {
@@ -586,12 +596,18 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
   // 1. Resolve canonical master_track_id for live (provider, external_id) entries if already cataloged
   const livePairs = [];
   const seenPairs = new Set();
+  const enqueueLivePair = (provider, externalId) => {
+    const pairKey = `${provider}:${externalId}`;
+    if (seenPairs.has(pairKey)) return;
+    seenPairs.add(pairKey);
+    livePairs.push({ provider, external_id: externalId, pairKey });
+  };
   for (const item of normalized) {
     if (item.master_track_id == null && item.provider && item.external_id) {
-      const pairKey = `${item.provider}:${item.external_id}`;
-      if (!seenPairs.has(pairKey)) {
-        seenPairs.add(pairKey);
-        livePairs.push({ provider: item.provider, external_id: item.external_id, pairKey });
+      enqueueLivePair(item.provider, item.external_id);
+      const canonical = extractCanonicalExternalId(item.provider, item.external_id);
+      if (canonical && canonical !== item.external_id) {
+        enqueueLivePair(item.provider, canonical);
       }
     }
   }
@@ -616,15 +632,23 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
     }
   }
 
+  const resolveMasterIdForItem = (item) => {
+    if (item.master_track_id != null) return item.master_track_id;
+    if (!item.provider || !item.external_id) return null;
+    const direct = pairToMasterId.get(`${item.provider}:${item.external_id}`);
+    if (direct != null) return direct;
+    const canonical = extractCanonicalExternalId(item.provider, item.external_id);
+    if (canonical && canonical !== item.external_id) {
+      return pairToMasterId.get(`${item.provider}:${canonical}`) ?? null;
+    }
+    return null;
+  };
+
   // 2. Enforce private upload ownership across all candidate master_track_ids (fail-closed)
   const candidateMasterIds = new Set();
   for (const item of normalized) {
-    if (item.master_track_id != null) {
-      candidateMasterIds.add(item.master_track_id);
-    } else if (item.provider && item.external_id) {
-      const mapped = pairToMasterId.get(`${item.provider}:${item.external_id}`);
-      if (mapped != null) candidateMasterIds.add(mapped);
-    }
+    const resolved = resolveMasterIdForItem(item);
+    if (resolved != null) candidateMasterIds.add(resolved);
   }
 
   const blockedMasterIds = new Set();
@@ -752,11 +776,13 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
   }
 
   for (const item of normalized) {
-    const resolvedMasterId = item.master_track_id != null
-      ? item.master_track_id
-      : (item.provider && item.external_id ? pairToMasterId.get(`${item.provider}:${item.external_id}`) ?? null : null);
+    const resolvedMasterId = resolveMasterIdForItem(item);
     if (resolvedMasterId == null && item.provider && item.external_id) {
       enqueueNullMasterPair(item.provider, item.external_id);
+      const canonical = extractCanonicalExternalId(item.provider, item.external_id);
+      if (canonical && canonical !== item.external_id) {
+        enqueueNullMasterPair(item.provider, canonical);
+      }
     }
   }
 
@@ -783,9 +809,7 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
   // 6. Gather provider targets and fetch per-provider reported_counts only when includeReported === true
   const allTargets = [];
   const entrySources = normalized.map((item) => {
-    const resolvedMasterId = item.master_track_id != null
-      ? item.master_track_id
-      : (item.provider && item.external_id ? pairToMasterId.get(`${item.provider}:${item.external_id}`) ?? null : null);
+    const resolvedMasterId = resolveMasterIdForItem(item);
 
     if (resolvedMasterId != null && blockedMasterIds.has(resolvedMasterId)) {
       return { item, resolvedMasterId, blocked: true, providerTargets: [] };
@@ -799,28 +823,12 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
     const seenTarget = new Set();
     const addTarget = (provider, rawExtId, streamUri = null) => {
       if (provider === 'Local_Upload') return;
-      if (provider === 'Spotify') {
-        const spId = spotifyAdapter.extractSpotifyTrackId(rawExtId, streamUri);
-        if (!spId || seenTarget.has(`Spotify:${spId}`)) return;
-        seenTarget.add(`Spotify:${spId}`);
-        const t = { provider: 'Spotify', external_id: spId };
-        targets.push(t);
-        allTargets.push(t);
-      } else if (provider === 'YouTube') {
-        const vid = youtubeAdapter.extractYouTubeVideoId(rawExtId, streamUri);
-        if (!vid || seenTarget.has(`YouTube:${vid}`)) return;
-        seenTarget.add(`YouTube:${vid}`);
-        const t = { provider: 'YouTube', external_id: vid };
-        targets.push(t);
-        allTargets.push(t);
-      } else if (provider === 'SoundCloud') {
-        const scId = String(rawExtId || '').trim();
-        if (!/^\d+$/.test(scId) || seenTarget.has(`SoundCloud:${scId}`)) return;
-        seenTarget.add(`SoundCloud:${scId}`);
-        const t = { provider: 'SoundCloud', external_id: scId };
-        targets.push(t);
-        allTargets.push(t);
-      }
+      const canonicalId = extractCanonicalExternalId(provider, rawExtId, streamUri);
+      if (!canonicalId || seenTarget.has(`${provider}:${canonicalId}`)) return;
+      seenTarget.add(`${provider}:${canonicalId}`);
+      const t = { provider, external_id: canonicalId };
+      targets.push(t);
+      allTargets.push(t);
     };
 
     if (resolvedMasterId != null) {
@@ -861,6 +869,10 @@ async function getTrackPlayCounts({ tracks = [], userId = null, includeReported 
       }
     } else if (item.provider && item.external_id) {
       localListens += localCountsByLivePair.get(`${item.provider}:${item.external_id}`) || 0;
+      const canonical = extractCanonicalExternalId(item.provider, item.external_id);
+      if (canonical && canonical !== item.external_id) {
+        localListens += localCountsByLivePair.get(`${item.provider}:${canonical}`) || 0;
+      }
     }
 
     const reportedCounts = [];

@@ -7,11 +7,12 @@ import {
   LibraryIcon,
   ListPlusIcon,
   PlayIcon,
+  PlusIcon,
   QueueIcon,
   SearchIcon,
 } from './ui/Icons';
 import ProviderMark from './ui/ProviderMark';
-import { formatDuration, formatMilliseconds } from '../lib/format';
+import { formatCatalogDuration, formatCatalogMilliseconds } from '../lib/format';
 import { apiErrorText } from '../lib/providerMessages';
 
 const RECENTS_PREFIX = 'omnistream.search.recents.v1:';
@@ -474,7 +475,9 @@ export default function SearchBar({
                 ? 'Artists'
                 : 'Albums';
             const duration = isTrack
-              ? (isLive ? formatMilliseconds(track.duration_ms) : formatDuration(track.duration_seconds))
+              ? (isLive
+                  ? formatCatalogMilliseconds(track.duration_ms)
+                  : formatCatalogDuration(track.duration_seconds))
               : '';
 
             return (
@@ -556,7 +559,7 @@ export default function SearchBar({
                         aria-label={`Add ${track.title} to queue`}
                         title="Add to queue"
                       >
-                        <ListPlusIcon width={14} height={14} />
+                        <PlusIcon width={14} height={14} />
                       </button>
                       {isLive && (
                         <button

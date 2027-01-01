@@ -7,7 +7,7 @@ import LikeButton from './ui/LikeButton';
 import TrackStatsBadge from './ui/TrackStatsBadge';
 import SuggestionShelf from './SuggestionShelf';
 import { AlbumIcon, ArtistIcon, ListPlusIcon, PlayIcon, QueueIcon, SearchIcon } from './ui/Icons';
-import { formatCount, formatDuration, formatMilliseconds } from '../lib/format';
+import { formatCatalogDuration, formatCatalogMilliseconds, formatCount } from '../lib/format';
 import { buildStatsKey } from '../lib/listeningOccurrence';
 
 const TABS = [
@@ -410,8 +410,8 @@ export default function SearchResultsView({
                     const isScraped = isLive && item.metadata_source === 'scrape';
                     const unavailable = isLive && item.playable === false;
                     const duration = isLive
-                      ? formatMilliseconds(item.duration_ms)
-                      : formatDuration(item.duration_seconds);
+                      ? formatCatalogMilliseconds(item.duration_ms, '—')
+                      : formatCatalogDuration(item.duration_seconds, '—');
                     const statsKey = buildStatsKey(item);
                     const stats = statsKey ? statsByKey[statsKey] : null;
                     const sourceProviders = [...new Map(

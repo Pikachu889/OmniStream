@@ -1,6 +1,17 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { FOCUSABLE } from '../../lib/format';
+import { acquireBodyScrollLock, isTopOverlay, registerOverlay } from '../../lib/overlayStack';
+
+function getVisibleFocusables(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll(FOCUSABLE)).filter((el) => {
+    if (el.disabled || el.getAttribute('aria-hidden') === 'true') return false;
+    if (el.getClientRects().length === 0) return false;
+    const style = window.getComputedStyle(el);
+    return style.visibility !== 'hidden' && style.display !== 'none';
+  });
+}
 
 export default function Dialog({
   open,
@@ -14,6 +25,7 @@ export default function Dialog({
   const panelRef = useRef(null);
   const restoreRef = useRef(null);
   const closeRef = useRef(onClose);
+  const overlayId = useId();
   const reduceMotion = useReducedMotion();
   closeRef.current = onClose;
 
@@ -21,19 +33,22 @@ export default function Dialog({
     if (!open) return undefined;
 
     restoreRef.current = document.activeElement;
+    const unregister = registerOverlay(overlayId);
+    const releaseLock = acquireBodyScrollLock(document);
     const panel = panelRef.current;
-    const focusables = () => Array.from(panel?.querySelectorAll(FOCUSABLE) || []);
-    const first = focusables()[0] || panel;
+    const first = getVisibleFocusables(panel)[0] || panel;
     first?.focus?.();
 
     function handleKeyDown(event) {
       if (event.key === 'Escape') {
+        if (!isTopOverlay(overlayId)) return;
+        event.preventDefault();
         event.stopPropagation();
         closeRef.current?.();
         return;
       }
-      if (event.key !== 'Tab' || !panel) return;
-      const items = focusables();
+      if (event.key !== 'Tab' || !panel || !isTopOverlay(overlayId)) return;
+      const items = getVisibleFocusables(panel);
       if (items.length === 0) {
         event.preventDefault();
         panel.focus();
@@ -51,18 +66,17 @@ export default function Dialog({
       }
     }
 
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
     document.addEventListener('keydown', handleKeyDown, true);
 
     return () => {
       document.removeEventListener('keydown', handleKeyDown, true);
-      document.body.style.overflow = previousOverflow;
+      releaseLock();
+      unregister();
       if (restoreRef.current && document.contains(restoreRef.current)) {
         restoreRef.current.focus?.();
       }
     };
-  }, [open]);
+  }, [open, overlayId]);
 
   return (
     <AnimatePresence>

@@ -135,6 +135,7 @@ function snapshotMap(svg) {
   const width = MAP_WIDTH;
   const height = mapHeight + 91;
   const colors = getComputedStyle(svg);
+  const rootColors = getComputedStyle(document.documentElement);
   const root = document.createElementNS(SVG_NS, 'svg');
   const add = (tag, attributes, text) => {
     const node = document.createElementNS(SVG_NS, tag);
@@ -164,7 +165,10 @@ function snapshotMap(svg) {
   for (const node of root.querySelectorAll('*')) {
     for (const attr of [...node.attributes]) {
       const variable = /^var\((--[\w-]+)\)$/.exec(attr.value);
-      if (variable) node.setAttribute(attr.name, colors.getPropertyValue(variable[1]).trim());
+      if (variable) {
+        const resolved = colors.getPropertyValue(variable[1]).trim() || rootColors.getPropertyValue(variable[1]).trim();
+        node.setAttribute(attr.name, resolved);
+      }
       if (['class', 'tabindex', 'role'].includes(attr.name) || attr.name.startsWith('aria-')) node.removeAttribute(attr.name);
     }
   }
@@ -227,6 +231,7 @@ function AtlasSession({ token, embedded, onPlayTrack, onOpenEntity, onSearchFall
   const [exportError, setExportError] = useState('');
   const [exporting, setExporting] = useState(false);
   const [revision, setRevision] = useState(0);
+  const [paneMode, setPaneMode] = useState('both'); // 'both' | 'map' | 'ledger'
   const requestRef = useRef(null);
   const svgRef = useRef(null);
   const sessionRef = useRef(null);
@@ -380,77 +385,98 @@ function AtlasSession({ token, embedded, onPlayTrack, onOpenEntity, onSearchFall
       )}
       {ready && !error && !page.tracks.length && <p className="atlas-empty">No tracks match these filters.</p>}
       {ready && page.tracks.length > 0 && (
-        <div className="atlas-workspace">
-          <section className="atlas-map-card" aria-label="Constellation">
-            <div className="atlas-pane-head">
-              <h3 className="atlas-pane-title">Constellation</h3>
-              <p className="atlas-pane-meta">Node size shows distinct saved tracks in the loaded results.</p>
-            </div>
-            <div className="atlas-svg-wrap">
-              <AtlasMap map={map} genre={genre} artist={artist} setGenre={selectGenre} setArtist={setArtist} svgRef={svgRef} />
-            </div>
-            <div className="atlas-legend">
-              <span className="atlas-legend-item"><i className="atlas-legend-line" />Available</span>
-              <span className="atlas-legend-item"><i className="atlas-legend-line is-listened" />Listened</span>
-              <span className="atlas-legend-item"><i className="atlas-legend-dot" />Recent play</span>
-            </div>
-          </section>
-          <section className="atlas-ledger-card" aria-label="Track ledger">
-            <div className="atlas-pane-head">
-              <h3 className="atlas-pane-title">Track ledger</h3>
-              <span className="atlas-pane-meta">{formatCount(ledger.length)} shown · {formatCount(page.tracks.length)} loaded</span>
-            </div>
-            {artist && (
-              <div className="atlas-inspector" aria-live="polite">
-                <div><strong>{artist.name}</strong><p className="atlas-inspector-meta">{formatCount(map.savedByArtist.get(artist.key)?.size)} distinct saved tracks</p></div>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setArtist(null)}>Clear artist</button>
+        <>
+          <div className="atlas-pane-switch" role="group" aria-label="Atlas view layout">
+            {[
+              ['both', 'Map & ledger'],
+              ['map', 'Constellation'],
+              ['ledger', 'Track ledger'],
+            ].map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                className="atlas-scope-btn"
+                aria-pressed={paneMode === value}
+                onClick={() => setPaneMode(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className={`atlas-workspace is-pane-${paneMode}`}>
+            <section className="atlas-map-card" aria-label="Constellation" hidden={paneMode === 'ledger'}>
+              <div className="atlas-pane-head">
+                <h3 className="atlas-pane-title">Constellation</h3>
+                <p className="atlas-pane-meta">Node size shows distinct saved tracks in the loaded results.</p>
               </div>
-            )}
-            <ul className="atlas-track-list">
-              {ledger.map((track) => {
-                const playable = playbackTrack(track);
-                return (
-                  <li key={track.key} className="atlas-track-row">
-                    <div className="atlas-track-main">
-                      <div className="atlas-track-info">
-                        <p className="atlas-track-title">{track.title}</p>
-                        <div className="atlas-track-artists">
-                          {track.artists.map((entry) => (
-                            <button type="button" key={entry.key} className="atlas-artist-link"
-                              onClick={() => entry.artist_id != null
-                                ? onOpenEntity({ provider: 'Local', kind: 'artist', external_id: String(entry.artist_id), name: entry.name })
-                                : onSearchFallback(entry.name)}>
-                              {entry.name}
-                            </button>
-                          ))}
+              <div className="atlas-svg-wrap">
+                <AtlasMap map={map} genre={genre} artist={artist} setGenre={selectGenre} setArtist={setArtist} svgRef={svgRef} />
+              </div>
+              <div className="atlas-legend">
+                <span className="atlas-legend-item"><i className="atlas-legend-line" />Available</span>
+                <span className="atlas-legend-item"><i className="atlas-legend-line is-listened" />Listened</span>
+                <span className="atlas-legend-item"><i className="atlas-legend-dot" />Recent play</span>
+              </div>
+            </section>
+            {paneMode !== 'map' && (
+              <section className="atlas-ledger-card" aria-label="Track ledger">
+                <div className="atlas-pane-head">
+                  <h3 className="atlas-pane-title">Track ledger</h3>
+                  <span className="atlas-pane-meta">{formatCount(ledger.length)} shown · {formatCount(page.tracks.length)} loaded</span>
+                </div>
+                {artist && (
+                  <div className="atlas-inspector" aria-live="polite">
+                    <div><strong>{artist.name}</strong><p className="atlas-inspector-meta">{formatCount(map.savedByArtist.get(artist.key)?.size)} distinct saved tracks</p></div>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setArtist(null)}>Clear artist</button>
+                  </div>
+                )}
+                <ul className="atlas-track-list">
+                  {ledger.map((track) => {
+                    const playable = playbackTrack(track);
+                    return (
+                      <li key={track.key} className="atlas-track-row">
+                        <div className="atlas-track-main">
+                          <div className="atlas-track-info">
+                            <p className="atlas-track-title">{track.title}</p>
+                            <div className="atlas-track-artists">
+                              {track.artists.map((entry) => (
+                                <button type="button" key={entry.key} className="atlas-artist-link"
+                                  onClick={() => entry.artist_id != null
+                                    ? onOpenEntity({ provider: 'Local', kind: 'artist', external_id: String(entry.artist_id), name: entry.name })
+                                    : onSearchFallback(entry.name)}>
+                                  {entry.name}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          {playable && <button type="button" className="btn btn-secondary btn-sm" aria-label={`Play ${track.title}`} onClick={() => onPlayTrack(playable)}>Play</button>}
                         </div>
-                      </div>
-                      {playable && <button type="button" className="btn btn-secondary btn-sm" aria-label={`Play ${track.title}`} onClick={() => onPlayTrack(playable)}>Play</button>}
-                    </div>
-                    <div className="atlas-track-meta">
-                      <div className="atlas-rel-list">
-                        {track.sources.map((source) => (
-                          <span key={`${source.provider}:${source.external_id}:${source.relationship}`} className={`atlas-rel-badge is-${source.relationship}`}>
-                            {source.provider} · {source.relationship === 'available' ? 'Available' : 'Listened'}
-                          </span>
-                        ))}
-                      </div>
-                      <span className="atlas-track-stats">{track.genre?.name || 'Unsorted'} · {formatCount(track.plays)} plays</span>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-            {ledger.length === 0 && <p className="atlas-empty">No tracks for this artist in the loaded results.</p>}
-            {page.next_cursor && (
-              <div className="atlas-ledger-foot">
-                <button type="button" className="btn btn-secondary btn-sm" disabled={loadingMore} onClick={() => load(page.next_cursor)}>
-                  {loadingMore ? 'Loading…' : 'Load more'}
-                </button>
-              </div>
+                        <div className="atlas-track-meta">
+                          <div className="atlas-rel-list">
+                            {track.sources.map((source) => (
+                              <span key={`${source.provider}:${source.external_id}:${source.relationship}`} className={`atlas-rel-badge is-${source.relationship}`}>
+                                {source.provider} · {source.relationship === 'available' ? 'Available' : 'Listened'}
+                              </span>
+                            ))}
+                          </div>
+                          <span className="atlas-track-stats">{track.genre?.name || 'Unsorted'} · {formatCount(track.plays)} plays</span>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {ledger.length === 0 && <p className="atlas-empty">No tracks for this artist in the loaded results.</p>}
+                {page.next_cursor && (
+                  <div className="atlas-ledger-foot">
+                    <button type="button" className="btn btn-secondary btn-sm" disabled={loadingMore} onClick={() => load(page.next_cursor)}>
+                      {loadingMore ? 'Loading…' : 'Load more'}
+                    </button>
+                  </div>
+                )}
+              </section>
             )}
-          </section>
-        </div>
+          </div>
+        </>
       )}
     </section>
   );

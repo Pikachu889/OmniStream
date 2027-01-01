@@ -381,15 +381,27 @@ async function fetchSpotifyChart(region, timeframe, options = {}) {
         }),
       };
 
-      const rawRank = Number(raw?.rank);
-      const rawPos = Number(raw?.position);
-      const rank = Number.isInteger(rawRank) && rawRank > 0
-        ? rawRank
-        : (Number.isInteger(rawPos) && rawPos > 0 ? rawPos : items.length + 1);
+      const parsePositiveRank = (val) => {
+        if (val === null || val === undefined || val === '' || typeof val === 'boolean') return null;
+        const parsed = Number(val);
+        return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+      };
+      const rawRank = parsePositiveRank(raw?.rank);
+      const rawPos = parsePositiveRank(raw?.position);
+      const rank = rawRank ?? rawPos ?? null;
+
+      const rawDeltaSource = raw?.rankDelta !== undefined ? raw.rankDelta : raw?.rank_delta;
+      const hasPublishedDelta =
+        rawDeltaSource !== undefined
+        && rawDeltaSource !== null
+        && rawDeltaSource !== ''
+        && typeof rawDeltaSource !== 'boolean'
+        && Number.isFinite(Number(rawDeltaSource));
 
       const item = {
         rank,
-        ...(Number.isInteger(rawPos) && rawPos > 0 ? { position: rawPos } : {}),
+        ...(rawPos !== null ? { position: rawPos } : {}),
+        ...(hasPublishedDelta ? { rankDelta: Number(rawDeltaSource) } : {}),
         track,
       };
 

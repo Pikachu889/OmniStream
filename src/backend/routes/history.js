@@ -516,7 +516,7 @@ router.post(
   '/counts',
   (req, res, next) => {
     res.setHeader('Cache-Control', 'private, no-store');
-    res.setHeader('Vary', 'Authorization');
+    res.vary('Authorization');
     next();
   },
   countsRateLimiter,

@@ -22,6 +22,7 @@ function httpError(statusCode, message) {
 
 function privateResponse(req, res, next) {
   res.set('Cache-Control', 'private, no-store');
+  res.vary('Authorization');
   next();
 }
 

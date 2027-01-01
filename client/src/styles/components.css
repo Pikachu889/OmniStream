@@ -42,6 +42,15 @@
   background: var(--color-raised);
   color: var(--color-paper);
 }
+.btn-danger {
+  background: color-mix(in srgb, var(--color-danger) 18%, var(--color-raised));
+  border-color: color-mix(in srgb, var(--color-danger) 48%, transparent);
+  color: #ffd0d5;
+}
+.btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-danger) 30%, var(--color-raised));
+  color: var(--color-paper);
+}
 .btn-signal {
   background: var(--color-signal);
   color: #061013;
@@ -93,14 +102,10 @@
 /* ---------------------------------------------------------------- Chips */
 .chip-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.45rem;
-  overflow-x: auto;
-  scrollbar-width: none;
   padding-bottom: 0.1rem;
-}
-.chip-row::-webkit-scrollbar {
-  display: none;
 }
 .chip {
   display: inline-flex;
@@ -307,6 +312,14 @@
   border-radius: 8px;
   background: var(--color-hover);
   box-shadow: 0 16px 36px rgba(0, 0, 0, 0.65);
+}
+.context-menu.is-portaled {
+  position: fixed;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  left: auto;
+  z-index: 120;
 }
 .context-menu.is-up {
   top: auto;
@@ -938,6 +951,32 @@
   justify-content: center;
   width: 2rem;
   height: 2rem;
+}
+.track-index-cell:has(input[type="checkbox"]) {
+  width: auto;
+  gap: 0.4rem;
+  justify-content: flex-start;
+}
+.track-index-cell input[type="checkbox"] {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 auto;
+  accent-color: var(--color-signal);
+}
+.track-index-cell:has(input[type="checkbox"]) .track-hover-play {
+  inset: auto;
+  right: -0.15rem;
+  width: 1.75rem;
+  height: 1.75rem;
+}
+.track-index-cell:has(input[type="checkbox"]) .track-index,
+.track-index-cell:has(input[type="checkbox"]) .signal-bars {
+  display: inline-flex;
+  justify-content: center;
+  min-width: 1.5rem;
+}
+.track-row:has(.track-index-cell input[type="checkbox"]) {
+  grid-template-columns: 3.5rem minmax(0, 2.2fr) minmax(0, 1fr) minmax(0, 0.8fr) 3.4rem 4.2rem;
 }
 .track-index {
   font-family: var(--font-mono);
@@ -1800,6 +1839,11 @@
   color: var(--color-muted);
 }
 
+@container center-stage (max-width: 820px) {
+  .charts-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 @media (max-width: 900px) {
   .charts-grid {
     grid-template-columns: minmax(0, 1fr);

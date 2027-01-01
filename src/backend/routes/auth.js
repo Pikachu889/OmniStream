@@ -130,7 +130,7 @@ router.post('/register', async (req, res, next) => {
   }
 });
 
-router.post('/register/verify', async (req, res, next) => {
+router.post('/register/verify', listening.privateResponse, async (req, res, next) => {
   try {
     const result = await verifyRegistrationCode({
       challengeId: req.body?.challenge_id,
@@ -154,7 +154,7 @@ router.post('/register/resend', async (req, res, next) => {
   }
 });
 
-router.post('/login/verify', async (req, res, next) => {
+router.post('/login/verify', listening.privateResponse, async (req, res, next) => {
   try {
     const result = await verifyLoginCode({
       challengeId: req.body?.challenge_id,
@@ -220,7 +220,7 @@ router.get('/providers/status', (req, res) => {
   return res.json({ providers: getProviderStatusSummary() });
 });
 
-router.get('/connections/me', requireAuth, async (req, res, next) => {
+router.get('/connections/me', listening.privateResponse, requireAuth, async (req, res, next) => {
   try {
     const rows = await db.query(
       `SELECT connection_id, platform_name, external_user_id, token_expires_at, last_synced_at
@@ -235,7 +235,7 @@ router.get('/connections/me', requireAuth, async (req, res, next) => {
   }
 });
 
-router.get('/:platform', requireAuth, async (req, res, next) => {
+router.get('/:platform', listening.privateResponse, requireAuth, async (req, res, next) => {
   try {
     const { platform } = req.params;
     const action = req.query.action === 'export' ? 'export' : 'import';

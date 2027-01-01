@@ -11,7 +11,7 @@ import {
   QueueIcon,
   RefreshIcon,
 } from './ui/Icons';
-import { displayArtists, formatDuration, formatMilliseconds } from '../lib/format';
+import { displayArtists, formatCatalogDuration, formatCatalogMilliseconds } from '../lib/format';
 import { buildStatsKey } from '../lib/listeningOccurrence';
 import { filterUniqueSuggestions, getTrackKey } from '../lib/queue';
 import {
@@ -498,9 +498,9 @@ export default function SuggestionShelf({
             const artSrc = track._kind === 'live' ? track.artwork_url : track.cover_art_url;
             const reasons = Array.isArray(item.reasons) ? item.reasons : [];
             const stats = statsByKey?.[buildStatsKey(track)] || null;
-            const durationText = track._kind === 'live' && track.duration_ms
-              ? formatMilliseconds(track.duration_ms)
-              : (track.duration_seconds ? formatDuration(track.duration_seconds) : '');
+            const durationText = track._kind === 'live'
+              ? formatCatalogMilliseconds(track.duration_ms)
+              : formatCatalogDuration(track.duration_seconds);
 
             const menuItems = [];
             if (onPlayNext) {

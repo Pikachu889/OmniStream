@@ -15,7 +15,7 @@ import {
   SparkIcon,
   UploadIcon,
 } from './ui/Icons';
-import { formatCount, formatDuration, isDbTrue } from '../lib/format';
+import { formatCatalogDuration, formatCount, isDbTrue } from '../lib/format';
 import { buildStatsKey } from '../lib/listeningOccurrence';
 
 function SourceChain({ count }) {
@@ -417,7 +417,7 @@ export default function TrackList({
                           )}
                         </div>
 
-                        <span className="track-time">{formatDuration(track.duration_seconds)}</span>
+                        <span className="track-time">{formatCatalogDuration(track.duration_seconds, '—')}</span>
 
                         <div className="flex items-center justify-end gap-0.5">
                           <LikeButton

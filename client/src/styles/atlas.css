@@ -6,7 +6,7 @@
   width: 100%;
   max-width: 82rem;
   margin-inline: auto;
-  padding: clamp(1rem, 2.5vw, 1.75rem);
+  padding: clamp(1rem, 2.5vw, 1.75rem) clamp(1rem, 2.5vw, 1.75rem) var(--shell-footer-clearance);
 }
 
 .atlas-view.is-embedded {
@@ -184,11 +184,27 @@
 }
 
 /* ----------------------------------------------------- Synchronized Split */
+.atlas-pane-switch {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.2rem;
+  width: fit-content;
+  max-width: 100%;
+  padding: 0.2rem;
+  border-radius: 8px;
+  border: 1px solid var(--color-line);
+  background: var(--color-ink-deep);
+}
 .atlas-workspace {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
   gap: 1rem;
   align-items: start;
+}
+.atlas-workspace.is-pane-map,
+.atlas-workspace.is-pane-ledger {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .atlas-map-card,
@@ -200,6 +216,10 @@
   border-radius: 10px;
   background: var(--color-ink-deep);
   overflow: hidden;
+}
+
+.atlas-map-card[hidden] {
+  display: none;
 }
 
 .atlas-pane-head {
@@ -494,7 +514,7 @@
 
 @media (max-width: 767px) {
   .atlas-view:not(.is-embedded) {
-    padding: 0.95rem max(0.9rem, env(safe-area-inset-right)) calc(8.4rem + env(safe-area-inset-bottom)) max(0.9rem, env(safe-area-inset-left));
+    padding: 0.95rem max(0.9rem, env(safe-area-inset-right)) var(--shell-footer-clearance) max(0.9rem, env(safe-area-inset-left));
   }
   .atlas-controls {
     padding: 0.72rem;

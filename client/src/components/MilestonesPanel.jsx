@@ -236,7 +236,7 @@ export default function MilestonesPanel({ token }) {
 
           <section aria-labelledby="milestones-catalog-heading">
             <div className="milestones-subhead">
-              <h3 id="milestones-catalog-heading">Milestones</h3>
+              <h3 id="milestones-catalog-heading">All milestones</h3>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"

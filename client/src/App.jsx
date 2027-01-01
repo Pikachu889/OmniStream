@@ -50,14 +50,27 @@ import AuthModal from './components/AuthModal';
 import HistoryPanel from './components/HistoryPanel';
 import MatchReviewModal from './components/MatchReviewModal';
 import ProfilePage from './components/ProfilePage';
-import ListeningAtlasView, { AtlasIcon } from './components/ListeningAtlasView';
+import ListeningAtlasView from './components/ListeningAtlasView';
 import StartupIntro from './components/StartupIntro';
 import SongCreditsDialog, {
   getTrackInformationIdentity,
   parseCreditsParam,
 } from './components/SongCreditsDialog';
 import ChartsView from './components/ChartsView';
-import { DataIcon, HistoryIcon, HomeIcon, LibraryIcon, ReviewIcon, SearchIcon, SyncIcon } from './components/ui/Icons';
+import {
+  BlendIcon,
+  CloseIcon,
+  DataIcon,
+  HistoryIcon,
+  HomeIcon,
+  LibraryIcon,
+  MoreIcon,
+  ReviewIcon,
+  SearchIcon,
+  SyncIcon,
+  UploadIcon,
+} from './components/ui/Icons';
+import { acquireBodyScrollLock, isTopOverlay, registerOverlay } from './lib/overlayStack';
 import { buildArtistDiscographies } from './lib/artists';
 import { isPlayableArtistSearchResult } from './lib/artistSearch';
 import { apiErrorText } from './lib/providerMessages';
@@ -453,6 +466,17 @@ export default function App() {
   const [rightPanelMode, setRightPanelMode] = useState('closed'); // 'now-playing' | 'lyrics' | 'queue' | 'closed'
   const [stageExpanded, setStageExpanded] = useState(false);
   const [pendingSearchFocus, setPendingSearchFocus] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const mobileMoreBtnRef = useRef(null);
+  const mobileSheetRef = useRef(null);
+  const [seekCapability, setSeekCapability] = useState({
+    canSeek: false,
+    platform: '',
+    isPreview: false,
+    durationSeconds: 0,
+    reason: 'No seekable source ready.',
+    fence: null,
+  });
   const [queueAnnouncement, setQueueAnnouncement] = useState('');
   const playerRef = useRef(null);
   const stageAnchorRef = useRef(null);
@@ -1382,10 +1406,14 @@ export default function App() {
     };
   }, [runStatsBatch]);
 
-  // Keep active track & queue registered with statsPoller
+  // Keep active track, resolved dynamic source & queue registered with statsPoller
   useEffect(() => {
     statsPollerRef.current?.setActiveTrack(activeTrack, { trigger: document.visibilityState === 'visible' });
   }, [activeTrack]);
+
+  useEffect(() => {
+    statsPollerRef.current?.setActiveDynamicTarget(stream, { trigger: document.visibilityState === 'visible' });
+  }, [stream?.platform, stream?.external_track_id, activeTrack]);
 
   useEffect(() => {
     const qTracks = (queueState.queue || []).map((e) => e?.track).filter(Boolean);
@@ -2291,6 +2319,70 @@ export default function App() {
     pendingRestoreSeekRef.current = null;
     setPendingSeekSeconds(null);
   }, []);
+
+  const handleSeekCapabilityChange = useCallback((cap) => {
+    if (!cap || typeof cap !== 'object') return;
+    setSeekCapability(cap);
+  }, []);
+
+  const handleSeek = useCallback((targetSeconds) => {
+    if (!ownershipRef.current?.isAudioOwner?.()) return false;
+    const currentFence = createAdapterFence({
+      playbackIdentity: playbackIdentityRef.current,
+      sourceGeneration: playSessionRef.current.sessionId,
+      ownerEpoch: ownershipRef.current?.getCursor?.()?.ownerEpoch || 0,
+    });
+    const cap = seekCapability;
+    if (!cap?.canSeek || cap.isPreview) return false;
+    if (cap.fence && !isFenceValid(currentFence, cap.fence, true)) return false;
+    const dur = Number(durationSecondsRef.current) || Number(cap.durationSeconds) || 0;
+    if (!Number.isFinite(dur) || dur <= 0) return false;
+    const target = Number(targetSeconds);
+    if (!Number.isFinite(target)) return false;
+    const clamped = Math.min(Math.max(target, 0), dur);
+    // Delegate directly to fenced adapter; confirmed position moves ONLY on adapter seekAck sample!
+    return Boolean(playerRef.current?.seekTo?.(clamped, currentFence));
+  }, [seekCapability]);
+
+  const closeMobileMenu = useCallback(() => {
+    setMobileMenuOpen(false);
+    mobileMoreBtnRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return undefined;
+    const overlayId = 'mobile-more-sheet';
+    const unregister = registerOverlay(overlayId);
+    const releaseScrollLock = acquireBodyScrollLock(document);
+    const rafId = window.requestAnimationFrame(() => {
+      mobileSheetRef.current?.querySelector('button:not([disabled])')?.focus();
+    });
+    function handleKey(event) {
+      if (!isTopOverlay(overlayId)) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeMobileMenu();
+      } else if (event.key === 'Tab') {
+        const sheet = mobileSheetRef.current;
+        if (!sheet) return;
+        const buttons = [...sheet.querySelectorAll('button:not([disabled])')];
+        const active = document.activeElement;
+        const boundary = event.shiftKey ? buttons[0] : buttons.at(-1);
+        if (active === boundary || !sheet.contains(active)) {
+          event.preventDefault();
+          (event.shiftKey ? buttons.at(-1) : buttons[0])?.focus();
+        }
+      }
+    }
+    document.addEventListener('keydown', handleKey, true);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      document.removeEventListener('keydown', handleKey, true);
+      releaseScrollLock();
+      unregister();
+    };
+  }, [mobileMenuOpen, closeMobileMenu]);
 
   const fetchDetailForId = useCallback(
     async (playlistId) => {
@@ -4547,11 +4639,34 @@ export default function App() {
   const activeTrackStatsKey = activeTrack ? buildStatsKey(activeTrack) : '';
   const activeTrackStats = activeTrackStatsKey ? statsByKey[activeTrackStatsKey] || null : null;
   const activeTrackStatsMeta = activeTrackStatsKey ? statsPollerRef.current?.getTargetMeta?.(activeTrackStatsKey) || null : null;
+  const activeDynamicCandidate =
+    stream?.platform && stream?.external_track_id && stream.platform !== 'Local_Upload'
+      ? `live:${stream.platform}:${stream.external_track_id}`
+      : '';
+  const activeSourceStatsKey = activeDynamicCandidate && activeDynamicCandidate !== activeTrackStatsKey
+    ? activeDynamicCandidate
+    : '';
+  const activeSourceStats = activeSourceStatsKey ? statsByKey[activeSourceStatsKey] || null : null;
+  const activeSourceStatsMeta = activeSourceStatsKey ? statsPollerRef.current?.getTargetMeta?.(activeSourceStatsKey) || null : null;
   const queueTracks = useMemo(
     () => (queueState.queue || []).map((e) => e?.track).filter(Boolean),
     [queueState.queue]
   );
   const currentOwnerEpoch = ownershipRef.current?.getCursor?.()?.ownerEpoch || 0;
+  const isOwnerForSeek = Boolean(ownershipRef.current?.isAudioOwner?.());
+  const effectiveCanSeek = Boolean(
+    isOwnerForSeek &&
+    activeTrack &&
+    stream &&
+    !streamError &&
+    !fallbackExhausted &&
+    seekCapability.canSeek &&
+    !seekCapability.isPreview &&
+    (Number(durationSeconds) > 0 || Number(seekCapability.durationSeconds) > 0)
+  );
+  const effectiveSeekReason = !isOwnerForSeek
+    ? 'Audio is playing in another tab.'
+    : (seekCapability.reason || '');
   const isStageVisible = rightPanelMode === 'now-playing' || stageExpanded;
 
   const canNavBack = navIndex > 0;
@@ -4611,7 +4726,6 @@ export default function App() {
           onSelectPlaylist={loadPlaylistDetail}
           onNavigateLibrary={() => navigateTo({ view: 'library', playlistId: null, artistName: '' })}
           onNavigateLikes={() => navigateTo({ view: 'likes', playlistId: null, artistName: '' })}
-          onNavigateAtlas={auth?.user ? () => navigateTo({ view: 'atlas', playlistId: null, artistName: '' }) : undefined}
           driftCount={unsuppressedDriftLinks.length}
           onOpenDrift={() => setDriftOpen(true)}
           onRetry={loadPlaylists}
@@ -4962,18 +5076,13 @@ export default function App() {
           observedState={playbackMachine.observedState}
           observedReason={playbackMachine.lastReason}
           unexpectedMute={playbackMachine.unexpectedMute}
-          volume={effectiveVolume}
-          muted={muted}
-          onVolumeChange={handleVolumeChange}
           onToggleMute={handleToggleMute}
-          repeatMode={repeatMode}
-          onCycleRepeat={handleCycleRepeat}
-          shuffle={shuffle}
-          onToggleShuffle={handleToggleShuffle}
           positionSeconds={positionSeconds}
           durationSeconds={durationSeconds}
           activeTrackStats={activeTrackStats}
           activeTrackStatsMeta={activeTrackStatsMeta}
+          activeSourceStats={activeSourceStats}
+          activeSourceStatsMeta={activeSourceStatsMeta}
           statsByKey={statsByKey}
           onRegisterVisibleTracks={handleRegisterSuggestionTracks}
           authToken={authToken}
@@ -5035,6 +5144,7 @@ export default function App() {
         onMuteState={handleMuteState}
         onStallTick={handleStallTick}
         onUnmute={handleUnmutePlayback}
+        onSeekCapabilityChange={handleSeekCapabilityChange}
       />
 
       <AudioPlayer
@@ -5047,7 +5157,6 @@ export default function App() {
         localAudioSrc={localAudioSrc}
         localNotice={localNotice}
         preferredPlatform={preferredPlatform}
-        sources={trackSources}
         sourceDiscovery={sourceDiscovery}
         onChangePlatform={handleChangePlatform}
         onRetryPlayback={handleRetryPlayback}
@@ -5055,7 +5164,6 @@ export default function App() {
         stageExpanded={stageExpanded}
         onToggleRightPanel={handleToggleRightPanel}
         onToggleExpand={() => setStageExpanded((v) => !v)}
-        onOpenCredits={openCreditsForTrack}
         isPlaying={isPlaying && !['paused', 'stalled', 'error', 'autoplay_blocked'].includes(playbackMachine.observedState)}
         onTogglePlay={togglePlayback}
         canGoPrev={canGoPrev}
@@ -5073,6 +5181,9 @@ export default function App() {
         onToggleMute={handleToggleMute}
         positionSeconds={positionSeconds}
         durationSeconds={durationSeconds}
+        canSeek={effectiveCanSeek}
+        seekReason={effectiveSeekReason}
+        onSeek={handleSeek}
         restoredPaused={restoredPaused}
         observedState={playbackMachine.observedState}
         observedReason={playbackMachine.lastReason}
@@ -5082,7 +5193,7 @@ export default function App() {
         onLikeError={showNotice}
       />
 
-      <nav className={`mobile-nav${auth?.user?.role === 'Admin' ? ' has-admin' : ''}`} aria-label="Mobile navigation">
+      <nav className="mobile-nav" aria-label="Mobile navigation">
         <button
           type="button"
           className="mobile-nav-btn"
@@ -5121,14 +5232,6 @@ export default function App() {
           <LibraryIcon width={18} height={18} />
           <span>Library</span>
         </button>
-        {auth?.user && (
-          <button type="button" className="mobile-nav-btn mobile-nav-atlas"
-            aria-current={activeView === 'atlas' ? 'page' : undefined}
-            onClick={() => navigateTo({ view: 'atlas', playlistId: null, artistName: '' })}>
-            <AtlasIcon />
-            <span>Atlas</span>
-          </button>
-        )}
         <button
           type="button"
           className="mobile-nav-btn"
@@ -5141,68 +5244,170 @@ export default function App() {
           <span>Charts</span>
         </button>
         <button
+          ref={mobileMoreBtnRef}
           type="button"
           className="mobile-nav-btn"
-          onClick={() => openSyncModal('import')}
+          aria-haspopup="menu"
+          aria-expanded={mobileMenuOpen}
+          aria-controls="mobile-more-sheet"
+          aria-current={mobileMenuOpen || activeView === 'profile' || activeView === 'atlas' || activeView === 'admin' ? 'page' : undefined}
+          onClick={() => setMobileMenuOpen((prev) => !prev)}
         >
-          <SyncIcon width={18} height={18} />
-          <span>Sync</span>
+          <MoreIcon width={18} height={18} />
+          <span>More</span>
         </button>
-        {auth?.user && (
-          <>
-            <button
-              type="button"
-              className="mobile-nav-btn"
-              onClick={() => setHistoryOpen(true)}
-              aria-label="Recently played history"
-            >
-              <HistoryIcon width={18} height={18} />
-              <span>History</span>
-            </button>
-            <button
-              type="button"
-              className="mobile-nav-btn"
-              onClick={() => setMatchReviewOpen(true)}
-              aria-label="Review possible track matches"
-            >
-              <ReviewIcon width={18} height={18} />
-              <span>Review</span>
-            </button>
-            <button
-              type="button"
-              className="mobile-nav-btn"
-              aria-current={activeView === 'profile' && (currentNav.profileSection || 'profile') === 'profile' ? 'page' : undefined}
-              onClick={() => onOpenProfileSection('profile')}
-              aria-label="Open profile"
-            >
-              <span className="mobile-nav-profile-mark" aria-hidden="true">{auth.user.username.slice(0, 1) || 'O'}</span>
-              <span>Profile</span>
-            </button>
-            <button
-              type="button"
-              className="mobile-nav-btn"
-              aria-current={activeView === 'profile' && currentNav.profileSection === 'data' ? 'page' : undefined}
-              onClick={() => onOpenProfileSection('data')}
-              aria-label="Account data controls"
-            >
-              <DataIcon width={18} height={18} />
-              <span>Data</span>
-            </button>
-            {auth.user.role === 'Admin' && (
+      </nav>
+
+      {mobileMenuOpen && (
+        <div
+          className="mobile-sheet-backdrop"
+          onClick={closeMobileMenu}
+        >
+          <div
+            id="mobile-more-sheet"
+            ref={mobileSheetRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="More navigation and account actions"
+            className="mobile-sheet"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="mobile-sheet-head">
+              <span className="mobile-sheet-title">
+                {auth?.user ? auth.user.username : 'Actions'}
+              </span>
               <button
                 type="button"
-                className="mobile-nav-btn"
-                aria-current={activeView === 'admin' ? 'page' : undefined}
-                onClick={() => navigateTo({ view: 'admin', playlistId: null, artistName: '' })}
-                aria-label="Open admin dashboard"
+                className="icon-btn icon-btn-sm"
+                aria-label="Close menu"
+                onClick={closeMobileMenu}
               >
-                <ReviewIcon width={18} height={18} />
-                <span>Admin</span>
+                <CloseIcon width={16} height={16} />
               </button>
-            )}
-          </>
-        )}
-      </nav>
+            </div>
+            <div className="mobile-sheet-list">
+              <button
+                type="button"
+                className="mobile-sheet-item"
+                onClick={() => {
+                  closeMobileMenu();
+                  setBlendTargetUserId('');
+                  setBlendOpen(true);
+                }}
+              >
+                <BlendIcon width={18} height={18} />
+                <span>Blend</span>
+              </button>
+              <button
+                type="button"
+                className="mobile-sheet-item"
+                onClick={() => {
+                  closeMobileMenu();
+                  setUploadOpen(true);
+                }}
+              >
+                <UploadIcon width={18} height={18} />
+                <span>Upload</span>
+              </button>
+              <button
+                type="button"
+                className="mobile-sheet-item"
+                onClick={() => {
+                  closeMobileMenu();
+                  openSyncModal('import');
+                }}
+              >
+                <SyncIcon width={18} height={18} />
+                <span>Sync</span>
+              </button>
+              <div className="header-menu-separator" role="separator" />
+              {auth?.user ? (
+                <>
+                  <button
+                    type="button"
+                    className="mobile-sheet-item"
+                    onClick={() => {
+                      closeMobileMenu();
+                      onOpenProfileSection('profile');
+                    }}
+                  >
+                    <span className="mobile-nav-profile-mark" aria-hidden="true">{auth.user.username.slice(0, 1) || 'O'}</span>
+                    <span>Profile &amp; Atlas</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mobile-sheet-item"
+                    onClick={() => {
+                      closeMobileMenu();
+                      setHistoryOpen(true);
+                    }}
+                  >
+                    <HistoryIcon width={18} height={18} />
+                    <span>History</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mobile-sheet-item"
+                    onClick={() => {
+                      closeMobileMenu();
+                      setMatchReviewOpen(true);
+                    }}
+                  >
+                    <ReviewIcon width={18} height={18} />
+                    <span>Review</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mobile-sheet-item"
+                    onClick={() => {
+                      closeMobileMenu();
+                      onOpenProfileSection('data');
+                    }}
+                  >
+                    <DataIcon width={18} height={18} />
+                    <span>Data</span>
+                  </button>
+                  {auth.user.role === 'Admin' && (
+                    <button
+                      type="button"
+                      className="mobile-sheet-item"
+                      onClick={() => {
+                        closeMobileMenu();
+                        navigateTo({ view: 'admin', playlistId: null, artistName: '' });
+                      }}
+                    >
+                      <ReviewIcon width={18} height={18} />
+                      <span>Admin</span>
+                    </button>
+                  )}
+                  <div className="header-menu-separator" role="separator" />
+                  <button
+                    type="button"
+                    className="mobile-sheet-item is-danger"
+                    onClick={() => {
+                      closeMobileMenu();
+                      handleSignOut();
+                    }}
+                  >
+                    <span>Sign out</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="mobile-sheet-item"
+                  onClick={() => {
+                    closeMobileMenu();
+                    setAuthOpen(true);
+                  }}
+                >
+                  <span>Sign in</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="milestone-toast-region">
         <div className="visually-hidden" role="status">

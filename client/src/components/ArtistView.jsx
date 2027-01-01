@@ -17,7 +17,7 @@ import {
   QueueIcon,
   SignalBars,
 } from './ui/Icons';
-import { displayArtists, formatCount, formatDuration, formatMilliseconds, isDbTrue } from '../lib/format';
+import { displayArtists, formatCatalogDuration, formatCatalogMilliseconds, formatCount, isDbTrue } from '../lib/format';
 import { getTrackKey } from '../lib/queue';
 import { buildStatsKey } from '../lib/listeningOccurrence';
 import { likesStore } from '../lib/likes';
@@ -378,9 +378,9 @@ export default function ArtistView({
                     const isActive = activeKey && getTrackKey(track) === activeKey;
                     const isLive = track._kind === 'live';
                     const artistsText = displayArtists(track.artists);
-                    const durationLabel = isLive && track.duration_ms
-                      ? formatMilliseconds(track.duration_ms)
-                      : (track.duration_seconds ? formatDuration(track.duration_seconds) : 'Live');
+                    const durationLabel = isLive
+                      ? formatCatalogMilliseconds(track.duration_ms, '—')
+                      : formatCatalogDuration(track.duration_seconds, '—');
                     return (
                       <li
                         key={`top-${getTrackKey(track)}-${idx}`}
@@ -514,9 +514,9 @@ export default function ArtistView({
                   const artistsText = displayArtists(track.artists);
                   const statsKey = buildStatsKey(track);
                   const stats = statsKey ? statsByKey[statsKey] : null;
-                  const durationLabel = isLive && track.duration_ms
-                    ? formatMilliseconds(track.duration_ms)
-                    : (track.duration_seconds ? formatDuration(track.duration_seconds) : 'Live');
+                  const durationLabel = isLive
+                    ? formatCatalogMilliseconds(track.duration_ms, '—')
+                    : formatCatalogDuration(track.duration_seconds, '—');
                   return (
                     <li
                       key={`${getTrackKey(track)}-${idx}`}

@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { fetchMatchReviewQueue, resolveMatchReview } from '../api';
 import Dialog from './ui/Dialog';
 import ProviderMark from './ui/ProviderMark';
-import { formatDuration } from '../lib/format';
+import { CloseIcon } from './ui/Icons';
+import { formatCatalogMilliseconds } from '../lib/format';
 
 export default function MatchReviewModal({ open, onClose, token, onResolved }) {
   const [items, setItems] = useState([]);
@@ -44,7 +45,9 @@ export default function MatchReviewModal({ open, onClose, token, onResolved }) {
     <Dialog open={open} onClose={onClose} labelledBy="match-review-title" wide>
       <div className="dialog-head">
         <div><p className="dialog-kicker">Catalog quality</p><h2 id="match-review-title" className="dialog-title">Review possible matches</h2></div>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>Close</button>
+        <button type="button" className="icon-btn" onClick={onClose} aria-label="Close match review dialog">
+          <CloseIcon />
+        </button>
       </div>
       <div className="dialog-body">
         <p className="field-hint">Ambiguous provider tracks are held for your decision instead of being silently merged.</p>
@@ -58,7 +61,10 @@ export default function MatchReviewModal({ open, onClose, token, onResolved }) {
                 <ProviderMark platform={item.provider} showLabel={false} />
                 <div className="min-w-0 flex-1">
                   <strong className="block truncate">{item.title}</strong>
-                  <span className="field-hint block truncate">{item.artists || 'Unknown artist'} · {formatDuration(Math.round(Number(item.duration_ms || 0) / 1000))}</span>
+                  <span className="field-hint block truncate">
+                    {item.artists || 'Unknown artist'}
+                    {formatCatalogMilliseconds(item.duration_ms) ? ` · ${formatCatalogMilliseconds(item.duration_ms)}` : ''}
+                  </span>
                 </div>
                 <span className="badge badge-muted">{Number(item.match_score).toFixed(0)}% match</span>
               </div>

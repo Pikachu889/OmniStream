@@ -808,14 +808,16 @@ async function fetchMusicChart(regionCode, options = {}) {
 
   const asOf = new Date().toISOString();
   const items = [];
-  for (const video of (data.items || []).slice(0, safeLimit)) {
+  const rawList = (data.items || []).slice(0, safeLimit);
+  for (let idx = 0; idx < rawList.length; idx += 1) {
+    const video = rawList[idx];
     if (!video || !video.id) continue;
     const track = {
       _kind: 'live',
       ...normalizeYouTubeVideoItem(video),
     };
     const entry = {
-      rank: items.length + 1,
+      rank: idx + 1,
       track,
     };
     const rawViews = video?.statistics?.viewCount;

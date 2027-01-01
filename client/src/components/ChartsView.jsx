@@ -407,7 +407,10 @@ export default function ChartsView({
                             {isActive ? (
                               <SignalBars />
                             ) : (
-                              <span className="chart-rank tabular">
+                              <span
+                                className="chart-rank tabular"
+                                aria-label={publishedRank != null ? `Rank ${publishedRank}` : 'Rank unavailable'}
+                              >
                                 {publishedRank != null ? formatCount(publishedRank) : '—'}
                               </span>
                             )}

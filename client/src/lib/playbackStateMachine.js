@@ -461,3 +461,90 @@ export function getPlaybackStatusLabel(state) {
       return '';
   }
 }
+
+export function resolveUnifiedPlaybackStatus({
+  track = null,
+  stream = null,
+  loading = false,
+  fallbackLoading = false,
+  error = '',
+  fallbackExhausted = null,
+  localAudioSrc = '',
+  localNotice = '',
+  hasEmbed = false,
+  supportsVolume = false,
+  unexpectedMute = null,
+  observedState = 'idle',
+  observedReason = '',
+  isPlaying = false,
+  restoredPaused = false,
+  preferredPlatform = '',
+  isDiscoveringSources = false,
+  sourceDiscoveryError = '',
+  platformLabel = '',
+} = {}) {
+  if (!track) return { text: 'Choose a track to start listening.', tone: '' };
+  if (fallbackLoading) return { text: 'Finding alternate source…', tone: '' };
+  if (loading && !stream) return { text: 'Finding a source…', tone: '' };
+  if (fallbackExhausted) {
+    return { text: fallbackExhausted.message || 'No alternate playable source found.', tone: 'is-error' };
+  }
+  if (error) return { text: error, tone: 'is-error' };
+  if (!stream) return { text: 'No source resolved yet.', tone: 'is-warn' };
+
+  const label = platformLabel || stream.platform || '';
+  if (observedState === 'autoplay_blocked') {
+    return { text: label ? `Tap to play · ${label}` : 'Tap to play · browser blocked autoplay.', tone: 'is-warn' };
+  }
+  if (supportsVolume && unexpectedMute === true) {
+    return { text: label ? `Muted unexpectedly · ${label}` : 'Muted unexpectedly', tone: 'is-warn' };
+  }
+  if (observedState === 'stalled' || observedState === 'recovering' || observedState === 'error') {
+    return { text: observedReason || getPlaybackStatusLabel({ observedState, lastReason: observedReason }), tone: 'is-warn' };
+  }
+  if (stream.platform === 'Local_Upload') {
+    if (!localAudioSrc) {
+      return { text: localNotice || 'Preparing your upload…', tone: 'is-warn' };
+    }
+    if (restoredPaused && !isPlaying) return { text: 'Session restored paused · press Play to resume.', tone: '' };
+    const machineLabel = getPlaybackStatusLabel({ observedState, requestedPlaying: isPlaying, lastReason: observedReason });
+    return { text: machineLabel || 'Ready in Now Playing', tone: '' };
+  }
+  if (!hasEmbed) {
+    return { text: 'No in-room player for this source.', tone: 'is-warn' };
+  }
+  if (observedState === 'buffering') {
+    return { text: label ? `Buffering · ${label}` : 'Buffering…', tone: '' };
+  }
+  if (restoredPaused && !isPlaying) {
+    return { text: label ? `Restored paused · ${label}` : 'Restored paused', tone: '' };
+  }
+  if (observedState === 'playing') {
+    return { text: label ? `Playing · ${label}` : 'Playing', tone: '' };
+  }
+  if (observedState === 'paused') {
+    return { text: label ? `Paused · ${label}` : 'Paused', tone: '' };
+  }
+  if (observedState === 'ended') {
+    return { text: label ? `Ended · ${label}` : 'Ended', tone: '' };
+  }
+  if (isDiscoveringSources) {
+    return { text: label ? `Checking sources… (${label})` : 'Checking sources…', tone: '' };
+  }
+  if (sourceDiscoveryError) {
+    return { text: sourceDiscoveryError, tone: 'is-warn' };
+  }
+  if (stream.fallback_triggered) {
+    return {
+      text: stream.fallback_from_platform
+        ? `Fallback · ${stream.fallback_from_platform} → ${label}`
+        : `Fallback source ready · ${label}`,
+      tone: '',
+    };
+  }
+  if (preferredPlatform) {
+    return { text: label ? `Manual source · ${label}` : 'Manual source', tone: '' };
+  }
+  const machineLabel = getPlaybackStatusLabel({ observedState, requestedPlaying: isPlaying, lastReason: observedReason });
+  return { text: machineLabel ? (label ? `${machineLabel} · ${label}` : machineLabel) : (label ? `Ready · ${label}` : 'Ready'), tone: '' };
+}

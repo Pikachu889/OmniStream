@@ -1,8 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AtlasIcon } from './ListeningAtlasView';
 import {
   AlertIcon,
-  BlendIcon,
   CloseIcon,
   DriftIcon,
   HeartIcon,
@@ -52,7 +50,6 @@ export default function LibrarySidebar({
   onSelectPlaylist,
   onNavigateLibrary,
   onNavigateLikes,
-  onNavigateAtlas,
   driftCount = 0,
   onOpenDrift,
   onRetry,
@@ -167,18 +164,6 @@ export default function LibrarySidebar({
               >
                 <PlusIcon width={16} height={16} />
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  onCreateBlend?.();
-                  onCloseDrawer?.();
-                }}
-                className="icon-btn icon-btn-sm"
-                aria-label="Create a blend playlist"
-                title="Create blend"
-              >
-                <BlendIcon width={15} height={15} />
-              </button>
               {isMobile && drawerOpen ? (
                 <button
                   ref={closeBtnRef}
@@ -255,23 +240,6 @@ export default function LibrarySidebar({
         )}
 
         <div className="sidebar-scroll">
-          {onNavigateAtlas && (
-            <button
-              type="button"
-              className="sidebar-pl-row"
-              title="Listening Atlas"
-              aria-label="Listening Atlas"
-              aria-current={activeView === 'atlas' ? 'page' : undefined}
-              onClick={() => { onNavigateAtlas(); onCloseDrawer?.(); }}
-            >
-              <span className="atlas-row-tile" aria-hidden="true"><AtlasIcon /></span>
-              {showExpandedContent && (
-                <span className="sidebar-pl-text min-w-0 flex-1">
-                  <span className="sidebar-pl-title">Listening Atlas</span>
-                </span>
-              )}
-            </button>
-          )}
           {onNavigateLikes && (
             <button
               type="button"

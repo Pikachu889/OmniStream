@@ -56,21 +56,46 @@ function cloneItems(items) {
   }));
 }
 
+function parsePositiveRank(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+function parseFiniteDelta(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function applyRankDeltas(cacheKey, items) {
   const prevMap = previousSnapshots.get(cacheKey);
   const currentMap = new Map();
   const withDeltas = items.map((item) => {
     const extId = item.track?.external_id;
-    if (extId) currentMap.set(extId, item.rank);
+    const currentRank = parsePositiveRank(item.rank ?? item.position);
+    if (extId && currentRank !== null) {
+      currentMap.set(extId, currentRank);
+    }
+
+    const publishedDelta = parseFiniteDelta(item.rankDelta);
+    if (publishedDelta !== null) {
+      return { ...item, rankDelta: publishedDelta };
+    }
+
     const prevRank = prevMap && extId ? prevMap.get(extId) : undefined;
-    if (prevRank !== undefined) {
-      return { ...item, rankDelta: prevRank - item.rank };
+    if (currentRank !== null && Number.isInteger(prevRank) && prevRank > 0) {
+      return { ...item, rankDelta: prevRank - currentRank };
+    }
+
+    if (Object.hasOwn(item, 'rankDelta')) {
+      const cleaned = { ...item };
+      delete cleaned.rankDelta;
+      return cleaned;
     }
     return item;
   });
-  if (currentMap.size > 0) {
-    previousSnapshots.put(cacheKey, currentMap);
-  }
+  previousSnapshots.put(cacheKey, currentMap);
   return withDeltas;
 }
 
@@ -224,6 +249,7 @@ async function getYouTubePanel(region, timeframe) {
         const result = await youtubeAdapter.fetchMusicChart(region, { limit: 50 });
         const rawItems = Array.isArray(result?.items) ? result.items.slice(0, 50) : [];
         if (rawItems.length === 0) {
+          previousSnapshots.delete(cacheKey);
           return {
             provider: 'YouTube',
             kind: 'youtube_music_most_popular',
@@ -359,6 +385,7 @@ async function getSpotifyPanel(region, timeframe) {
 
       const rawItems = Array.isArray(outcome.items) ? outcome.items.slice(0, 50) : [];
       if (rawItems.length === 0) {
+        previousSnapshots.delete(cacheKey);
         return {
           provider: 'Spotify',
           kind: 'spotify_editorial_playlist',

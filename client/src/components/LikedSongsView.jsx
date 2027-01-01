@@ -14,7 +14,7 @@ import {
   ShuffleIcon,
   SignalBars,
 } from './ui/Icons';
-import { displayArtists, formatCount, formatDuration } from '../lib/format';
+import { displayArtists, formatCatalogDuration, formatCount } from '../lib/format';
 import { likesStore, useLikesCount } from '../lib/likes';
 import { buildStatsKey } from '../lib/listeningOccurrence';
 
@@ -278,7 +278,7 @@ export default function LikedSongsView({
                           onError={onLikeError}
                         />
 
-                        <span className="track-time">{formatDuration(track.duration_seconds)}</span>
+                        <span className="track-time">{formatCatalogDuration(track.duration_seconds, '—')}</span>
 
                         <ContextMenu
                           label={`Actions for ${track.title}`}

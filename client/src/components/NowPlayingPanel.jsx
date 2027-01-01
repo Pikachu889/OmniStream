@@ -11,15 +11,12 @@ import {
   CollapseIcon,
   ExpandIcon,
   ExternalIcon,
-  RepeatIcon,
-  ShuffleIcon,
   TrashIcon,
-  VolumeIcon,
 } from './ui/Icons';
 import { displayArtists, formatDuration } from '../lib/format';
 import { getTrackKey } from '../lib/queue';
 import { deriveSourceDropdownOptions } from '../lib/sourceDiscovery';
-import { getPlaybackStatusLabel } from '../lib/playbackStateMachine';
+import { resolveUnifiedPlaybackStatus } from '../lib/playbackStateMachine';
 
 const SOURCE_PLATFORMS = ['Spotify', 'YouTube', 'SoundCloud', 'Local_Upload'];
 const ROW_TRANSITION = {
@@ -97,18 +94,13 @@ export default function NowPlayingPanel({
   observedState = 'idle',
   observedReason = '',
   unexpectedMute = null,
-  volume = 1,
-  muted = false,
-  onVolumeChange,
   onToggleMute,
-  repeatMode = 'off',
-  onCycleRepeat,
-  shuffle = false,
-  onToggleShuffle,
   positionSeconds = 0,
   durationSeconds = 0,
   activeTrackStats = null,
   activeTrackStatsMeta = null,
+  activeSourceStats = null,
+  activeSourceStatsMeta = null,
   statsByKey = {},
   onRegisterVisibleTracks,
   authToken = '',
@@ -121,7 +113,6 @@ export default function NowPlayingPanel({
   const [localAnnouncement, setLocalAnnouncement] = useState('');
   const queueListRef = useRef(null);
   const reduceMotion = useReducedMotion();
-  const npVolumeWrapRef = useRef(null);
   const dragStateRef = useRef(null);
   dragStateRef.current = dragState;
 
@@ -268,25 +259,8 @@ export default function NowPlayingPanel({
   }
 
   const platform = stream?.platform || '';
-  const supportsVolume = platform === 'Local_Upload' || platform === 'YouTube' || platform === 'SoundCloud';
-  const effectiveVolume = muted ? 0 : Math.min(Math.max(Number(volume) || 0, 0), 1);
-  const volumeStateRef = useRef({ effectiveVolume, supportsVolume, onVolumeChange });
-  volumeStateRef.current = { effectiveVolume, supportsVolume, onVolumeChange };
-
-  useEffect(() => {
-    const el = npVolumeWrapRef.current;
-    if (!el || !supportsVolume || !onVolumeChange) return undefined;
-    function handleWheel(event) {
-      if (!volumeStateRef.current.supportsVolume || !volumeStateRef.current.onVolumeChange) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const delta = event.deltaY < 0 ? 0.04 : -0.04;
-      const next = Math.min(Math.max(Math.round((volumeStateRef.current.effectiveVolume + delta) * 100) / 100, 0), 1);
-      volumeStateRef.current.onVolumeChange(next);
-    }
-    el.addEventListener('wheel', handleWheel, { passive: false });
-    return () => el.removeEventListener('wheel', handleWheel);
-  }, [supportsVolume, onVolumeChange, showNowPlaying]);
+  const hasEmbed = Boolean(stream?.embed_url) && stream?.embed_valid !== false;
+  const supportsVolume = platform === 'Local_Upload' || (hasEmbed && (platform === 'YouTube' || platform === 'SoundCloud'));
   const openUrl =
     stream?.canonical_url ||
     (stream?.stream_uri?.startsWith('http') ? stream.stream_uri : null);
@@ -320,7 +294,22 @@ export default function NowPlayingPanel({
     [track, queue]
   );
   const queueTailTrack = queue.length > 0 ? queue[queue.length - 1]?.track : null;
-  const statusLabel = getPlaybackStatusLabel({ observedState, requestedPlaying: isPlaying, lastReason: observedReason });
+  const { text: statusLabel, tone: statusTone } = resolveUnifiedPlaybackStatus({
+    track,
+    stream,
+    loading,
+    error,
+    hasEmbed,
+    supportsVolume,
+    unexpectedMute,
+    observedState,
+    observedReason,
+    isPlaying,
+    preferredPlatform,
+    isDiscoveringSources,
+    sourceDiscoveryError,
+    platformLabel: platform ? providerLabel(platform) : '',
+  });
   const stageAnchorHeight = !track
     ? 96
     : platform === 'YouTube'
@@ -452,7 +441,7 @@ export default function NowPlayingPanel({
                 <div className="flex flex-wrap items-center gap-1.5">
                   {platform && <ProviderMark platform={platform} />}
                   {statusLabel && (
-                    <span className={`badge ${observedState === 'playing' ? 'badge-ok' : observedState === 'stalled' || observedState === 'error' || observedState === 'autoplay_blocked' ? 'badge-demo' : 'badge-muted'}`}>
+                    <span className={`badge ${observedState === 'playing' ? 'badge-ok' : statusTone === 'is-error' || statusTone === 'is-warn' ? 'badge-demo' : 'badge-muted'}`}>
                       {statusLabel}
                     </span>
                   )}
@@ -491,9 +480,16 @@ export default function NowPlayingPanel({
                     {formatDuration(positionSeconds)} / {formatDuration(durationSeconds)}
                   </p>
                 )}
-                {activeTrackStats && (
+                {(activeTrackStats || activeSourceStats) && (
                   <div className="mt-2">
-                    <TrackStatsBadge stats={activeTrackStats} meta={activeTrackStatsMeta} />
+                    <TrackStatsBadge
+                      stats={activeTrackStats}
+                      meta={activeTrackStatsMeta}
+                      activePlatform={stream?.platform || ''}
+                      activeExternalId={stream?.external_track_id || ''}
+                      activeSourceStats={activeSourceStats}
+                      activeSourceStatsMeta={activeSourceStatsMeta}
+                    />
                   </div>
                 )}
               </div>
@@ -573,64 +569,6 @@ export default function NowPlayingPanel({
                 )}
               </div>
             )}
-            <div className="np-playback-controls mt-2">
-              {onToggleShuffle && (
-                <button
-                  type="button"
-                  onClick={onToggleShuffle}
-                  aria-pressed={shuffle}
-                  className="btn btn-ghost btn-sm"
-                >
-                  <ShuffleIcon width={14} height={14} />
-                  {shuffle ? 'Shuffle on' : 'Shuffle'}
-                </button>
-              )}
-              {onCycleRepeat && (
-                <button
-                  type="button"
-                  onClick={onCycleRepeat}
-                  aria-pressed={repeatMode !== 'off'}
-                  className="btn btn-ghost btn-sm"
-                >
-                  <RepeatIcon mode={repeatMode} width={14} height={14} />
-                  {repeatMode === 'one' ? 'Repeat one' : repeatMode === 'all' ? 'Repeat all' : 'Repeat off'}
-                </button>
-              )}
-              {supportsVolume && onVolumeChange && (
-                <div ref={npVolumeWrapRef} className="np-volume-row" aria-label="Volume control">
-                  <button
-                    type="button"
-                    className="icon-btn icon-btn-sm"
-                    aria-label={muted || effectiveVolume === 0 ? 'Unmute volume' : 'Mute volume'}
-                    aria-pressed={muted || effectiveVolume === 0}
-                    onClick={() => (onToggleMute ? onToggleMute() : onVolumeChange(effectiveVolume === 0 ? 0.8 : 0))}
-                  >
-                    <VolumeIcon muted={muted || effectiveVolume === 0} low={effectiveVolume > 0 && effectiveVolume < 0.5} width={15} height={15} />
-                  </button>
-                  <label htmlFor="np-volume-slider" className="visually-hidden">Volume</label>
-                  <input
-                    id="np-volume-slider"
-                    type="range"
-                    min="0"
-                    max="1"
-                    step="0.02"
-                    value={effectiveVolume}
-                    aria-label="Volume"
-                    aria-valuetext={muted || effectiveVolume === 0 ? 'Muted' : `${Math.round(effectiveVolume * 100)} percent`}
-                    onChange={(e) => onVolumeChange(Number(e.target.value))}
-                    className="volume-slider"
-                  />
-                  <span className="text-xs text-muted tabular">
-                    {muted || effectiveVolume === 0 ? 'Muted' : `${Math.round(effectiveVolume * 100)}%`}
-                  </span>
-                </div>
-              )}
-              {platform === 'Spotify' && (
-                <p className="text-xs text-muted">
-                  Volume is controlled in Spotify or your device.
-                </p>
-              )}
-            </div>
           </div>
         )}
 

@@ -63,7 +63,13 @@ function verifyToken(token) {
   }
   try {
     const decoded = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
-    if (decoded.exp && decoded.exp < Math.floor(Date.now() / 1000)) {
+    if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+      return null;
+    }
+    if (
+      decoded.exp !== undefined &&
+      (!Number.isFinite(Number(decoded.exp)) || Number(decoded.exp) < Math.floor(Date.now() / 1000))
+    ) {
       return null;
     }
     return decoded;
@@ -95,7 +101,7 @@ function isActiveAccount(account) {
 async function requireAuth(req, res, next) {
   const token = extractBearerToken(req);
   const user = verifyToken(token);
-  if (!user) {
+  if (!user || user.purpose) {
     return res.status(401).json({ error: 'Authentication required' });
   }
 
@@ -120,7 +126,7 @@ async function requireAuth(req, res, next) {
 async function optionalAuth(req, res, next) {
   const token = extractBearerToken(req);
   const user = verifyToken(token);
-  if (!user) return next();
+  if (!user || user.purpose) return next();
 
   try {
     const account = await loadCurrentAccount(user.user_id);

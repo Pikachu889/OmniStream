@@ -33,6 +33,7 @@ function attachChartGrants(body, userId) {
 
 router.get('/', optionalAuth, async (req, res, next) => {
   try {
+    res.vary('Authorization');
     const result = await getCharts({
       region: req.query.region,
       timeframe: req.query.timeframe,

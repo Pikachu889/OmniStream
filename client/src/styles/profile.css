@@ -31,7 +31,15 @@
 .profile-page {
   width: min(100%, 58rem);
   margin-inline: auto;
-  padding: clamp(1.1rem, 3vw, 2.25rem);
+  padding: clamp(1.1rem, 3vw, 2.25rem) clamp(1.1rem, 3vw, 2.25rem) var(--shell-footer-clearance);
+}
+.kpi-coverage-detail,
+.table-coverage-detail {
+  margin-top: 0.2rem;
+  color: var(--color-muted);
+  font-size: 0.68rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 .profile-page-head {
   display: flex;
@@ -421,7 +429,7 @@
 
 @media (max-width: 767px) {
   .profile-page {
-    padding: 1rem max(0.9rem, env(safe-area-inset-right)) calc(8.4rem + env(safe-area-inset-bottom)) max(0.9rem, env(safe-area-inset-left));
+    padding: 1rem max(0.9rem, env(safe-area-inset-right)) var(--shell-footer-clearance) max(0.9rem, env(safe-area-inset-left));
   }
   .profile-photo-row {
     grid-template-columns: 1fr;
